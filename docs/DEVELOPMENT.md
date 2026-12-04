@@ -144,6 +144,7 @@ first ten and fails if any check fails. Counts as of 2026-12-01.
 | .uconf parser | `node tools/run.mjs --build=B --init=/bin/uconftest` (part of `make test`); natively: `cc -Ilibuconf bin/uconftest.c libuconf/uconf.c` | `uconftest: 66 checks, 0 failed` |
 | sound | `node tools/tests/audio.mjs --build=B` | `audiotest: 37 checks, 0 failed` |
 | network | `node tools/run.mjs --build=B --init=/bin/nettest` | `nettest: 89 checks, 0 failed` |
+| processes and resources | `node tools/run.mjs --build=B --init=/bin/proctest` | `proctest: 102 checks, 0 failed` (106 with `--admin`) |
 | router (HTTP path, offline) | `node tools/tests/router-http.mjs --build=B` | `routertest: 24 checks, 0 failed` |
 | platform link (offline) | `node tools/tests/platform-local.mjs --build=B` | `platform-local: 27 checks, 0 failed`: a stand-in platform in Node (proxy, relay token, a Wisp relay with a credit of 4) |
 | large files | `node tools/run.mjs --build=B --init=/bin/arenatest` | `arenatest: 49 checks, 0 failed` with arenas on, 45 with `UCOS_ARENA=0`; `arenatest cap`, run by hand with a small cap (`UCOS_ARENA`), checks what happens when no arena has room |

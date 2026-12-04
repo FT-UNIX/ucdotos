@@ -96,7 +96,7 @@ Chromium is needed only for `tools/browser.mjs`.
 make B=build-NAME                 # kernel, libc, every program, initrd. ALWAYS pass your own B=
 make B=build-NAME PROGS="sh ls"   # only these programs go in the image (others may be mid-edit)
 make B=build-NAME dist            # build-NAME/dist: static folder for any web server
-make B=build-NAME test            # kernel, C library, uconf, shell, sound, network, router, platform and large-file suites; fails if any check fails
+make B=build-NAME test            # kernel, C library, uconf, shell, sound, network, processes, router, platform and large-file suites; fails if any check fails
 
 node tools/run.mjs  --build=build-NAME --init=/bin/ktest            # console only, for tests
 node tools/shot.mjs --build=build-NAME --script=tools/tests/desktop.mjs   # headless, PNG screenshots
@@ -112,6 +112,7 @@ The suites that must stay green (counts as of 2026-12-01):
 | Shell and tools | `node tools/run.mjs --init=/bin/sh --input='sh /usr/share/tests/sh-tests.sh\nexit\n'` | 253 passed |
 | Sound | `node tools/tests/audio.mjs` | 37 checks, 0 failed |
 | Network | `node tools/run.mjs --init=/bin/nettest` | 89 checks, 0 failed |
+| Processes and resources | `node tools/run.mjs --init=/bin/proctest` | 102 checks, 0 failed; with `--admin` 106 |
 | Router | `node tools/tests/router-http.mjs` | 24 checks, 0 failed |
 | Dotfile parser | `node tools/run.mjs --init=/bin/uconftest` | 66 checks, 0 failed |
 | Platform link (offline) | `node tools/tests/platform-local.mjs` | 27 checks, 0 failed |
