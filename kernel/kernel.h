@@ -44,6 +44,7 @@ void panic(const char *msg);
 void *kmalloc(usize n);
 void *kzalloc(usize n);
 void *krealloc(void *p, usize n);
+int kextend(void *p, usize n);  /* grow a block where it is; 0 if it cannot */
 void kfree(void *p);
 u32 kmem_used(void);
 
@@ -82,7 +83,7 @@ struct inode {
   u32 ino, mode, uid, gid, nlink, size, cap;
   u32 refs;     /* open files, cwds, bound sockets; freed when this and nlink are both 0 */
   u8 *data;     /* file contents, or a symbolic link's target */
-  u8 owned;     /* data was kmalloc'ed (not a slice of the initrd) */
+  u8 owned;     /* 1: data was kmalloc'ed (not a slice of the initrd); 2: ARENA prototype, contents are in arena chunks, data is the chunk table (arena.c) */
   u8 kind;      /* 0, or a /proc or magic-link kind (procfs.c) */
   u8 sflags;    /* persistence state (store.c) */
   u8 spare;
@@ -165,6 +166,28 @@ struct inode *vfs_cred_root(void);
 s64 vfs_now(void);
 int path_from_user(char *kdst, u32 usrc); /* copies at most VFS_PATH_MAX, 256 bytes at a time */
 int reg_truncate(struct inode *i, u32 size);
+/* ARENA prototype (measurement only): a regular file that grows past arena_min bytes keeps
+ * its contents outside kernel memory, in chunks of separate WebAssembly memories
+ * (kernel/arena.c). arena_min 0 (the default) turns it off. Boot parameter ucos.arena=. */
+extern u32 arena_min;
+/* follow-up 2: the chunk the last direct read touched (FLAGS 8), so the next read of the same
+ * chunk by the same process needs no lookup; and what reg_read needs to use it */
+struct arena_hot { struct inode *ino; u32 c, base, slot; int pid; };
+extern struct arena_hot arena_hot;
+extern u32 arena_flags, arena_shift, arena_wgen; /* wgen: bumped by every change to any arena file */
+#define ARENA_ALWAYS 4 /* inode->spare: contents go to an arena whatever the size (memfd_create) */
+#define IS_ARENA(i) ((i)->owned == 2)
+void arena_setup(const char *cmdline);
+void arena_proc_attach(int pid);
+int arena_read(struct inode *i, u32 off, int user, u32 ptr, u32 len);  /* user 0: ptr is in kernel memory; 1: in the current process. 0 or -errno */
+int arena_write(struct inode *i, u32 off, int user, u32 ptr, u32 len);
+void arena_expose(struct inode *i, u32 from, u32 to);                  /* the size is about to grow from `from` to `to`: no stale bytes may show */
+void arena_trunc(struct inode *i, u32 size);                           /* size 0: the file holds nothing */
+u32 arena_blocks(struct inode *i);                                     /* 512-byte blocks held by i; NULL: by all files */
+int arena_status(char *buf, u32 cap);
+void reg_drop(struct inode *i);       /* free the contents wherever they are; the file is empty storage-wise */
+void reg_maybe_arena(struct inode *i); /* contents just arrived in kernel memory (store, remote): move them out if large */
+int reg_kread(struct inode *i, u32 off, void *dst, u32 len); /* contents into kernel memory; 0 or -errno */
 void vfs_touch(struct inode *i, int what); /* 1 atime, 2 mtime, 4 ctime: set to now */
 void vfs_changed(struct inode *i);         /* metadata changed: tell the store */
 long fs_syscall(long nr, long a, long b, long c, long d, long e); /* -ENOSYS if not a file system call */
