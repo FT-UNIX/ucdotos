@@ -15,9 +15,37 @@ extern int (*__sig_hook)(void);
 /* The alternate signal stack, as the last successful sigaltstack() set it. The kernel keeps
  * it too (for fork and exec), but only the program knows its own stack pointer, so the
  * switch happens here: a handler with SA_ONSTACK gets its C stack (wasm's __stack_pointer)
- * on that memory. The engine's own call stack cannot move; it does not live in memory. */
-static unsigned alt_sp, alt_size;
-static int alt_flags, on_alt;
+ * on that memory. The engine's own call stack cannot move; it does not live in memory.
+ * alt_flags is what was set (0, SS_ONSTACK, with or without SS_AUTODISARM); alt_size 0 means
+ * no stack. alt_gen counts the changes made through sigaltstack(). */
+static unsigned alt_sp, alt_size, alt_gen;
+static int alt_flags;
+
+static unsigned stack_pointer(void) {
+  unsigned sp;
+  __asm__ volatile("global.get __stack_pointer\n\tlocal.set %0" : "=r"(sp));
+  return sp;
+}
+/* As Linux's on_sig_stack(): on the stack when the stack pointer is inside it, never with
+ * SS_AUTODISARM. Inferred each time, so it stays right whatever way a handler is left. */
+static int on_alt_stack(void) {
+  if (!alt_size || (alt_flags & SS_AUTODISARM)) return 0;
+  unsigned sp = stack_pointer();
+  return sp > alt_sp && sp - alt_sp <= alt_size;
+}
+static int alt_report_flags(void) { /* what sigaltstack() reports in ss_flags, as Linux */
+  return !alt_size ? SS_DISABLE : (on_alt_stack() ? SS_ONSTACK : 0) | (alt_flags & (int)SS_AUTODISARM);
+}
+/* set the stack in the kernel and here; errors as the kernel gives them */
+static long alt_set(unsigned sp, int flags, unsigned size) {
+  struct k_stack k = {sp, flags, size};
+  long r = __syscall2(SYS_sigaltstack, &k, 0);
+  if (r < 0) return r;
+  int off = (flags & ~(int)SS_AUTODISARM) == SS_DISABLE;
+  alt_sp = off ? 0 : sp; alt_size = off ? 0 : size; alt_flags = off ? 0 : flags;
+  alt_gen++;
+  return 0;
+}
 
 struct handler_call { struct sigtake *t; siginfo_t *si; ucontext_t *uc; };
 static void call_handler(struct handler_call *c) {
@@ -34,6 +62,29 @@ static __attribute__((noinline)) void call_on_stack(unsigned top, struct handler
   call_handler(c);
   __asm__ volatile("local.get %0\n\tglobal.set __stack_pointer" : : "r"(old));
 }
+/* Run one handler, with the alternate stack as Linux treats it: the stack in force is saved
+ * (in uc_stack for SA_SIGINFO); SS_AUTODISARM turns it off while the handler runs (any
+ * handler, as Linux's signal_delivered); when the handler returns, the saved stack, or the
+ * one the handler wrote into uc_stack, is put back, as Linux's sigreturn (restore_altstack). */
+static void run_handler(struct handler_call *c) {
+  unsigned sp = alt_sp, size = alt_size, gen;
+  int flags = alt_flags, use_alt = (c->t->flags & SA_ONSTACK) && size && !on_alt_stack();
+  stack_t saved = {(void *)(unsigned long)sp, size ? flags : SS_DISABLE, size};
+  if (c->t->flags & SA_SIGINFO) c->uc->uc_stack = saved;
+  if (size && (flags & SS_AUTODISARM)) { alt_sp = 0; alt_size = 0; alt_flags = 0; } /* the kernel's copy is left alone */
+  gen = alt_gen;
+  if (use_alt) call_on_stack((sp + size) & ~15u, c); else call_handler(c);
+  stack_t w = (c->t->flags & SA_SIGINFO) ? c->uc->uc_stack : saved;
+  if (alt_gen == gen && w.ss_sp == saved.ss_sp && w.ss_size == saved.ss_size && w.ss_flags == saved.ss_flags) {
+    alt_sp = sp; alt_size = size; alt_flags = flags; /* nothing changed: the kernel still has it */
+    return;
+  }
+  /* a change: as Linux, a failure (EPERM while still on the stack, a nested handler's
+   * return; EINVAL, ENOMEM) leaves the stack as it is now */
+  if ((on_alt_stack() || alt_set((unsigned)(unsigned long)w.ss_sp, w.ss_flags, (unsigned)w.ss_size) < 0) && alt_gen == gen) {
+    alt_sp = sp; alt_size = size; alt_flags = flags;
+  }
+}
 
 /* Take every signal the kernel has for us and run its handler. Returns 1 when the call that
  * brought us here must fail with EINTR: it was a blocking call a signal cut short, and a
@@ -41,16 +92,23 @@ static __attribute__((noinline)) void call_on_stack(unsigned top, struct handler
  * After a handler, the next sigtake also puts back the mask that handler found (or the one
  * it left in its ucontext's uc_sigmask, as Linux's sigreturn does): the next signal is then
  * chosen with that mask, at no extra call. Deliveries nest (the time slice can end inside a
- * handler); each keeps what it was told in its own locals. */
+ * handler); each keeps what it was told in its own locals: whether the call was cut short,
+ * its deadline, and the mask a sigsuspend or ppoll had swapped out. */
 static int deliver(void) {
   struct sigtake t;
-  unsigned long long restore = 0;
+  unsigned long long restore = 0, saved_mask = 0;
   int ran = 0, norestart = 0, interrupted = 0;
   double deadline = 0;
   unsigned left_uaddr = 0;
   long sig, flags = SIGTAKE_FIRST;
   while ((sig = __syscall3(SYS_sigtake, &t, ran ? &restore : 0, flags)) > 0 || (sig == 0 && flags)) {
-    if (flags) { interrupted = (int)t.interrupted; deadline = sig > 0 ? t.deadline : 0; left_uaddr = sig > 0 ? t.left_uaddr : 0; flags = 0; }
+    if (flags) {
+      interrupted = (int)t.interrupted;
+      deadline = sig > 0 ? t.deadline : 0; left_uaddr = sig > 0 ? t.left_uaddr : 0;
+      saved_mask = sig > 0 ? t.saved_mask : 0;
+      if (sig <= 0) interrupted &= ~SIGTAKE_HELD_MASK;
+      flags = 0;
+    }
     if (sig == 0) break;
     siginfo_t si;
     ucontext_t uc;
@@ -61,18 +119,8 @@ static int deliver(void) {
       si._sifields._pad[0] = t.pid; si._sifields._pad[1] = (int)t.uid; si._sifields._pad[2] = t.status;
       memset(&uc, 0, sizeof uc);
       uc.uc_sigmask = t.oldmask;
-      uc.uc_stack.ss_sp = (void *)(unsigned long)alt_sp; uc.uc_stack.ss_size = alt_size;
-      uc.uc_stack.ss_flags = alt_size ? (on_alt ? SS_ONSTACK : 0) : SS_DISABLE;
     }
-    if ((t.flags & SA_ONSTACK) && alt_size && !on_alt) {
-      int disarm = alt_flags & SS_AUTODISARM;
-      unsigned sp = alt_sp, size = alt_size;
-      on_alt = 1;
-      if (disarm) alt_size = 0; /* SS_AUTODISARM: off until this handler returns */
-      call_on_stack((sp + size) & ~15u, &c);
-      if (disarm) alt_size = size;
-      on_alt = 0;
-    } else call_handler(&c);
+    run_handler(&c);
     if (!(t.flags & SA_RESTART)) norestart = 1;
     restore = (t.flags & SA_SIGINFO) ? uc.uc_sigmask : t.oldmask;
     ran = 1;
@@ -80,8 +128,9 @@ static int deliver(void) {
   if (ran && sig < 0) __syscall4(SYS_rt_sigprocmask, SIG_SETMASK, &restore, 0, 8); /* the kernel could not take it */
   int eintr = ran && (interrupted & 1) && ((interrupted & 2) || norestart);
   t.deadline = deadline; t.left_uaddr = left_uaddr;
+  t.interrupted = (unsigned)(interrupted & SIGTAKE_HELD_MASK); t.saved_mask = saved_mask;
   if (eintr) __syscall3(SYS_sigtake, &t, 0, SIGTAKE_EINTR);
-  else if (deadline != 0 || left_uaddr) __syscall3(SYS_sigtake, &t, 0, SIGTAKE_RESUME);
+  else if (deadline != 0 || left_uaddr || (interrupted & SIGTAKE_HELD_MASK)) __syscall3(SYS_sigtake, &t, 0, SIGTAKE_RESUME);
   return eintr;
 }
 
@@ -178,6 +227,9 @@ unsigned alarm(unsigned s) {
 
 /* ---- waiting for signals, queued signals ---- */
 int sigtimedwait(const sigset_t *set, siginfo_t *info, const struct timespec *ts) {
+  /* A handled signal that came with the waited one runs at the next system call (the kernel
+   * kept the kick); Linux runs it before this returns. Running it here would cost a sigtake
+   * on every successful wait. */
   return __sysret(__syscall4(SYS_rt_sigtimedwait, set, info, ts, 8));
 }
 int sigwaitinfo(const sigset_t *set, siginfo_t *info) { return sigtimedwait(set, info, 0); }
@@ -189,29 +241,25 @@ int sigwait(const sigset_t *set, int *sig) {
   *sig = (int)r;
   return 0;
 }
+/* the kernel fills si_pid and si_uid for SI_QUEUE (kernel/signal.c, sigqueue_to) */
 int sigqueue(pid_t pid, int sig, union sigval v) {
   siginfo_t si;
   memset(&si, 0, sizeof si);
-  si.si_signo = sig; si.si_code = SI_QUEUE;
-  si.si_pid = getpid(); si.si_uid = getuid(); si.si_value = v;
+  si.si_signo = sig; si.si_code = SI_QUEUE; si.si_value = v;
   long r = __syscall3(SYS_rt_sigqueueinfo, pid, sig, &si);
   if (__sig_hook) deliver(); /* sent to ourselves: the handler runs before this returns */
   return __sysret(r);
 }
+/* Answered from the libc's own copy, which is the kernel's except while an SS_AUTODISARM
+ * stack is turned off for a handler (the kernel is told only of real changes). */
 int sigaltstack(const stack_t *ss, stack_t *old) {
-  if (ss && on_alt) { errno = EPERM; return -1; }
-  struct k_stack k, ko;
-  if (ss) { k.sp = (unsigned)(unsigned long)ss->ss_sp; k.flags = ss->ss_flags; k.size = ss->ss_size; }
-  long r = __syscall2(SYS_sigaltstack, ss ? &k : 0, old ? &ko : 0);
-  if (r < 0) return __sysret(r);
-  if (old) {
-    old->ss_sp = (void *)(unsigned long)ko.sp; old->ss_size = ko.size;
-    old->ss_flags = on_alt ? SS_ONSTACK : ko.flags;
-  }
+  stack_t o = {(void *)(unsigned long)alt_sp, alt_report_flags(), alt_size};
   if (ss) {
-    int off = (ss->ss_flags & ~(int)SS_AUTODISARM) == SS_DISABLE;
-    alt_sp = off ? 0 : k.sp; alt_size = off ? 0 : k.size; alt_flags = off ? 0 : ss->ss_flags;
+    if (on_alt_stack()) { errno = EPERM; return -1; }
+    long r = alt_set((unsigned)(unsigned long)ss->ss_sp, ss->ss_flags, (unsigned)ss->ss_size);
+    if (r < 0) return __sysret(r);
   }
+  if (old) *old = o;
   return 0;
 }
 

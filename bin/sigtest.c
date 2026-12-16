@@ -83,6 +83,18 @@ static int child(int argc, char **argv) {
     return queue_val(atoi(argv[2]), atoi(argv[3]), 77) ? 1 : 0;
   }
   if (!strcmp(m, "kill") && argc > 3) { usleep(20000); return kill(atoi(argv[2]), atoi(argv[3])) ? 1 : 0; }
+  if (!strcmp(m, "kill2") && argc > 3) { /* after 20 ms: SIGUSR2, then SIGRTMIN with value 66, back to back */
+    usleep(20000);
+    int a = kill(atoi(argv[2]), SIGUSR2);
+    return a || queue_val(atoi(argv[2]), SIGRTMIN, 66) ? 1 : 0;
+  }
+  if (!strcmp(m, "takeloop")) { /* only raw sigtake calls while ITIMER_REAL (default action) runs out */
+    struct itimerval it = {{0, 0}, {0, 20000}};
+    setitimer(ITIMER_REAL, &it, 0);
+    struct sigtake t;
+    for (long i = 0; i < 4000000; i++) __syscall3(SYS_sigtake, &t, 0, 0);
+    return 0; /* reached only if the alarm was never checked */
+  }
   if (!strcmp(m, "exit7")) return 7;
   if (!strcmp(m, "fill")) { /* fill this user's real-time quota, then exit with it full */
     block(SIGRTMIN);
@@ -127,6 +139,9 @@ static void layout_checks(void) {
         offsetof(siginfo_t, si_value) == 20 && offsetof(siginfo_t, si_status) == 20 && offsetof(siginfo_t, si_addr) == 12);
   CHECK("stack_t is Linux's: ss_sp, ss_flags, ss_size", sizeof(stack_t) == 12 && offsetof(stack_t, ss_size) == 8);
   CHECK("SIGRTMIN..SIGRTMAX is 34..64", SIGRTMIN == 34 && SIGRTMAX == 64);
+  CHECK("ucontext_t has Linux's order: uc_flags, uc_link, uc_stack, uc_mcontext, uc_sigmask",
+        offsetof(ucontext_t, uc_link) > offsetof(ucontext_t, uc_flags) && offsetof(ucontext_t, uc_stack) > offsetof(ucontext_t, uc_link) &&
+        offsetof(ucontext_t, uc_mcontext) > offsetof(ucontext_t, uc_stack) && offsetof(ucontext_t, uc_sigmask) > offsetof(ucontext_t, uc_mcontext));
 }
 
 static void queue_checks(void) {
@@ -469,6 +484,153 @@ static void restart_checks(void) {
   install(SIGUSR1, SIG_DFL);
 }
 
+/* ---- the review of 2026-12-04: one check (or more) per finding ---- */
+static long heap_used(void);
+static void on_usr1_raise(int s) { hits[s]++; raise(SIGUSR2); }
+static void on_usr1_ppoll(int s) { hits[s]++; sigset_t e = 0; struct timespec ts = {0, 1000000}; __syscall5(SYS_ppoll, 0, 0, &ts, &e, 8); }
+static void review_checks(void) {
+  pid_t me = getpid();
+  char mes[16], num[16];
+  snprintf(mes, sizeof mes, "%d", me);
+  siginfo_t si;
+
+  /* 1: an rt_sigtimedwait ended by another signal's handler leaves nothing behind */
+  install(SIGUSR1, on_sig); install(SIGUSR2, on_sig);
+  hits[SIGUSR1] = hits[SIGUSR2] = 0;
+  block(SIGUSR1);
+  snprintf(num, sizeof num, "%d", SIGUSR2);
+  pid_t c = spawn_c("kill", mes, num);
+  sigset_t w = one(SIGUSR1);
+  int r = sigwaitinfo(&w, &si), e = errno;
+  wait_st(c);
+  unblock(SIGUSR1);
+  raise(SIGUSR1);
+  CHECK("sigwaitinfo cut by another handler (EINTR), then the waited signal is unblocked and raised: its handler runs",
+        r == -1 && e == EINTR && hits[SIGUSR2] == 1 && hits[SIGUSR1] == 1);
+
+  /* 6: a waited signal and a handled one arrive together while it waits */
+  install(SIGUSR2, on_sig);
+  hits[SIGUSR2] = 0;
+  block(SIGRTMIN);
+  c = spawn_c("kill2", mes, "0");
+  w = one(SIGRTMIN);
+  r = sigwaitinfo(&w, &si);
+  e = errno;
+  wait_st(c);
+  drain(SIGRTMIN);
+  unblock(SIGRTMIN);
+  char nm[200];
+  snprintf(nm, sizeof nm, "a waited and a handled signal both arrive: sigwaitinfo returns the waited one (got %d, errno %d), the handler runs too", r, r < 0 ? e : 0);
+  CHECK(nm, r == SIGRTMIN && si.si_value.sival_int == 66 && hits[SIGUSR2] == 1);
+  install(SIGUSR1, SIG_DFL); install(SIGUSR2, SIG_DFL);
+
+  /* 2: deliveries nested in a handler that interrupted sigsuspend or ppoll(mask) */
+  struct sigaction sa; memset(&sa, 0, sizeof sa);
+  sigset_t both; sigemptyset(&both); sigaddset(&both, SIGUSR1); sigaddset(&both, SIGUSR2);
+  snprintf(num, sizeof num, "%d", SIGUSR1);
+  for (int k = 0; k < 3; k++) {
+    sa.sa_handler = k == 2 ? on_usr1_ppoll : on_usr1_raise; sa.sa_flags = SA_RESTART;
+    sigaction(SIGUSR1, &sa, 0);
+    install(SIGUSR2, on_sig);
+    hits[SIGUSR1] = hits[SIGUSR2] = 0;
+    sigprocmask(SIG_SETMASK, &both, 0);
+    c = spawn_c("kill", mes, num);
+    sigset_t empty = 0, after;
+    long rr;
+    if (k == 0) rr = sigsuspend(&empty) == -1 ? -errno : 0;
+    else { struct timespec ts = {2, 0}; rr = __syscall5(SYS_ppoll, 0, 0, &ts, &empty, 8); }
+    sigprocmask(SIG_BLOCK, 0, &after);
+    wait_st(c);
+    static const char *names[3] = {
+      "sigsuspend, the handler raises another signal: both run, EINTR, the mask before the call is back",
+      "ppoll with a mask, the handler raises another signal: both run, EINTR, the mask before the call is back",
+      "sigsuspend's mirror: ppoll with a mask, the handler calls ppoll with a mask itself: EINTR, the mask before the call is back" };
+    snprintf(nm, sizeof nm, "%s (mask %#llx)", names[k], (unsigned long long)after);
+    CHECK(nm, rr == -EINTR && hits[SIGUSR1] == 1 && (k == 2 || hits[SIGUSR2] == 1) && after == both);
+    sigprocmask(SIG_SETMASK, &(sigset_t){0}, 0);
+  }
+  install(SIGUSR1, SIG_DFL); install(SIGUSR2, SIG_DFL);
+
+  /* 3: sleep(), nanosleep() cut by a SA_RESTART handler report the time left */
+  signal(SIGUSR1, on_sig);
+  hits[SIGUSR1] = 0;
+  c = spawn_c("kill", mes, num);
+  double t0 = now_ms();
+  unsigned left = sleep(2);
+  double dt = now_ms() - t0;
+  wait_st(c);
+  snprintf(nm, sizeof nm, "sleep(2) cut at about 20 ms by a SA_RESTART handler: returns the whole seconds left (%u, want 1) after %.0f ms", left, dt);
+  CHECK(nm, left == 1 && dt < 1500 && hits[SIGUSR1] == 1);
+  c = spawn_c("kill", mes, num);
+  struct timespec req = {1, 0}, rem = {77, 0};
+  t0 = now_ms();
+  r = nanosleep(&req, &rem); e = errno;
+  dt = now_ms() - t0;
+  wait_st(c);
+  double remms = rem.tv_sec * 1e3 + rem.tv_nsec / 1e6;
+  snprintf(nm, sizeof nm, "nanosleep(1 s) cut by a SA_RESTART handler: EINTR and rem is what was left (%.0f ms, want about %.0f)", remms, 1000 - dt);
+  CHECK(nm, r == -1 && e == EINTR && remms > 1000 - dt - 30 && remms < 1000 - dt + 30);
+  signal(SIGUSR1, SIG_DFL);
+
+  /* 4: tkill and tgkill of a real-time signal on a full quota */
+  block(SIGRTMIN + 1);
+  long heap0 = heap_used();
+  int n = 0;
+  while (queue_val(me, SIGRTMIN + 1, n) == 0 && n < 100000) n++;
+  long heapfull = heap_used();
+  long tk = __syscall2(SYS_tkill, me, SIGRTMIN + 1), tg = __syscall3(SYS_tgkill, me, me, SIGRTMIN + 1);
+  CHECK("tkill and tgkill of a real-time signal when the user's quota is full: EAGAIN (as Linux)", n == SIGQ_USER && tk == -EAGAIN && tg == -EAGAIN);
+  t0 = now_ms();
+  int drained = drain(SIGRTMIN + 1);
+  dt = now_ms() - t0;
+  long heap1 = heap_used();
+  printf("        (a full quota took %ld bytes of kernel heap; draining %d took %.2f ms)\n", heapfull - heap0, drained, dt);
+  CHECK("... nothing extra was queued, and the kernel heap is back where it was once drained", drained == SIGQ_USER && heap1 == heap0);
+  /* one number queued behind many of another: taking them stays linear */
+  for (int i = 0; i < SIGQ_USER / 2; i++) queue_val(me, SIGRTMIN + 1, i);
+  block(SIGRTMIN + 2);
+  for (int i = 0; i < SIGQ_USER / 2; i++) queue_val(me, SIGRTMIN + 2, i);
+  t0 = now_ms();
+  int okorder = 1;
+  for (int i = 0; i < SIGQ_USER / 2; i++) { sigset_t s2 = one(SIGRTMIN + 2); struct timespec z = {0, 0}; if (sigtimedwait(&s2, &si, &z) != SIGRTMIN + 2 || si.si_value.sival_int != i) okorder = 0; }
+  dt = now_ms() - t0;
+  printf("        (taking %d entries queued behind %d of another number: %.2f ms)\n", SIGQ_USER / 2, SIGQ_USER / 2, dt);
+  CHECK("entries of one number queued behind another's come out in order, and the other's are all still there", okorder && drain(SIGRTMIN + 1) == SIGQ_USER / 2);
+  unblock(SIGRTMIN + 1); unblock(SIGRTMIN + 2);
+
+  /* 5: SI_TIMER claimed by a process still arrives as sent (Linux allows it); the kernel's
+   * timer hook only sees signals the kernel marked (not observable from here) */
+  block(SIGUSR1);
+  memset(&si, 0, sizeof si); si.si_code = SI_TIMER; si.si_value.sival_int = 12;
+  long qr = __syscall3(SYS_rt_sigqueueinfo, me, SIGUSR1, &si);
+  int g = take(SIGUSR1, &si);
+  CHECK("rt_sigqueueinfo with si_code SI_TIMER to oneself: delivered as sent", qr == 0 && g == SIGUSR1 && si.si_code == SI_TIMER && si.si_value.sival_int == 12);
+  /* SI_QUEUE: the kernel writes the sender's pid and uid */
+  memset(&si, 0, sizeof si); si.si_code = SI_QUEUE; si.si_pid = 4242; si.si_uid = 4242;
+  qr = __syscall3(SYS_rt_sigqueueinfo, me, SIGUSR1, &si);
+  g = take(SIGUSR1, &si);
+  CHECK("rt_sigqueueinfo with SI_QUEUE: the kernel fills si_pid and si_uid with the sender's", qr == 0 && g == SIGUSR1 && si.si_pid == me && si.si_uid == getuid());
+  unblock(SIGUSR1);
+
+  /* 8: a loop of nothing but sigtake calls still has its ITIMER_REAL checked */
+  int st = wait_st(spawn_c("takeloop", 0, 0));
+  CHECK("a loop making only raw sigtake calls is still ended by its ITIMER_REAL (SIGALRM, default action)", WIFSIGNALED(st) && WTERMSIG(st) == SIGALRM);
+}
+
+static stack_t uc_stack_seen;
+static volatile int disarm_set_ok, disarm_flags;
+static char altmem2[16384] __attribute__((aligned(16)));
+static void on_alt_change(int s, siginfo_t *si, void *ctx) { /* SS_AUTODISARM handler: change the stack; keep it with uc_stack when asked */
+  (void)si;
+  ucontext_t *uc = ctx;
+  uc_stack_seen = uc->uc_stack;
+  stack_t o, n = {altmem2, 0, sizeof altmem2};
+  sigaltstack(0, &o);
+  disarm_flags = o.ss_flags;
+  disarm_set_ok = sigaltstack(&n, 0) == 0;
+  if (s == SIGUSR2) uc->uc_stack = n;
+}
+
 static void altstack_checks(void) {
   stack_t o, n;
   CHECK("no alternate stack at start: SS_DISABLE", sigaltstack(0, &o) == 0 && o.ss_flags == SS_DISABLE);
@@ -506,7 +668,22 @@ static void altstack_checks(void) {
   sigaltstack(&n, 0);
   raise(SIGUSR1);
   CHECK("SS_DISABLE: SA_ONSTACK handlers use the normal stack again", !in_alt(handler_local_at));
-  install(SIGUSR1, SIG_DFL);
+  /* 7: SS_AUTODISARM: the handler may change the stack; on return the saved one, or the one
+   * the handler wrote into uc_stack, is put back (Linux's sigreturn: restore_altstack) */
+  n.ss_flags = SS_AUTODISARM;
+  sigaltstack(&n, 0);
+  sa.sa_sigaction = on_alt_change; sa.sa_flags = SA_ONSTACK | SA_SIGINFO;
+  sigaction(SIGUSR1, &sa, 0); sigaction(SIGUSR2, &sa, 0);
+  raise(SIGUSR1);
+  sigaltstack(0, &o);
+  CHECK("SS_AUTODISARM handler: sigaltstack reports SS_DISABLE and a change succeeds (no EPERM)", disarm_flags == SS_DISABLE && disarm_set_ok);
+  CHECK("... uc_stack shows the stack as it was set, and on return that stack is back", uc_stack_seen.ss_sp == altmem && uc_stack_seen.ss_flags == (int)SS_AUTODISARM && o.ss_sp == altmem && o.ss_flags == (int)SS_AUTODISARM);
+  raise(SIGUSR2);
+  sigaltstack(0, &o);
+  CHECK("... a stack the handler writes into uc_stack is the one in force after it", o.ss_sp == altmem2 && o.ss_size == sizeof altmem2 && o.ss_flags == 0);
+  n.ss_flags = SS_DISABLE;
+  sigaltstack(&n, 0);
+  install(SIGUSR1, SIG_DFL); install(SIGUSR2, SIG_DFL);
   int st = wait_st(spawn_c("altset", 0, 0));
   CHECK("execve drops the alternate stack", WIFEXITED(st) && WEXITSTATUS(st) == 0);
 }
@@ -675,6 +852,7 @@ int main(int argc, char **argv) {
   wait_checks();
   long_handler_checks();
   restart_checks();
+  review_checks();
   altstack_checks();
   printf("sigtest: %d checks, %d failed\n", checks, fails);
   return fails ? 1 : 0;

@@ -89,8 +89,11 @@ static long sys_pipe2(u32 ufds, int flags) {
   cur->cloexec[fds[0]] = cur->cloexec[fds[1]] = !!(flags & O_CLOEXEC);
   return 0;
 }
-static long sys_nanosleep(u32 ureq) {
+/* As Linux: a handler ends a sleep with EINTR, SA_RESTART or not, and the time left goes
+ * to *rem (written by SIGTAKE_EINTR, kernel/signal.c, from left_uaddr). */
+static long sys_nanosleep(u32 ureq, u32 urem) {
   double now = host_now();
+  cur->left_uaddr = 0;
   if (cur->sleep_until == 0) {
     struct timespec ts;
     if (copy_from_user(&ts, ureq, sizeof ts)) return -EFAULT;
@@ -98,7 +101,8 @@ static long sys_nanosleep(u32 ureq) {
     cur->sleep_until = now + (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1e6;
   }
   if (now >= cur->sleep_until) { cur->sleep_until = 0; return 0; }
-  return block_nr(cur->sleep_until - now); /* as Linux: a handler ends a sleep with EINTR, SA_RESTART or not */
+  cur->left_uaddr = urem;
+  return block_nr(cur->sleep_until - now);
 }
 static long sys_clock_gettime(int clk, u32 uts) {
   double ms = clk == CLOCK_REALTIME ? host_epoch() : host_now();
@@ -287,7 +291,7 @@ static __attribute__((noinline)) long syscall_slow(long nr, long a, long b, long
   case SYS_sysinfo: return sys_sysinfo(a);
   case SYS_ioctl: { struct file *fl = fd_get(a); return !fl ? -EBADF : fl->ops->ioctl ? fl->ops->ioctl(fl, b, c) : -ENOTTY; }
   case SYS_ppoll: return sys_ppoll(a, b, c, d, e);
-  case SYS_nanosleep: return sys_nanosleep(a);
+  case SYS_nanosleep: return sys_nanosleep(a, b);
   case SYS_clock_gettime: return sys_clock_gettime(a, b);
   case SYS_sched_yield: return 0;
   case SYS_gettid: return cur->pid; /* single-thread semantics: the threads area revises it with a thread model */
@@ -341,14 +345,25 @@ static __attribute__((noinline)) long syscall_slow(long nr, long a, long b, long
  * started yet, so the process simply retries it when it resumes. Both helpers are out of
  * line so that the clock read and its floating point stay off the hot path. */
 static __attribute__((noinline)) int slice_over(long nr) {
-  if (cur->sig_kick && sig_kicked(nr)) return 1; /* a signal or a stop: kernel/signal.c */
-  if (nr == SYS_sigtake) return 0; /* a step of signal delivery is never cut: the next call is checked */
+  if (cur->sig_kick) { /* a signal or a stop: kernel/signal.c */
+    if (sig_kicked(nr)) return 1;
+    if (nr == SYS_sigtake) return 0; /* a step of a delivery the kick asked for: no clock read; the next call is checked */
+  }
+  else if (cur->kick_skew) { cur->nsys -= cur->kick_skew; cur->kick_skew = 0; } /* a sigtake put the check off to here */
   double now = host_now();
   if (cur->alarm_at && now >= cur->alarm_at) {
     alarm_check(now);
     if (cur->state != P_RUN) { cur->kick_ret = -ERESTARTSYS; return 1; } /* SIGALRM killed it */
     /* a handler is pending now: if this call would block, block() interrupts it (EINTR);
      * otherwise it runs at the next call */
+  }
+  if (nr == SYS_sigtake) {
+    /* A step of signal delivery is never parked (the libc would run a delivery inside that
+     * step). The slice check moves to the very next call, as sig_kick does it. */
+    u32 add = 255 - (u32)(cur->nsys & 255);
+    cur->nsys += add;
+    cur->kick_skew += add;
+    return 0;
   }
   if (cur->slice_start == 0) { cur->slice_start = now; return 0; }
   return now - cur->slice_start > SLICE_MS;

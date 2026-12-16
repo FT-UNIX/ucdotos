@@ -420,7 +420,15 @@ export async function boot({ kernel, initrd, cmdline = '', screen = null, log = 
         P.wake = resolve;
         const fire = () => { if (P.wake === resolve) { P.wake = null; resolve(); } };
         if (ms === 0) yieldTask(fire);
-        else if (ms > 0) { P.deadline = performance.now() + ms; P.fire = fire; sleepers.add(P); P.timer = setTimeout(() => { turn(); fire(); }, ms); }
+        else if (ms > 0) {
+          // Timers take whole milliseconds and may fire a little early (Node counts from a
+          // cached loop time; browsers drop the fraction). One that fires before the
+          // deadline would make the kernel park the call a second time for the rest, so
+          // the delay is rounded up and an early timer is armed again here.
+          P.deadline = performance.now() + ms; P.fire = fire; sleepers.add(P);
+          const arm = (d) => { P.timer = setTimeout(() => { turn(); const left = P.deadline - performance.now(); if (left > 0) arm(left); else fire(); }, Math.ceil(d)); };
+          arm(ms);
+        }
       });
       sleepers.delete(P);
       clearTimeout(P.timer);

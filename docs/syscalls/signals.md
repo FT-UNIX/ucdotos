@@ -12,19 +12,19 @@ Tests: `bin/sigtest.c`. Benchmark: `bin/sigbench/` and `bin/sigbenchf/`.
 |---|---|---|---|
 | 129 | kill | done (before) | pid > 0, 0, -1, < -1; permissions with enforcement level 2 |
 | 178 | gettid | **new**, single-thread semantics | the pid; the threads area revises it when a thread model lands |
-| 130 | tkill | **new**, single-thread semantics | `tgkill(tid, tid, sig)` without the group check, `si_code` SI_TKILL; the threads area revises it when a thread model lands |
-| 131 | tgkill | done, fixed | tid must equal tgid (one thread per process); now gives `si_code` SI_TKILL, as Linux |
+| 130 | tkill | **new**, single-thread semantics | `tgkill(tid, tid, sig)` without the group check, `si_code` SI_TKILL; EAGAIN for a real-time signal when the receiver's user has its quota full, as Linux; the threads area revises it when a thread model lands |
+| 131 | tgkill | done, fixed | tid must equal tgid (one thread per process); now gives `si_code` SI_TKILL and EAGAIN on a full real-time quota, as Linux |
 | 132 | sigaltstack | **new** | kernel keeps the stack (inherited by fork, dropped by exec); the libc switches to it (section 3.5) |
 | 133 | rt_sigsuspend | done (before) | now through `sig_mask_begin` (section 3.4) |
 | 134 | rt_sigaction | done (before) | `SIG_IGN` now also frees queued real-time entries |
 | 135 | rt_sigprocmask | done (before) | |
 | 136 | rt_sigpending | done, fixed | any sigsetsize up to 8 is accepted and that many bytes are written, as Linux |
 | 137 | rt_sigtimedwait | **new** | the set stays in the mask while it waits; a signal of the set goes to the call, not to a handler; EINTR for a handler of another signal, never restarted; EAGAIN on timeout |
-| 138 | rt_sigqueueinfo | **new** | caller's siginfo; a kernel `si_code` (>= 0) or SI_TKILL only towards oneself (EPERM, checked before ESRCH as Linux) |
+| 138 | rt_sigqueueinfo | **new** | caller's siginfo; a kernel `si_code` (>= 0) or SI_TKILL only towards oneself (EPERM, checked before ESRCH as Linux); with SI_QUEUE the kernel writes the sender's pid and real uid (section 9) |
 | 139 | rt_sigreturn | ENOSYS, on purpose | handlers return normally into the libc; there is no signal frame to return from |
 | 240 | rt_tgsigqueueinfo | **new** | as 138 for one thread; tid must equal tgid |
 | 73 | ppoll | changed | the signal mask argument (5th, sigsetsize must be 8) and the time left written back to the timeout, as Linux; never restarted after a handler |
-| 101 | nanosleep | changed | never restarted after a handler, SA_RESTART or not (Linux; the time area moves nanosleep to `kernel/time.c`) |
+| 101 | nanosleep | changed | never restarted after a handler, SA_RESTART or not, and the time left is written to `rem` (Linux; the time area moves nanosleep to `kernel/time.c`) |
 | 521 | sigtake (private) | changed | the libc's side of delivery: new restore mask, flags and fields (section 3.3) |
 
 C library, new: `sigtimedwait`, `sigwaitinfo`, `sigwait`, `sigqueue`, `sigaltstack`,
@@ -57,23 +57,38 @@ thread they equal `sigprocmask` and `tgkill`), `signalfd` (linux-only area, whic
   point, so a higher signal could run before a second instance of a lower one).
 - **nanosleep and ppoll end with EINTR after any handler** (they restarted after a
   SA_RESTART handler before; ARCHITECTURE.md already said a sleep never restarts).
+  nanosleep writes the time left to `rem`; `sleep()` returns the whole seconds it did not
+  sleep and `usleep()` fails with EINTR, as glibc (`sleep(2)` cut at 20 ms returns 1).
 
 ## 3. Design
 
 ### 3.1 Pending signals and their siginfo
 
 - Standard signals (1 to 31) are bits in `proc->sig_pending`, with their siginfo in
-  `proc->sig_info[sig - 1]`: a `struct ksig { s32 code; u32 w[3]; }`, where `w[0..2]` are
-  the first three words of Linux's siginfo union (offsets 12, 16, 20: pid, uid, status or
-  value; for timers id, overrun, value). 16 bytes a signal. `struct proc` lost the three
-  `[65]` arrays it had (780 bytes) for 496 bytes plus 22 bytes of new fields.
-- Real-time signals (32 to 64) queue. Each send is one block of the kernel heap
-  (`struct sigq`, 28 bytes, 48 with the allocator's header), charged to the **real uid of
-  the receiver**, as Linux's RLIMIT_SIGPENDING. One user may have `SIGQ_USER` (1024)
-  pending in all its processes, about 48 KiB of kernel heap at most, and cannot use up
-  another user's. At most `NPROC` uids can hold entries at once (a table of 64 slots).
-  When a user's quota is full, `sigqueue` gets EAGAIN and `kill()` still makes the signal
-  pending without its own siginfo (the receiver sees SI_USER from pid 0), both as Linux.
+  `proc->sig_info[sig - 1]`: a `struct ksig { s32 code; u32 w[3]; u32 ktag; }`, where
+  `w[0..2]` are the first three words of Linux's siginfo union (offsets 12, 16, 20: pid,
+  uid, status or value; for timers id, overrun, value), and `ktag` is a word only the
+  kernel sees (section 3.3). 20 bytes a signal. `struct proc` lost the three `[65]` arrays
+  it had (780 bytes) for 620 bytes of siginfo, 132 bytes of real-time queue heads and about
+  30 bytes of other new fields.
+- Real-time signals (32 to 64) queue. Each send takes one entry (`struct sigq`, 32 bytes),
+  charged to the **real uid of the receiver**, as Linux's RLIMIT_SIGPENDING. One user may
+  have `SIGQ_USER` (1024) pending in all its processes and cannot use up another user's.
+  At most `NPROC` uids can hold entries at once (a table of 64 slots).
+- Entries come from **slabs** of 32 (1,056 bytes of kernel heap each with the allocator's
+  header), taken when no entry is free and given back as soon as all 32 are free: one
+  kmalloc per 32 sends at most, and the heap is back where it was once the queues are empty.
+  A full quota takes 33,792 bytes, measured by `sigtest` (49,152 with one kmalloc of 48
+  bytes per entry, measured the same way before the change); the machine's worst case (64
+  uids, which needs root) is about 2.1 MiB instead of 3 MiB.
+- Each real-time signal number has its own queue, a ring kept by its last entry
+  (`proc->rtq[]`, 132 bytes a process). Sending, taking and dropping are O(1) per entry: no
+  walk of other numbers' entries, no "is any left" scan. Each entry keeps the index of the
+  per-uid slot it was charged to, and each process keeps the slot it last used, so the
+  64-slot scan runs only when a uid gets its first entry anywhere.
+  When a user's quota is full, `sigqueue`, `tkill` and `tgkill` get EAGAIN and `kill()`
+  still makes the signal pending without its own siginfo (the receiver sees SI_USER from
+  pid 0), all as Linux.
 - Order: the lowest number first; one number's entries in the order they were sent.
 - Entries go back to the heap when taken, when `SIG_IGN` is set, and when the process
   ends (`sig_flush` from `proc_exit`). exec keeps them, fork does not copy them.
@@ -116,19 +131,43 @@ path, which runs `deliver()`. What changed:
   the call writes its time left) into `deliver()`'s locals; a restart gets them back with
   `SIGTAKE_RESUME`, an EINTR uses them in `SIGTAKE_EINTR`. When no handler runs, nothing
   moves and no call is added.
-- **`sigtake` is never preempted by the time slice**, so a step of delivery cannot be cut
-  in two. The slice is checked at the next call.
+- **The temporary mask travels with the delivery too.** sigsuspend and ppoll with a mask
+  swap the mask on their first entry (`sig_mask_begin`). When a handler is about to run,
+  `SIGTAKE_FIRST` hands the saved mask to `deliver()` (`t.saved_mask`, flag
+  `SIGTAKE_HELD_MASK`) and the kernel forgets the call. The handlers still run with the
+  temporary mask, as Linux, and `SIGTAKE_EINTR` puts the saved mask back at the end. A
+  `raise()`, `sigprocmask()`, ppoll or sigsuspend inside the handler therefore starts
+  afresh and cannot restore or reuse the outer call's mask (before, `in_sigsuspend` stayed
+  set while the handlers ran, and such a call put the saved mask back too early).
+- **rt_sigtimedwait waits only while it waits.** Its set (`sigwait_set`) is cleared when a
+  handler is about to run (the call then ends with EINTR), so the signals of the set are
+  delivered normally afterwards. If a signal of the set is pending when the process wakes,
+  no handler runs first: the retried call takes that signal, as Linux, and the handlers run
+  at the program's next system call (the kick stays).
+- **`sigtake` is never parked by the time slice**: the libc would run a delivery inside
+  that step. When a `sigtake` lands on the slice check, the clock and ITIMER_REAL are still
+  looked at, and the check itself moves to the very next call (as a kick does). A program
+  that loops on raw `sigtake` calls alone is therefore never parked, like a loop with no
+  system call at all (section 5), but its ITIMER_REAL still fires.
 
 Other areas' hooks at these steps are function pointers in `kernel/signal.c`, NULL until
 the area sets them at kernel start: `sig_hook_interrupted` (time: `time_sleep_interrupted`)
 at `SIGTAKE_FIRST`; `sig_hook_eintr[0]` (time: `time_sleep_eintr`) and `sig_hook_eintr[1]`
-(IPC: `ipc_call_ended`) at `SIGTAKE_EINTR`; `sig_on_dequeue` (time: POSIX timers) when an
-`SI_TIMER` signal is taken.
+(IPC: `ipc_call_ended`) at `SIGTAKE_EINTR`; `sig_on_dequeue` (time: POSIX timers) when a signal sent with
+`sig_send_timer` is taken. Only the kernel can send that way: a process may still claim
+`si_code` SI_TIMER with `rt_sigqueueinfo`, as on Linux, but such a signal never reaches the
+hook, so it cannot hand the timer code a timer id it chose. The time area calls
+`sig_send_timer` instead of `sig_send_info` for timer expiries (Linux marks such entries
+the same way, with a flag on the queue entry). `struct ksig` has a word for the kernel only,
+`ktag`: a `sig_send_timer` caller puts its signal generation there and finds it again in
+the `struct ksig` that `sig_on_dequeue` receives (Linux's `si_sys_private`), so a timer that
+was re-armed or deleted can recognise a stale signal; every other send stores 0 there.
 
 ### 3.4 Calls with a temporary mask
 
-`sig_mask_begin(set)` on the first entry and `sig_mask_end()` on a normal return; an EINTR
-return puts the old mask back through `SIGTAKE_EINTR`. Used by `rt_sigsuspend` and
+`sig_mask_begin(set)` on the first entry and `sig_mask_end()` on a normal return; when a
+handler runs, the old mask goes to the libc with the delivery and comes back through
+`SIGTAKE_EINTR` (section 3.3). Used by `rt_sigsuspend` and
 `ppoll`; the files area's `pselect6` and the linux-only area's `epoll_pwait` switch to them
 when they merge.
 
@@ -139,9 +178,30 @@ unknown flags, ENOMEM under `MINSIGSTKSZ`), inherits on fork, drops on exec. Onl
 program knows its stack pointer, so the switch is in the libc: a handler with
 `SA_ONSTACK` gets the C stack (wasm's `__stack_pointer`) on the alternate stack, through a
 few lines of inline assembly in `call_on_stack`. The engine's own call stack (wasm locals,
-return addresses) cannot move; it is not in memory. The libc answers `SS_ONSTACK` and EPERM
-from its own state. Tested at -O0, -O1, -O2, -Os, -O3 (57 of 57 each, with the kernel and
-libc built at that level).
+return addresses) cannot move; it is not in memory. Tested at -O0, -O1, -O2, -Os, -O3 (57
+of 57 each, with the kernel and libc built at that level; before the review of 2026-12-04).
+
+**On the stack or not** is inferred as Linux's `on_sig_stack()` does: the stack pointer
+(`__stack_pointer`) is inside the stack, and never with SS_AUTODISARM. No flag records it,
+so the answer stays right however a handler is left (a future longjmp out of an SA_ONSTACK
+handler included), and option B below can use the same rule. The libc answers SS_ONSTACK
+and EPERM this way.
+
+**Around each handler**, as Linux: the stack in force is saved (and shown in `uc_stack` for
+SA_SIGINFO handlers); SS_AUTODISARM turns it off while any handler runs, so the handler may
+set a new one (no EPERM); when the handler returns, the saved stack, or the one the handler
+wrote into `uc_stack`, is put back (Linux's sigreturn, `restore_altstack`). The kernel is
+told only when that differs from what it holds, so a plain SS_AUTODISARM handler costs no
+system call. While such a handler runs, the kernel's copy still shows the stack (a fork
+inside the handler gives the child that stack, where Linux would give none).
+
+**What the alternate stack is worth in WebAssembly.** A wasm stack overflow is a trap of
+the engine, which ends the process (`proc_crashed`); it never becomes SIGSEGV, and nothing
+runs a handler for it. sigaltstack is therefore there for programs that use it and for
+`lx`, not as a way to survive a stack overflow. Also, the alternate stack has no guard: the
+main stack sits below the data (`--stack-first`), so an overflow of it runs off the bottom of memory and traps,
+but a handler that overflows an alternate stack in the data or heap silently writes over
+whatever lies below it. Size it generously (SIGSTKSZ or more).
 
 **Known difference:** a raw `sigaltstack` system call made inside such a handler reports
 flags 0 where Linux reports `SS_ONSTACK` (the conformance run of 2026-12-01 found it). The
@@ -180,6 +240,26 @@ pending (the scan ran on every blocking call too).
 a round trip `sigqueue` + `sigwaitinfo` took 1.43 to 2.08 ms against 1.08 to 1.49 ms for a
 1-byte pipe round trip: both are dominated by the host's wake-up of the other process (a
 turn of the event loop), not by the signal code.
+
+**Short timeouts (review of 2026-12-04).** The host rounds a wait's delay up to whole
+milliseconds and arms its timer again if it fires before the deadline (`boot/host.mjs`,
+`makeBlock`), so a timed call is never woken early and never parks a second time for a
+fraction of a millisecond. `sigbench timeouts` (sigtimedwait with nothing coming, 20 runs,
+median in ms; Node, two rounds each, load 7 to 13):
+
+| timeout | before | after |
+|---|---|---|
+| 0.1 ms | 1.18, 1.19 | 1.18, 1.21 |
+| 1 ms | 1.16, 1.18 | 1.16, 1.17 |
+| 1.5 ms | 2.31, 2.32 | 2.17, 2.18 |
+| 2.5 ms | 3.33, 3.35 | 3.20, 3.21 |
+| 5 ms | 5.19, 5.22 | 5.21, 5.21 |
+
+Node's timers never wait less than 1 ms, so 0.1 ms still takes about 1.2 ms. What went is
+the second park: before, 1.5 ms armed a 1 ms timer, woke early, and parked again for the
+last 0.5 ms (another 1 ms timer). Chromium was not measured (section 8). How the kernel
+serves waits under a millisecond, and the 4 ms clamp browsers put on nested timers, are not
+changed here.
 
 ## 5. The hard part: a signal to a program that makes no system call
 
@@ -238,7 +318,7 @@ the libc's locals, so it is per thread by construction.
 
 ## 7. Tests
 
-- `bin/sigtest.c`, in `make test` (`tools/test.sh`): 65 checks, 0 failed. Layout of
+- `bin/sigtest.c`, in `make test` (`tools/test.sh`): 82 checks, 0 failed. Layout of
   siginfo_t and stack_t; queueing, order and siginfo; standard signals not queued; handler
   order; per-user limits, the quota coming back, one user not starving another; EPERM,
   ESRCH, EINVAL cases; sigtimedwait and sigwaitinfo (timeout, another process, a signal with
@@ -253,11 +333,47 @@ the libc's locals, so it is per thread by construction.
   2026-12-01: seeds 21, 22, 24, 31, 32, 33, 200,000 calls each with 6 workers (at least
   208,000 system calls seen each): heap difference 0, quota whole, nothing stuck.
 - `kfuzz regress`: 7 seeds, PASS, on this branch.
+- The review of 2026-12-04 added 17 checks (`review_checks()` and the end of
+  `altstack_checks()`), one or more per finding: an rt_sigtimedwait cut by EINTR leaving its
+  set behind; a waited and a handled signal arriving together; nested deliveries inside
+  sigsuspend and ppoll with a mask (and the mirror case); `sleep()` and `nanosleep()` time
+  left; tkill and tgkill EAGAIN; the kernel heap after a full quota; one number queued
+  behind another; SI_TIMER and SI_QUEUE from `rt_sigqueueinfo`; a loop of raw `sigtake`
+  calls ended by ITIMER_REAL; SS_AUTODISARM handlers changing the stack; `ucontext_t`
+  order. Run against the tree before the fixes, 14 of them fail and the other 3 pass (the
+  heap returning to its start, the order behind another number, SI_TIMER delivered as
+  sent). The forged SI_TIMER case is not observable from a program while no timer code
+  sets `sig_on_dequeue`.
 
 ## 8. Not tested
 
 - Sending to another uid with permission enforcement (EPERM paths of `rt_sigqueueinfo`).
 - `rt_sigtimedwait` while the process is stopped and continued.
 - More than 64 distinct uids holding queued entries at once (EAGAIN by design).
-- Chromium and Firefox: everything above ran under Node only.
+- Chromium and Firefox: everything above ran under Node only, the short-timeout figures
+  of section 4 included.
 - The real desktop with this branch (no screenshot run).
+
+## 9. Differences from Linux
+
+Kept on purpose or forced by WebAssembly; each is small and listed so nobody has to find it.
+
+- **SI_QUEUE's `si_pid` and `si_uid` are written by the kernel.** Linux keeps whatever the
+  caller of `rt_sigqueueinfo` put there (glibc's `sigqueue` fills them with `getpid()` and
+  `getuid()`). Here the kernel writes the sender's pid and real uid for SI_QUEUE, so the
+  receiver can trust them and `sigqueue()` makes two system calls fewer than before (now two:
+  `rt_sigqueueinfo`, then `sigtake` for a handler of a signal sent to oneself). Other
+  negative codes keep the caller's words, as Linux. To go back to Linux's rule: remove the
+  SI_QUEUE line in `sigqueue_to` (kernel/signal.c) and fill the fields in the libc again.
+- **A raw `sigaltstack` call inside an SA_ONSTACK handler reports flags 0**, not SS_ONSTACK
+  (section 3.5, the open options A, B, C). The libc's `sigaltstack()` answers as Linux.
+- **During an SS_AUTODISARM handler the kernel still holds the stack** (section 3.5).
+- **A handler for a signal that arrives with a waited one runs at the next system call
+  after `sigtimedwait` returns**, not before the call returns to the program as Linux's
+  return-to-user path does. The libc wrapper could run it at once, but that costs one
+  `sigtake` on every successful wait of a program with handlers.
+- **A loop of raw `sigtake` calls is never parked by the time slice** (section 3.3).
+- **`rt_sigreturn` is ENOSYS** (section 1): handlers return normally into the libc.
+- Fixed in the review of 2026-12-04, no longer a difference: `ucontext_t` now has Linux's
+  field order (`uc_flags`, `uc_link`, `uc_stack`, `uc_mcontext`, `uc_sigmask`); only the
+  libc builds it, so the change cost nothing.

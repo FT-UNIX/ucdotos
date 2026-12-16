@@ -490,14 +490,17 @@ struct sigtake {
   u64 oldmask;
   s32 signo, code, pid, status; /* code: Linux's si_code: 0 kill, 0x80 kernel, CLD_* for SIGCHLD */
   u32 uid;                      /* pid, uid, status: siginfo's words at offsets 12, 16, 20 (status is si_value for SI_QUEUE) */
-  u32 interrupted;              /* with SIGTAKE_FIRST: bit 0 a blocking call was cut short, bit 1 it never restarts */
+  u32 interrupted;              /* with SIGTAKE_FIRST: bit 0 a blocking call was cut short, bit 1 it never restarts,
+                                 * bit 2 (SIGTAKE_HELD_MASK) saved_mask holds the mask a sigsuspend or ppoll swapped out */
   double deadline;              /* with SIGTAKE_FIRST: the interrupted call's deadline (host ms), held by the libc while handlers run */
   u32 left_uaddr;               /* with it: where that call reports the time it had left (a struct timespec), or 0 */
   u32 pad;
+  u64 saved_mask;               /* with bit 2: the mask to put back when the call ends (SIGTAKE_EINTR or SIGTAKE_RESUME) */
 };
+#define SIGTAKE_HELD_MASK 4 /* in sigtake.interrupted */
 #define SIGTAKE_FIRST 1 /* sigtake flags (third argument): see sys_sigtake in kernel/signal.c */
 #define SIGTAKE_EINTR 2
-#define SIGTAKE_RESUME 4 /* the call restarts: give it back t.deadline */
+#define SIGTAKE_RESUME 4 /* the call restarts: give it back t.deadline (and t.saved_mask, with SIGTAKE_HELD_MASK) */
 struct k_itimerval {
   s64 interval_sec;
   long interval_usec;

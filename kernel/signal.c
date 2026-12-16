@@ -33,92 +33,134 @@ static u64 deliverable(struct proc *p) {
 /* ---- pending signals and their siginfo ----
  * A standard signal (1 to 31) is not queued: while one is pending, another of the same
  * number is dropped and the first one's siginfo is kept, in sig_info[]. A real-time signal
- * (32 to 64) is queued: each send takes one small block of the kernel heap, charged to the
- * real uid of the receiver, as Linux's RLIMIT_SIGPENDING: one user may have at most
- * SIGQ_USER of them pending, in all its processes, and cannot use up anyone else's.
- * Delivery order: the lowest signal number first; entries of one number in the order sent. */
-struct sigq { struct sigq *next; u32 uid; u8 sig; struct ksig info; };
-static struct { u32 uid, n; } uq[NPROC]; /* queued entries per uid; at most NPROC uids can hold any */
+ * (32 to 64) is queued: each send takes one entry, charged to the real uid of the receiver,
+ * as Linux's RLIMIT_SIGPENDING: one user may have at most SIGQ_USER of them pending, in all
+ * its processes, and cannot use up anyone else's.
+ * Delivery order: the lowest signal number first; entries of one number in the order sent.
+ * Every step below is O(1) per entry: one queue per signal number, and the uid's slot is
+ * kept in the entry. */
+struct sigslab;
+struct sigq { struct sigq *next; struct sigslab *slab; u8 sig, uqs, kflags; struct ksig info; };
+#define SIGQ_KTIMER 1 /* kflags: sent by the kernel's POSIX timers (sig_send_timer), not by a process */
 
-static u32 *uq_count(u32 uid, int add) {
+/* Entries come from slabs: blocks of SIGQ_SLAB entries taken from the kernel heap when none
+ * is free and given back as soon as all their entries are free. One kmalloc per SIGQ_SLAB
+ * sends at most, no allocator header per entry (32 bytes an entry instead of 48), and the
+ * heap is back where it was once the queues are empty. */
+#define SIGQ_SLAB 32
+struct sigslab { struct sigslab *prev, *next; struct sigq *free; u32 used; struct sigq e[SIGQ_SLAB]; };
+static struct sigslab *slabs_part; /* slabs with at least one free entry */
+static void slab_unlink(struct sigslab *s) {
+  if (s->prev) s->prev->next = s->next; else slabs_part = s->next;
+  if (s->next) s->next->prev = s->prev;
+}
+static struct sigq *sigq_alloc(void) {
+  struct sigslab *s = slabs_part;
+  if (!s) {
+    if (!(s = kmalloc(sizeof *s))) return NULL;
+    s->used = 0; s->free = NULL; s->prev = s->next = NULL;
+    for (int i = SIGQ_SLAB - 1; i >= 0; i--) { s->e[i].slab = s; s->e[i].next = s->free; s->free = &s->e[i]; }
+    slabs_part = s;
+  }
+  struct sigq *q = s->free;
+  s->free = q->next;
+  s->used++;
+  if (!s->free) slab_unlink(s); /* full: off the list */
+  return q;
+}
+
+/* Queued entries per uid. A slot holds key uid + 1 (0: never used); a key is in at most one
+ * slot, so a process can keep the slot it last used (proc->uq_slot) and skip the scan.
+ * A slot whose count is 0 is free for another uid. At most NPROC uids can hold entries. */
+static struct { u32 key, n; } uq[NPROC];
+static int uq_slot(struct proc *p, u32 uid) {
+  u32 key = uid + 1, c = p->uq_slot;
+  if (c < NPROC && uq[c].key == key) return (int)c;
   int free_slot = -1;
   for (int i = 0; i < NPROC; i++) {
-    if (uq[i].n && uq[i].uid == uid) return &uq[i].n;
+    if (uq[i].key == key) { p->uq_slot = (u8)i; return i; }
     if (!uq[i].n && free_slot < 0) free_slot = i;
   }
-  if (!add || free_slot < 0) return NULL;
-  uq[free_slot].uid = uid;
-  return &uq[free_slot].n;
+  if (free_slot >= 0) { uq[free_slot].key = key; p->uq_slot = (u8)free_slot; }
+  return free_slot;
 }
 static void sigq_free(struct sigq *q) {
-  u32 *n = uq_count(q->uid, 0);
-  if (n && *n) (*n)--;
-  kfree(q);
+  if (uq[q->uqs].n) uq[q->uqs].n--;
+  struct sigslab *s = q->slab;
+  int was_full = !s->free;
+  q->next = s->free; s->free = q;
+  if (--s->used == 0) { if (!was_full) slab_unlink(s); kfree(s); return; }
+  if (was_full) { s->prev = NULL; s->next = slabs_part; if (slabs_part) slabs_part->prev = s; slabs_part = s; }
 }
-static int sigq_has(struct proc *p, int sig) {
-  for (struct sigq *q = p->sigq_head; q; q = q->next) if (q->sig == sig) return 1;
-  return 0;
-}
+/* The queue of one real-time signal is a ring: rtq[i] is its last entry, whose next is the first. */
+#define RTQ(p, sig) ((p)->rtq[(sig) - SIGRT_FIRST])
 /* make sig pending with this siginfo; -EAGAIN when a real-time signal finds no room */
-static int enqueue(struct proc *p, int sig, const struct ksig *info) {
+static int enqueue(struct proc *p, int sig, const struct ksig *info, int kflags) {
   if (sig < SIGRT_FIRST) {
-    if (!(p->sig_pending & BIT(sig))) p->sig_info[sig - 1] = *info;
+    if (!(p->sig_pending & BIT(sig))) {
+      p->sig_info[sig - 1] = *info;
+      if (!(kflags & SIGQ_KTIMER)) p->sig_info[sig - 1].ktag = 0;
+      if (kflags & SIGQ_KTIMER) p->sig_ktimer |= (u32)BIT(sig); else p->sig_ktimer &= ~(u32)BIT(sig);
+    }
     p->sig_pending |= BIT(sig);
     return 0;
   }
-  u32 uid = fscred[p->pid].uid, *n = uq_count(uid, 1);
-  struct sigq *q = n && *n < SIGQ_USER ? kmalloc(sizeof *q) : NULL;
+  int slot = uq_slot(p, fscred[p->pid].uid);
+  struct sigq *q = slot >= 0 && uq[slot].n < SIGQ_USER ? sigq_alloc() : NULL;
   if (!q) {
     /* As Linux: kill() of a real-time signal still makes it pending, without its own
      * siginfo (the receiver sees SI_USER from pid 0); sigqueue and the kernel get EAGAIN. */
-    if (info->code != SI_USER) return -EAGAIN;
+    if (info->code != SI_USER || kflags) return -EAGAIN;
     p->sig_pending |= BIT(sig);
     return 0;
   }
-  (*n)++;
-  q->next = NULL; q->uid = uid; q->sig = (u8)sig; q->info = *info;
-  if (p->sigq_tail) p->sigq_tail->next = q; else p->sigq_head = q;
-  p->sigq_tail = q;
+  uq[slot].n++;
+  q->uqs = (u8)slot; q->sig = (u8)sig; q->kflags = (u8)kflags; q->info = *info;
+  if (!(kflags & SIGQ_KTIMER)) q->info.ktag = 0;
+  struct sigq *t = RTQ(p, sig);
+  if (t) { q->next = t->next; t->next = q; } else q->next = q;
+  RTQ(p, sig) = q;
   p->sig_pending |= BIT(sig);
   return 0;
 }
-/* Called with each signal of code SI_TIMER as it is taken (by a handler's delivery,
- * sigtimedwait or signalfd): POSIX timers set si_overrun and re-arm there (kernel/time.c). */
+/* Called with each signal a POSIX timer sent (sig_send_timer) as it is taken (by a handler's
+ * delivery, sigtimedwait or signalfd): the timer sets si_overrun and re-arms there
+ * (kernel/time.c). A process can claim si_code SI_TIMER with rt_sigqueueinfo, as on Linux;
+ * such a signal never reaches this hook, since only the kernel sets SIGQ_KTIMER. */
 void (*sig_on_dequeue)(struct proc *p, int sig, struct ksig *info);
-static void dequeue_raw(struct proc *p, int sig, struct ksig *out);
-static void dequeue(struct proc *p, int sig, struct ksig *out) {
-  dequeue_raw(p, sig, out);
-  if (sig_on_dequeue && out->code == SI_TIMER) sig_on_dequeue(p, sig, out);
-}
 /* take one pending sig and its siginfo */
-static void dequeue_raw(struct proc *p, int sig, struct ksig *out) {
-  if (sig < SIGRT_FIRST) { *out = p->sig_info[sig - 1]; p->sig_pending &= ~BIT(sig); return; }
-  for (struct sigq *prev = NULL, *q = p->sigq_head; q; prev = q, q = q->next) {
-    if (q->sig != sig) continue;
+static void dequeue(struct proc *p, int sig, struct ksig *out) {
+  int ktimer = 0;
+  if (sig < SIGRT_FIRST) {
+    *out = p->sig_info[sig - 1];
+    ktimer = (p->sig_ktimer & (u32)BIT(sig)) != 0;
+    p->sig_pending &= ~BIT(sig); p->sig_ktimer &= ~(u32)BIT(sig);
+  } else if (RTQ(p, sig)) {
+    struct sigq *t = RTQ(p, sig), *q = t->next;
+    if (q == t) { RTQ(p, sig) = NULL; p->sig_pending &= ~BIT(sig); }
+    else t->next = q->next;
     *out = q->info;
-    if (prev) prev->next = q->next; else p->sigq_head = q->next;
-    if (p->sigq_tail == q) p->sigq_tail = prev;
+    ktimer = q->kflags & SIGQ_KTIMER;
     sigq_free(q);
-    if (!sigq_has(p, sig)) p->sig_pending &= ~BIT(sig);
-    return;
+  } else { /* pending without an entry (the user's quota was full) */
+    memset(out, 0, sizeof *out);
+    p->sig_pending &= ~BIT(sig);
   }
-  memset(out, 0, sizeof *out); /* pending without an entry (the user's quota was full) */
-  p->sig_pending &= ~BIT(sig);
+  if (ktimer && sig_on_dequeue && out->code == SI_TIMER) sig_on_dequeue(p, sig, out);
 }
 /* drop every pending instance of the signals in m */
 static void discard(struct proc *p, u64 m) {
   m &= p->sig_pending;
   p->sig_pending &= ~m;
-  if (!(m >> (SIGRT_FIRST - 1))) return; /* no real-time signal among them */
-  struct sigq *prev = NULL, *q = p->sigq_head;
-  while (q) {
-    struct sigq *next = q->next;
-    if (m & BIT(q->sig)) {
-      if (prev) prev->next = next; else p->sigq_head = next;
-      if (p->sigq_tail == q) p->sigq_tail = prev;
-      sigq_free(q);
-    } else prev = q;
-    q = next;
+  p->sig_ktimer &= ~(u32)m;
+  for (u64 rt = m >> (SIGRT_FIRST - 1); rt; rt &= rt - 1) {
+    int sig = __builtin_ctzll(rt) + SIGRT_FIRST;
+    struct sigq *t = RTQ(p, sig);
+    if (!t) continue;
+    RTQ(p, sig) = NULL;
+    struct sigq *q = t->next;
+    t->next = NULL;
+    while (q) { struct sigq *n = q->next; sigq_free(q); q = n; }
   }
 }
 static void after_unblock(struct proc *p);
@@ -141,8 +183,10 @@ u64 sig_pending_set(struct proc *p) { return p->sig_pending; } /* a queued real-
 
 /* A call that waits with a temporary signal mask, as sigsuspend, ppoll and pselect6 do. On
  * its first entry: the mask is swapped (a retry keeps it). On a normal return: the old mask
- * comes back. When a handler ends the call with EINTR, deliver()'s SIGTAKE_EINTR puts the
- * old mask back after the handlers, as Linux does. */
+ * comes back. When a handler is about to run, SIGTAKE_FIRST hands the old mask to the libc's
+ * deliver() and the call is over as far as the kernel knows (in_sigsuspend 0), so calls made
+ * inside the handler start afresh; SIGTAKE_EINTR puts the old mask back after the handlers,
+ * as Linux does. */
 long sig_mask_begin(u64 set) {
   struct proc *p = cur;
   if (p->in_sigsuspend) return 0;
@@ -211,7 +255,7 @@ static void apply_default(struct proc *p, int sig) {
 /* Send sig with this siginfo. As Linux: a blocked signal is kept pending even when its
  * action is to ignore it (sigwait, sigtimedwait and signalfd rely on that); an unblocked
  * ignored one is dropped; an unblocked one with the default action acts at once. */
-int sig_send_info(struct proc *p, int sig, const struct ksig *info) {
+static int send(struct proc *p, int sig, const struct ksig *info, int kflags) {
   if (sig <= 0 || sig > 64 || p->state != P_RUN) return 0;
   if (sig == SIGKILL) { proc_exit(p, 256 + SIGKILL); host_wake(p->pid); return 0; }
   if (sig == SIGCONT) cont(p);
@@ -223,7 +267,7 @@ int sig_send_info(struct proc *p, int sig, const struct ksig *info) {
     if (h == 0 && (BIT(sig) & DFL_IGNORE)) return 0;        /* ignored by default */
     if (h == 0 || sig == SIGSTOP) { apply_default(p, sig); return 0; }
   }
-  int r = enqueue(p, sig, info);
+  int r = enqueue(p, sig, info, kflags);
   if (r) return r;
   if (p->sigwait_set & BIT(sig)) { host_wake(p->pid); return 0; } /* rt_sigtimedwait takes it */
   if (blocked) return 0;
@@ -234,15 +278,21 @@ int sig_send_info(struct proc *p, int sig, const struct ksig *info) {
   sig_kick(p);
   return 0;
 }
+int sig_send_info(struct proc *p, int sig, const struct ksig *info) { return send(p, sig, info, 0); }
+/* For POSIX timers (kernel/time.c): as sig_send_info, and the signal reaches sig_on_dequeue
+ * when it is taken. Only the kernel can mark a signal this way. */
+int sig_send_timer(struct proc *p, int sig, const struct ksig *info) { return send(p, sig, info, SIGQ_KTIMER); }
 /* code, from_pid and status go to siginfo: code is Linux's si_code (0 kill, 0x80 kernel, CLD_* for
- * SIGCHLD); si_uid is the real uid of from_pid (the sender, or the child for SIGCHLD) */
-void sig_send(struct proc *p, int sig, int code, int from_pid, int status) {
+ * SIGCHLD); si_uid is the real uid of from_pid (the sender, or the child for SIGCHLD).
+ * Returns what sig_send_info returns. */
+int sig_send(struct proc *p, int sig, int code, int from_pid, int status) {
   struct ksig k;
   k.code = code;
   k.w[0] = (u32)from_pid;
   k.w[1] = from_pid > 0 && from_pid < NPROC ? fscred[from_pid].uid : 0;
   k.w[2] = (u32)status;
-  sig_send_info(p, sig, &k);
+  k.ktag = 0;
+  return send(p, sig, &k, 0);
 }
 
 /* At a system call entry, when the process was kicked. Returns 1 when the call must not
@@ -253,7 +303,10 @@ int sig_kicked(long nr) {
   p->nsys -= p->kick_skew;
   p->kick_skew = 0;
   /* the libc's own delivery call is never intercepted: the kick waits for the next call */
-  if (nr == SYS_sigtake) { sig_kick(p); return 0; }
+  if (nr == SYS_sigtake) { /* the kick waits for the next call, if it still has work */
+    if (p->stopped || deliverable(p)) sig_kick(p);
+    return 0;
+  }
   if (p->stopped) {
     sig_kick(p); /* check again when it is woken */
     p->nsys--;
@@ -261,6 +314,9 @@ int sig_kicked(long nr) {
     p->kick_ret = -ERESTARTSYS;
     return 1;
   }
+  /* An rt_sigtimedwait being retried finds a signal of its set: it takes it, as Linux does,
+   * and the handlers run right after it returns (the kick stays). */
+  if (nr == SYS_rt_sigtimedwait && (p->sig_pending & p->sigwait_set)) { sig_kick(p); return 0; }
   if (deliverable(p)) {
     p->sigwait_set = 0; /* an rt_sigtimedwait being retried is interrupted: it ends with EINTR */
     p->nsys--; /* the call is made again after the handlers */
@@ -300,11 +356,17 @@ long sig_interrupt(int norestart) {
  *    cannot take the outer call's EINTR.
  *    When a handler is about to run, t.deadline also takes the call's deadline
  *    (sleep_until), so a timed call inside the handler cannot use it or clear it.
+ *    A call with a temporary mask (sigsuspend, ppoll with a mask) hands its saved mask over
+ *    the same way (t.saved_mask, SIGTAKE_HELD_MASK), so a call inside the handler that
+ *    swaps the mask itself, or a delivery nested in the handler, cannot take it.
+ *    An rt_sigtimedwait that was waiting stops waiting when a handler is about to run (it
+ *    ends with EINTR); if a signal of its set is pending, no handler runs now: the call is
+ *    made again, takes that signal, and the handlers run after it.
  *  - SIGTAKE_EINTR (the last call, when the libc decided the call fails with EINTR): end
- *    that call: no deadline is left, sigsuspend's mask is put back. t.deadline carries the
+ *    that call: no deadline is left, the saved mask is put back. t.deadline carries the
  *    call's deadline again, for a call that reports the time it had left.
- *  - SIGTAKE_RESUME (the last call, when the call restarts and had a deadline): it gets
- *    t.deadline back.
+ *  - SIGTAKE_RESUME (the last call, when the call restarts and had a deadline or a saved
+ *    mask): it gets t.deadline back; a saved mask is put back.
  * Returns the next signal to run a handler for, or 0 when there is none. */
 static long sys_sigtake(u32 uout, u32 umask, u32 flags) {
   struct proc *p = cur;
@@ -313,6 +375,11 @@ static long sys_sigtake(u32 uout, u32 umask, u32 flags) {
     if (copy_from_user(&r, uout, sizeof r)) return -EFAULT;
     p->sleep_until = r.deadline;
     p->left_uaddr = r.left_uaddr;
+    if (r.interrupted & SIGTAKE_HELD_MASK) { /* not reached today: a held mask always ends the call with EINTR */
+      p->sig_blocked = r.saved_mask & ~UNBLOCKABLE;
+      after_unblock(p);
+      return p->state == P_RUN ? 0 : -ERESTARTSYS;
+    }
     return 0;
   }
   if (flags & SIGTAKE_EINTR) {
@@ -321,7 +388,7 @@ static long sys_sigtake(u32 uout, u32 umask, u32 flags) {
     if (r.left_uaddr && r.deadline > 0) sig_left_write(r.left_uaddr, r.deadline); /* ppoll's timeout, nanosleep's rem */
     p->sleep_until = 0; p->left_uaddr = 0;
     for (int i = 0; i < 2; i++) if (sig_hook_eintr[i]) sig_hook_eintr[i](p);
-    if (p->in_sigsuspend) { p->sig_blocked = p->sig_saved_mask; p->in_sigsuspend = 0; after_unblock(p); }
+    if (r.interrupted & SIGTAKE_HELD_MASK) { p->sig_blocked = r.saved_mask & ~UNBLOCKABLE; after_unblock(p); }
     return p->state == P_RUN ? 0 : -ERESTARTSYS;
   }
   if (umask) {
@@ -341,12 +408,19 @@ static long sys_sigtake(u32 uout, u32 umask, u32 flags) {
     p->blk_signal = 0; p->in_delivery = 0;
   }
   u64 d = deliverable(p);
+  if ((flags & SIGTAKE_FIRST) && p->sigwait_set) {
+    if (p->sig_pending & p->sigwait_set) d = 0; /* the retried rt_sigtimedwait takes it first */
+    else if (d) p->sigwait_set = 0;             /* a handler ends the wait: EINTR */
+  }
   if (!d) return (flags & SIGTAKE_FIRST) && copy_to_user(uout, &t, sizeof t) ? -EFAULT : 0;
   if (flags & SIGTAKE_FIRST) {
     /* One deadline per process (sleep_until) would be taken over by a timed call inside
-     * the handler. The libc holds it while handlers run and gives it back (SIGTAKE_RESUME). */
+     * the handler. The libc holds it while handlers run and gives it back (SIGTAKE_RESUME).
+     * The same for the mask a sigsuspend or ppoll swapped out: the handlers still run
+     * with the temporary mask, as Linux, and the call's end puts the saved one back. */
     t.deadline = p->sleep_until; t.left_uaddr = p->left_uaddr;
     p->sleep_until = 0; p->left_uaddr = 0;
+    if (p->in_sigsuspend) { t.saved_mask = p->sig_saved_mask; t.interrupted |= SIGTAKE_HELD_MASK; p->in_sigsuspend = 0; }
     if (sig_hook_interrupted) sig_hook_interrupted(p);
   }
   int sig = __builtin_ctzll(d) + 1;
@@ -570,8 +644,9 @@ static long sys_tgkill(int tgid, int tid, int sig) {
   if (tgid <= 0 || tid <= 0 || sig < 0 || sig > 64) return -EINVAL;
   if (tgid != tid || tid >= NPROC || procs[tid].state != P_RUN) return -ESRCH;
   if (!may_signal(&procs[tid], sig)) return -EPERM;
-  if (sig) sig_send(&procs[tid], sig, SI_TKILL, cur->pid, 0);
-  return cur->state == P_RUN ? 0 : -ERESTARTSYS; /* it killed itself */
+  int r = sig ? sig_send(&procs[tid], sig, SI_TKILL, cur->pid, 0) : 0;
+  if (cur->state != P_RUN) return -ERESTARTSYS; /* it killed itself */
+  return r; /* -EAGAIN: a real-time signal and the receiver's user has its quota full (as Linux: SI_TKILL is not SI_USER) */
 }
 
 /* rt_sigqueueinfo, rt_tgsigqueueinfo: send a signal with the caller's siginfo. As Linux, a
@@ -585,7 +660,10 @@ static long sigqueue_to(int pid, int sig, u32 uinfo) {
   if (!may_signal(&procs[pid], sig)) return -EPERM;
   if (!sig) return 0;
   struct ksig k;
-  k.code = si.code; k.w[0] = si.w[0]; k.w[1] = si.w[1]; k.w[2] = si.w[2];
+  k.code = si.code; k.w[0] = si.w[0]; k.w[1] = si.w[1]; k.w[2] = si.w[2]; k.ktag = 0;
+  /* SI_QUEUE (what sigqueue() sends): the kernel writes the sender's pid and real uid, so
+   * the libc needs no getpid and getuid. Linux keeps what the caller wrote there. */
+  if (si.code == SI_QUEUE) { k.w[0] = (u32)cur->pid; k.w[1] = fscred[cur->pid].uid; }
   long r = sig_send_info(&procs[pid], sig, &k);
   if (r) return r;
   return cur->state == P_RUN ? 0 : -ERESTARTSYS; /* it killed itself */

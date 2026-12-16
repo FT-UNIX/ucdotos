@@ -111,16 +111,18 @@ typedef struct {
 #define si_fd _sifields._poll.fd
 /* Linux's stack_t; SS_ONSTACK, SS_DISABLE, MINSIGSTKSZ and SIGSTKSZ come from abi.h */
 typedef struct { void *ss_sp; int ss_flags; size_t ss_size; } stack_t;
-/* The third argument of an SA_SIGINFO handler. There are no machine registers to show on
- * WebAssembly, so uc_mcontext is empty. uc_sigmask is the mask the handler interrupted;
- * a change to it is the mask the program gets back when the handler returns. */
+/* The third argument of an SA_SIGINFO handler, fields in Linux's order. There are no
+ * machine registers to show on WebAssembly, so uc_mcontext is empty. uc_sigmask is the
+ * mask the handler interrupted, uc_stack the alternate stack in force when it came; a
+ * change to either is what the program gets back when the handler returns (as Linux's
+ * sigreturn). */
 typedef struct { unsigned long __unused[4]; } mcontext_t;
 typedef struct ucontext_t {
   unsigned long uc_flags;
   struct ucontext_t *uc_link;
   stack_t uc_stack;
-  sigset_t uc_sigmask;
   mcontext_t uc_mcontext;
+  sigset_t uc_sigmask;
 } ucontext_t;
 struct sigaction {
   union { sighandler_t sa_handler; void (*sa_sigaction)(int, siginfo_t *, void *); };

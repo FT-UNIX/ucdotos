@@ -252,7 +252,10 @@ typedef int (*copy_fn)(u32 dst, u32 src, u32 len); /* 0, or -EFAULT when the pro
 typedef u32 (*size_fn)(void);
 enum { P_FREE, P_RUN, P_ZOMBIE };
 /* one signal's siginfo: si_code and the first three words of Linux's union (struct k_siginfo w[0..2]) */
-struct ksig { s32 code; u32 w[3]; };
+/* siginfo as the kernel keeps it: si_code and the first three words of the union (offsets 12,
+ * 16, 20). ktag is never shown to programs: sig_send_timer callers (POSIX timers) put their
+ * signal generation there and get it back in sig_on_dequeue; every other send stores 0. */
+struct ksig { s32 code; u32 w[3]; u32 ktag; };
 struct proc {
   int state, pid, ppid, exit_code;
   int pgid, sid; /* process group and session, for terminal job control */
@@ -274,10 +277,12 @@ struct proc {
   waitq child_wq;
   char name[32];
   /* fork, exec and signals (kernel/fork.c, kernel/signal.c) */
-  u64 sig_pending, sig_blocked, sig_saved_mask; /* bit n-1 = signal n; saved_mask: rt_sigsuspend */
+  u64 sig_pending, sig_blocked, sig_saved_mask; /* bit n-1 = signal n; saved_mask: sigsuspend, ppoll (sig_mask_begin) */
   struct k_sigaction sa[65];
   struct ksig sig_info[SIGRT_FIRST - 1]; /* siginfo of each pending standard signal (1 to 31) */
-  struct sigq *sigq_head, *sigq_tail; /* this process's queued real-time signals (kernel/signal.c) */
+  struct sigq *rtq[65 - SIGRT_FIRST]; /* queued real-time signals, one ring per number: its last entry (kernel/signal.c) */
+  u32 sig_ktimer;     /* standard signals whose pending siginfo came from a POSIX timer (sig_send_timer) */
+  u8 uq_slot;         /* the per-uid count slot this process last charged (a hint; kernel/signal.c) */
   u64 sigwait_set;    /* rt_sigtimedwait is waiting for these */
   u32 left_uaddr;     /* the waiting call's struct timespec for the time it had left, written if it ends with EINTR */
   u32 ss_sp, ss_size; s32 ss_flags; /* sigaltstack; ss_size 0 = none */
@@ -326,12 +331,13 @@ long sys_pmigrate(u32 uranges, u32 n, int flags);
 int pid_alloc(void);
 long block_raw(double timeout_ms); /* block() without the signal check (time slicing, stopped processes) */
 long block_nr(double timeout_ms); /* like block(), but a signal handler makes the call fail with EINTR even with SA_RESTART */
-void sig_send(struct proc *p, int sig, int code, int from_pid, int status);
+int sig_send(struct proc *p, int sig, int code, int from_pid, int status); /* as sig_send_info */
 int sig_send_info(struct proc *p, int sig, const struct ksig *info); /* 0, or -EAGAIN: the real-time queue is full */
+int sig_send_timer(struct proc *p, int sig, const struct ksig *info); /* POSIX timers only: the signal reaches sig_on_dequeue */
 void sig_flush(struct proc *p);   /* drop every pending signal (the process ended) */
 extern void (*sig_hook_interrupted)(struct proc *p); /* time: set to time_sleep_interrupted at kernel start */
 extern void (*sig_hook_eintr[2])(struct proc *p);   /* [0] time: time_sleep_eintr; [1] ipc: ipc_call_ended */
-extern void (*sig_on_dequeue)(struct proc *p, int sig, struct ksig *info); /* set by POSIX timers: sees each SI_TIMER signal as it is taken */
+extern void (*sig_on_dequeue)(struct proc *p, int sig, struct ksig *info); /* set by POSIX timers: sees each signal sent with sig_send_timer as it is taken */
 int sig_dequeue(struct proc *p, u64 mask, struct k_siginfo *out); /* take the lowest pending signal in mask: its number, or 0 */
 u64 sig_pending_set(struct proc *p); /* every pending signal, standard and queued real-time, bit n-1 = signal n */
 long sig_mask_begin(u64 set);     /* a call with a temporary mask (sigsuspend, ppoll, pselect6): first entry; 0 or -ERESTARTSYS */

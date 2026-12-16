@@ -136,9 +136,30 @@ int main(int argc, char **argv) {
   if (argc > 9) return fork(); /* never: only links fork() for the transform */
 #endif
   if (argc > 1 && !strcmp(argv[1], "pipe-pong")) { char c; while (read(0, &c, 1) == 1) write(1, &c, 1); return 0; }
+#ifdef SYS_rt_sigtimedwait
+  if (argc > 1 && !strcmp(argv[1], "timeouts")) { /* short sigtimedwait timeouts: how long they really take */
+    static const long us[] = {100, 1000, 1500, 2500, 5000};
+    sigset_t m; sigemptyset(&m); sigaddset(&m, SIGRTMIN + 4); sigprocmask(SIG_BLOCK, &m, 0);
+    printf("sigbench timeouts: sigtimedwait with nothing coming, 20 runs each (ms)\n");
+    for (int i = 0; i < 5; i++) {
+      double t[20];
+      for (int r = 0; r < 20; r++) {
+        struct timespec ts = {0, us[i] * 1000};
+        double t0 = now_ns();
+        sigtimedwait(&m, 0, &ts);
+        t[r] = (now_ns() - t0) / 1e6;
+      }
+      for (int a = 0; a < 20; a++) for (int b = a + 1; b < 20; b++) if (t[b] < t[a]) { double x = t[a]; t[a] = t[b]; t[b] = x; }
+      printf("  timeout %5.2f ms: best %6.2f  median %6.2f  worst %6.2f\n", us[i] / 1000.0, t[0], (t[9] + t[10]) / 2, t[19]);
+    }
+    return 0;
+  }
+#endif
   for (int i = 0; i < 65536; i++) arr[i] = (unsigned)i * 2654435761u;
   ctr_set(65536);
   printf("sigbench: per iteration or per call; best of 16 batches of at least 20 ms\n");
+  int only_signals = argc > 1 && !strcmp(argv[1], "signals"); /* "sigbench signals": skip the loops, for A/B runs */
+  if (!only_signals) {
   printf(" loops (a back-edge check is what a compiler pass would add so a signal can reach a loop):\n");
   bench("tight loop, nothing added", "ns", l_plain, 1 << 16);
   bench("+ counter in a wasm global, slow path every 65,536", "ns", l_ctr, 1 << 16);
@@ -152,6 +173,7 @@ int main(int argc, char **argv) {
   bench("loop calling a small function", "ns", l_call, 1 << 16);
   bench("memory-bound loop (256 KiB array)", "ns", l_mem, 1 << 16);
   bench("memory-bound loop + counter", "ns", l_mem_ctr, 1 << 16);
+  }
   printf(" signals:\n");
   bench("getppid", "ns", s_getppid, 1 << 12);
   struct sigaction sa; memset(&sa, 0, sizeof sa); sa.sa_handler = on_sig; sigaction(SIGUSR1, &sa, 0);
