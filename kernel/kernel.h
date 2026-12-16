@@ -22,7 +22,8 @@ HOST(epoch) double host_epoch(void);                     /* milliseconds since 1
 HOST(random) u32 host_random(void);
 HOST(memory) double host_memory(void);                   /* bytes of memory the device reports */
 #define SLICE_MS 8.0 /* longest a process runs before the kernel makes it yield at a system call */
-HOST(fb_dirty) void host_fb_dirty(void);                 /* framebuffer changed, present it */
+HOST(fb_dirty) void host_fb_dirty(void);
+HOST(fb_put) void host_fb_put(int pid, u32 uptr, u32 off, u32 len); /* PIX prototype: fb=host */                 /* framebuffer changed, present it */
 HOST(pointer_lock) void host_pointer_lock(int on);       /* capture the mouse (1) or release it (0) */
 /* one piece of text for the computer's clipboard; flags: 1 first piece, 2 last, 4 abandon */
 HOST(clip_out) void host_clip_out(const u8 *p, u32 len, int flags);

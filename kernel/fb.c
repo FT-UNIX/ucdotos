@@ -6,6 +6,10 @@
 /* ---- framebuffer: 32-bit pixels, bytes in memory are R, G, B, A ---- */
 static u8 *fb;
 static u32 fb_w, fb_h;
+/* PIX prototype, switch fb=host: the kernel keeps no framebuffer. A write to /dev/fb0 is
+ * handed to the host, which copies it from the writer's memory to the screen it shows. */
+static int fb_host;
+EXPORT(fb_mode) void fb_mode(int host) { fb_host = host; }
 /* Damage: the bounding box of everything written since the host last presented, as
  * x0, y0, x1, y1 (inclusive), empty when x0 > x1. The host takes it with fb_damage().
  * The host is told once per frame (the first write after it took the box), not per write. */
@@ -40,6 +44,7 @@ static long fb_read(struct file *f, u32 ubuf, u32 len) {
   u32 size = fb_w * fb_h * 4;
   if (f->off >= size) return 0;
   if (len > size - f->off) len = size - f->off;
+  if (fb_host) return -EIO; /* PIX prototype: nothing to read back from */
   if (copy_to_user(ubuf, fb + f->off, len)) return -EFAULT;
   f->off += len;
   return len;
@@ -48,6 +53,12 @@ static long fb_write(struct file *f, u32 ubuf, u32 len) {
   u32 size = fb_w * fb_h * 4;
   if (f->off >= size) return -ENOSPC;
   if (len > size - f->off) len = size - f->off;
+  if (fb_host) { /* whole pixels only; the host reads the bytes from the writer's own memory */
+    if ((f->off | len) & 3) return -EINVAL;
+    host_fb_put((int)(cur - procs), ubuf, (u32)f->off, len);
+    f->off += len;
+    return len;
+  }
   if (copy_from_user(fb + f->off, ubuf, len)) return -EFAULT;
   if (len) damage(f->off, len);
   f->off += len;
@@ -89,7 +100,14 @@ EXPORT(input_event) void input_event(int type, int code, int value) {
 }
 /* The host tells the kernel how big the screen is, at boot and when the window changes. */
 EXPORT(fb_resize) u8 *fb_resize(u32 w, u32 h) {
-  if (w != fb_w || h != fb_h) {
+  if (fb_host && (w != fb_w || h != fb_h)) { /* PIX prototype: a size and no buffer */
+    fb_w = w; fb_h = h;
+    ev_push(4 /* EV_MSC */, 0x11 /* screen resized */, (s32)((w << 16) | h));
+    ev_push(0, 0, 0);
+    wq_wake(&ev_wq);
+    return 0;
+  }
+  if (!fb_host && (w != fb_w || h != fb_h)) {
     /* free first: the old picture is not kept, and wasm memory never shrinks */
     if (fb) kfree(fb);
     fb = kzalloc(w * h * 4);
@@ -148,7 +166,7 @@ static long ev_ioctl(struct file *f, u32 cmd, u32 arg) {
 }
 static const struct fops ev_fops = {ev_read, NULL, ev_poll, NULL, ev_ioctl};
 
-struct file *fb_open(struct inode *ino, int flags) { return fb ? file_new(&fb_fops, ino, flags, NULL) : NULL; }
+struct file *fb_open(struct inode *ino, int flags) { return fb || (fb_host && fb_w) ? file_new(&fb_fops, ino, flags, NULL) : NULL; }
 struct file *ev_open(struct inode *ino, int flags) { return file_new(&ev_fops, ino, flags, NULL); }
 void fb_init(void) {
   int err;

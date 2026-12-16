@@ -11,6 +11,8 @@
  * Memory: the bindings live in static tables (MAXB lines); fonts and the parsed file are
  * freed before they are read again, so a reload reuses the same memory. */
 #include <poll.h>
+#include <fcntl.h>
+#include <unistd.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -138,13 +140,17 @@ static int fit(ttf_cache *c, const char *s, int w) {
   return len;
 }
 
-static void draw_sheet(void) {
-  if (!sheet) return;
-  int w = ui_width(sheet), h = ui_height(sheet);
-  gfx_surface s;
-  gfx_init(&s, ui_pixels(sheet), w, h, w);
+/* PIX prototype, switch ucos.keys=band: the windows get no pixel buffer. A picture is drawn a
+ * band of rows at a time into one small buffer, once per band, and each band is sent as it
+ * is ready. The surface handed to the paint function has the window's size, starts band_y
+ * rows above the buffer and is clipped to the band, so the drawing code is the same. */
+static int banded;
+#define BAND_PX (64 * 1024 / 4)
+static unsigned band_px[BAND_PX];
+static void paint_sheet(gfx_surface *sp, int w, int h) {
+  gfx_surface s = *sp;
   gfx_clear(&s, th.panel);
-  if (!reg) { ui_present(sheet, 0, 0, w, h); return; }
+  if (!reg) return;
   int base = pad + met.ascent;
   int x = gfx_text(&s, bld, pad, base, "keybindings", -1, th.fg) + met.advance * 2;
   char mod[48];
@@ -160,21 +166,44 @@ static void draw_sheet(void) {
   }
   if (!nb) gfx_text(&s, reg, pad, y0 + met.ascent, "no bind lines in wm.uconf: the built-in ones apply", -1, th.dim);
   gfx_text(&s, reg, pad, h - pad - met.descent, where, fit(reg, where, w - 2 * pad), th.dim);
-  ui_present(sheet, 0, 0, w, h);
 }
-static void draw_hint(void) {
-  if (!hint) return;
-  int w = ui_width(hint), h = ui_height(hint);
-  gfx_surface s;
-  gfx_init(&s, ui_pixels(hint), w, h, w);
+static void paint_hint(gfx_surface *sp, int w, int h) {
+  gfx_surface s = *sp;
+  (void)w;
   gfx_clear(&s, th.panel);
   if (reg) {
     int base = (h + met.ascent - met.descent) / 2;
     int x = gfx_text(&s, bld, pad, base, toggle_keys[0] ? toggle_keys : "no key toggles this", -1, th.accent);
     gfx_text(&s, reg, x + met.advance * 4, base, "keybindings", -1, th.fg);
   }
-  ui_present(hint, 0, 0, w, h);
 }
+/* Draw and send the rectangle x0, y0 .. x1, y1 of a window (the whole window: 0, 0, w, h). */
+static void draw_part(ui_window *win, void (*paint)(gfx_surface *, int, int), int x0, int y0, int x1, int y1) {
+  if (!win) return;
+  int w = ui_width(win), h = ui_height(win);
+  gfx_surface s;
+  if (!banded) {
+    gfx_init(&s, ui_pixels(win), w, h, w);
+    paint(&s, w, h);
+    ui_present(win, 0, 0, w, h);
+    return;
+  }
+  if (x0 < 0) x0 = 0;
+  if (y0 < 0) y0 = 0;
+  if (x1 > w) x1 = w;
+  if (y1 > h) y1 = h;
+  if (w < 1 || w > BAND_PX || x0 >= x1) return;
+  int rows = BAND_PX / w;
+  for (int y = y0; y < y1; y += rows) {
+    int n = y1 - y < rows ? y1 - y : rows;
+    gfx_init(&s, band_px - (long)y * w, w, h, w);
+    s.clip_y0 = y; s.clip_y1 = y + n;
+    paint(&s, w, h);
+    ui_present_buf(win, band_px + x0, w, x0, y, x1 - x0, n);
+  }
+}
+static void draw_sheet(void) { if (sheet) draw_part(sheet, paint_sheet, 0, 0, ui_width(sheet), ui_height(sheet)); }
+static void draw_hint(void) { if (hint) draw_part(hint, paint_hint, 0, 0, ui_width(hint), ui_height(hint)); }
 
 /* (Re)open the windows when they are missing or what they show needs another size. The size
  * compared is the one last asked for, not the one given: the window manager shrinks a window
@@ -204,11 +233,24 @@ static int handle(ui_window *w, int *again) {
     if (ev.type == UI_EV_RESIZE) *again = 1;
     else if (ev.type == UI_EV_CLOSE) return -1;
     else if (ev.type == UI_EV_MOUSE_DOWN) ui_wm_command(w, "toggle keys");
+    else if (ev.type == UI_EV_EXPOSE) { /* PIX prototype: the manager needs a rectangle again */
+      draw_part(w, w == sheet ? paint_sheet : paint_hint, ev.x, ev.y, ev.x + ev.w, ev.y + ev.h);
+      ui_exposed(w);
+    }
   }
   return r < 0 ? -1 : 0;
 }
 
 int main(void) {
+  { /* PIX prototype: the switch is a word on the kernel command line */
+    char cl[300] = "";
+    int fd = open("/proc/cmdline", O_RDONLY);
+    if (fd >= 0) { long n = read(fd, cl, sizeof cl - 1); cl[n > 0 ? n : 0] = 0; close(fd); }
+    char *dd = strstr(cl, " -- ");
+    if (dd) *dd = 0;
+    banded = strstr(cl, "ucos.keys=band") != NULL;
+    ui_no_surface(banded);
+  }
   load_binds();
   load_theme();
   open_windows();

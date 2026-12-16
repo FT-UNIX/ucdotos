@@ -46,6 +46,11 @@ typedef struct client {
   unsigned char *out;
   unsigned outlen, outcap;
   int dropped, close_asked;
+  /* PIX prototype, switch ucos.wm=nocopy: no copy of the window is kept. Pixels of a PRESENT
+   * land here a few rows at a time and go straight to the screen. */
+  unsigned *land;
+  unsigned land_rows, land_r0; /* rows the landing buffer holds for this PRESENT; first row it holds now */
+  int exp_pending;             /* EXPOSE requests not answered yet */
   int wants_lock;      /* asked (pointer-lock on) for the mouse to be captured while it is fullscreen */
 } client;
 
@@ -82,6 +87,10 @@ extern long long stats_bytes;
 extern double stats_compose_ms;
 extern int trace;
 extern int bar_h;
+extern int nocopy; /* PIX prototype */
+#define LAND_BYTES (64 * 1024)
+void send_expose(client *c, int x, int y, int w, int h);
+void compose_from(client *c, int x, int y, int w, int h, const unsigned *px);
 
 double now_ms(void);
 void send_event(client *c, int type, int key, int mods, int repeat, unsigned cp, int x, int y, int button, int wheel);

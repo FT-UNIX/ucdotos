@@ -206,6 +206,8 @@ EXPORT(proc_attach) void proc_attach(int pid, copy_fn in, copy_fn out, size_fn p
   procs[pid].copy_in = in; procs[pid].copy_out = out; procs[pid].mem_pages = pages;
 }
 /* the host reports how long the process ran since it was last resumed */
+EXPORT(proc_name) const char *proc_name(int pid) { return procs[pid].name; } /* PIX prototype */
+EXPORT(proc_cpu_ms) double proc_cpu_ms(int pid) { return procs[pid].cpu_ms; } /* PIX prototype: for the speed scripts */
 EXPORT(proc_account) void proc_account(int pid, double ms) { procs[pid].cpu_ms += ms; }
 EXPORT(proc_resumed) void proc_resumed(int pid, double now) { procs[pid].resumed_at = now; }
 EXPORT(block_timeout) double block_timeout(int pid) {

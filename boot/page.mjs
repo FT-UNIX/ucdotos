@@ -9,8 +9,19 @@ import * as K from './keys.mjs';
 
 const canvas = document.getElementById('screen');
 const logEl = document.getElementById('log');
-const ctx = canvas.getContext('2d', { alpha: false, desynchronized: true });
 const params = new URLSearchParams(location.search);
+// PIX prototype: ?present= picks how the framebuffer reaches the canvas. No value: the unchanged path.
+//   2dsync   2D context without desynchronized        2dwrf   2D context with willReadFrequently
+//   2dalpha  2D context with an alpha channel         2dfull  the whole frame every time, no damage box
+//   bitmap   bitmaprenderer context, one ImageBitmap of the whole frame per frame
+//   webgl    WebGL2: the damage box goes into a texture, one quad is drawn
+const pixMode = params.get('present') || '2d';
+const pixCtxOpt = { '2d': { alpha: false, desynchronized: true }, '2dfull': { alpha: false, desynchronized: true }, '2dsync': { alpha: false, desynchronized: false },
+  '2dwrf': { alpha: false, desynchronized: true, willReadFrequently: true }, '2dalpha': { alpha: true, desynchronized: true } }[pixMode];
+const ctx = pixCtxOpt ? canvas.getContext('2d', pixCtxOpt) : null;
+const pixBitmap = pixMode === 'bitmap' ? canvas.getContext('bitmaprenderer', { alpha: false }) : null;
+const gl = pixMode === 'webgl' ? canvas.getContext('webgl2', { alpha: false, antialias: false, depth: false, stencil: false, desynchronized: true, preserveDrawingBuffer: false }) : null;
+if (!ctx && !pixBitmap && !gl) throw new Error('present=' + pixMode + ': no such context here');
 const say = (s) => { logEl.textContent += s; logEl.scrollTop = logEl.scrollHeight; };
 
 // ?scale=1 forces one framebuffer pixel per CSS pixel; default follows the display's pixel ratio (capped at 2).
@@ -180,6 +191,9 @@ async function main() {
     screen: s,
     log: (text) => { say(text); console.log(text.replace(/\n$/, '')); },
     onFrame: () => { dirty = true; },
+    // PIX prototype, cmdline ucos.fb=host: the kernel has no framebuffer; every write to /dev/fb0
+    // comes here as a rectangle in the writing process's memory and goes straight to the canvas.
+    onFbPut: (buf, ptr, x, y, w, h) => { pixPut(buf, ptr, x, y, w, h); },
     // What is copied in UC.OS goes to the computer's clipboard too. Browsers allow this
     // only on a secure page (https or localhost) that has the focus; Firefox and Safari
     // also want it soon after a key press (Ctrl+Shift+C is one).
@@ -202,17 +216,73 @@ async function main() {
   // The ImageData is a view of kernel memory, rebuilt when the buffer moves or grows.
   let img = null;
   const stats = params.has('stats') ? (window.ucosStats = { frames: 0, ms: 0, maxMs: 0, pixels: 0 }) : null;
+  // PIX prototype. window.ucosPix.force = { x, y, w, h } makes every animation frame present that
+  // rectangle (for the frame cost measurements); .puts counts fb=host rectangles.
+  const pix = window.ucosPix = { mode: pixMode, force: null, puts: 0, busy: false, raf: 0, glInfo: null };
+  let glTex = null, glSize = '';
+  function glSetup(w, h) {
+    if (!glTex) {
+      const sh = (type, src) => { const o = gl.createShader(type); gl.shaderSource(o, src); gl.compileShader(o); return o; };
+      const pr = gl.createProgram();
+      gl.attachShader(pr, sh(gl.VERTEX_SHADER, '#version 300 es\nout vec2 uv; void main() { vec2 p = vec2(float(gl_VertexID & 1), float(gl_VertexID >> 1)); uv = vec2(p.x, 1.0 - p.y); gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0); }'));
+      gl.attachShader(pr, sh(gl.FRAGMENT_SHADER, '#version 300 es\nprecision mediump float; in vec2 uv; uniform sampler2D t; out vec4 c; void main() { c = vec4(texture(t, uv).rgb, 1.0); }'));
+      gl.linkProgram(pr); gl.useProgram(pr);
+      glTex = gl.createTexture();
+      gl.bindTexture(gl.TEXTURE_2D, glTex);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      const dbg = gl.getExtension('WEBGL_debug_renderer_info');
+      pix.glInfo = dbg ? gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER);
+    }
+    if (glSize !== w + 'x' + h) { glSize = w + 'x' + h; gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null); gl.viewport(0, 0, w, h); }
+  }
+  // fb=host: one rectangle of pixels, w * h * 4 bytes at ptr in buf, goes to (x, y)
+  function pixPut(buf, ptr, x, y, w, h) {
+    pix.puts++;
+    if (gl) {
+      glSetup(canvas.width, canvas.height);
+      gl.texSubImage2D(gl.TEXTURE_2D, 0, x, y, w, h, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(buf, ptr, w * h * 4), 0);
+      dirty = true;
+    } else if (ctx) ctx.putImageData(new ImageData(new Uint8ClampedArray(buf, ptr, w * h * 4), w, h), x, y);
+    if (stats) stats.pixels += w * h;
+    if (++frames === 1) { logEl.classList.add('hidden'); marks.firstFrame = performance.now(); }
+  }
+  let scratch = null;
   function present() {
-    if (dirty) {
-      const f = sys.frame();
+    pix.raf++;
+    const f = sys.frame();
+    if (pix.force && !f.addr) { // fb=host: the same rectangles the window manager would write (bands of 51 rows, or row by row when narrow)
+      const d = pix.force, t0 = performance.now(), W = canvas.width;
+      if (!scratch) scratch = new ArrayBuffer(256 * 1024);
+      if (d.w * 2 >= W) for (let y = d.y; y < d.y + d.h; y += 51) pixPut(scratch, 0, 0, y, W, Math.min(51, d.y + d.h - y));
+      else for (let y = d.y; y < d.y + d.h; y++) pixPut(scratch, 0, d.x, y, d.w, 1);
+      if (gl) { gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4); dirty = false; }
+      if (stats) { const ms = performance.now() - t0; stats.frames++; stats.ms += ms; if (ms > stats.maxMs) stats.maxMs = ms; }
+    } else if (!f.addr) {
+      if (gl && dirty) { dirty = false; gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4); }
+    } else if ((dirty || pix.force) && !pix.busy) {
       if (f.addr && f.width === canvas.width && f.height === canvas.height) {
         dirty = false;
         const t0 = stats && performance.now();
-        const d = sys.damage();
+        let d = sys.damage();
+        if (pix.force) d = pix.force;
         if (!img || img.data.buffer !== sys.memory.buffer || img.data.byteOffset !== f.addr || img.width !== f.width || img.height !== f.height)
           img = new ImageData(new Uint8ClampedArray(sys.memory.buffer, f.addr, f.width * f.height * 4), f.width, f.height);
-        if (d.w) ctx.putImageData(img, 0, 0, d.x, d.y, d.w, d.h);
-        if (stats) { const ms = performance.now() - t0; stats.frames++; stats.ms += ms; if (ms > stats.maxMs) stats.maxMs = ms; stats.pixels += d.w * d.h; }
+        const count = () => { if (stats) { const ms = performance.now() - t0; stats.frames++; stats.ms += ms; if (ms > stats.maxMs) stats.maxMs = ms; stats.pixels += d.w * d.h; } };
+        if (pixMode === '2dfull') { ctx.putImageData(img, 0, 0); count(); }
+        else if (ctx) { if (d.w) ctx.putImageData(img, 0, 0, d.x, d.y, d.w, d.h); count(); }
+        else if (pixBitmap) {
+          if (d.w) { pix.busy = true; createImageBitmap(img).then((b) => { pixBitmap.transferFromImageBitmap(b); pix.busy = false; count(); }, () => { pix.busy = false; }); }
+        } else if (gl) {
+          if (d.w) {
+            glSetup(f.width, f.height);
+            gl.pixelStorei(gl.UNPACK_ROW_LENGTH, f.width); gl.pixelStorei(gl.UNPACK_SKIP_PIXELS, d.x); gl.pixelStorei(gl.UNPACK_SKIP_ROWS, d.y);
+            gl.texSubImage2D(gl.TEXTURE_2D, 0, d.x, d.y, d.w, d.h, gl.RGBA, gl.UNSIGNED_BYTE, img.data, 0);
+            gl.pixelStorei(gl.UNPACK_ROW_LENGTH, 0); gl.pixelStorei(gl.UNPACK_SKIP_PIXELS, 0); gl.pixelStorei(gl.UNPACK_SKIP_ROWS, 0);
+            gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+          }
+          count();
+        }
         if (++frames === 1) {
           logEl.classList.add('hidden');
           marks.firstFrame = performance.now();

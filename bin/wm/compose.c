@@ -166,6 +166,99 @@ static void draw_window(client *c, const rect *D) {
   }
 }
 
+/* ---------- PIX prototype, ucos.wm=nocopy: painting without copies of the windows ----------
+ * The only window pixels at hand are the rows of the PRESENT that is arriving (the source).
+ * Every pixel painted into the strip has a flag in kmask: 1 = its value is known, 0 = it
+ * depends on window pixels that are not here. Only known pixels are written to the screen;
+ * the others keep what the screen shows, and the windows they belong to are asked to send
+ * them again (EXPOSE). */
+static unsigned char kmask[STRIP_BYTES / 4];
+static const client *src_c;
+static const unsigned *src_px;
+static int src_x, src_y, src_w, src_h; /* the source rows, in the source window's own pixels */
+static inline unsigned char *mask_at(int y) { return kmask + (size_t)(y - strip_y0) * scr_w; }
+
+static inline int ncontent_px(const wdraw *d, int x, int y, unsigned *out) {
+  const client *c = d->c;
+  if (x < 0 || y < 0 || x >= c->pw || y >= c->ph) { *out = d->bg; return 1; }
+  if (c == src_c && x >= src_x && x < src_x + src_w && y >= src_y && y < src_y + src_h) {
+    *out = src_px[(size_t)(y - src_y) * src_w + (x - src_x)];
+    return 1;
+  }
+  return 0;
+}
+static void ncontent_span(const wdraw *d, unsigned *dst, unsigned char *m, int x, int y, int n) {
+  const client *c = d->c;
+  if (y < 0 || y >= c->ph) { for (int i = 0; i < n; i++) dst[i] = d->bg; memset(m, 1, n); return; }
+  int a = x < 0 ? -x : 0, b = x + n > c->pw ? c->pw - x : n;
+  if (a > n) a = n;
+  if (b < a) b = a;
+  for (int i = 0; i < a; i++) { dst[i] = d->bg; m[i] = 1; }
+  for (int i = b; i < n; i++) { dst[i] = d->bg; m[i] = 1; }
+  if (b <= a) return;
+  int s0 = b, s1 = b; /* the part of [a, b) the source rows cover */
+  if (c == src_c && y >= src_y && y < src_y + src_h) {
+    s0 = src_x - x > a ? src_x - x : a;
+    s1 = src_x + src_w - x < b ? src_x + src_w - x : b;
+    if (s1 < s0) s0 = s1 = b;
+  }
+  if (s0 > a) memset(m + a, 0, s0 - a);
+  if (s1 > s0) {
+    memcpy(dst + s0, src_px + (size_t)(y - src_y) * src_w + (x + s0 - src_x), (size_t)(s1 - s0) * 4);
+    memset(m + s0, 1, s1 - s0);
+  }
+  if (b > s1) memset(m + s1, 0, b - s1);
+}
+static inline void ncorner_px(const wdraw *d, unsigned *p, unsigned char *m, int cx, int cy, int lx, int ly) {
+  unsigned mo = cov(cx, cy, 0, d->rad);
+  if (!mo) return;
+  int known = *m || mo == 255;
+  unsigned v = gfx_blend_px(*p, d->c1, mo);
+  if (d->t > d->t1) { unsigned mm = cov(cx, cy, d->t1, d->rad - d->t1 > 0 ? d->rad - d->t1 : 0); if (mm) v = gfx_blend_px(v, d->c2, mm); }
+  unsigned mi = cov(cx, cy, d->t, d->rad - d->t > 0 ? d->rad - d->t : 0);
+  if (mi) {
+    unsigned cp;
+    if (!ncontent_px(d, lx - d->t, ly - d->t, &cp)) known = 0;
+    else { v = gfx_blend_px(v, cp, mi); if (mi == 255) known = 1; }
+  }
+  *p = v; *m = (unsigned char)known;
+}
+static void ndraw_window(client *c, const rect *D) {
+  rect r = c->r;
+  int x0 = D->x > r.x ? D->x : r.x, x1 = D->x + D->w < r.x + r.w ? D->x + D->w : r.x + r.w;
+  int y0 = D->y > r.y ? D->y : r.y, y1 = D->y + D->h < r.y + r.h ? D->y + D->h : r.y + r.h;
+  if (x0 >= x1 || y0 >= y1) return;
+  wdraw d = {c, c->bw, c->bw, 0, c->fullscreen ? 0 : G_radius, 0, 0, theme.bg};
+  if (c->floating) d.c1 = d.c2 = theme.border_float;
+  else if (c == focused()) d.c1 = d.c2 = theme.border_focus;
+  else { d.c1 = theme.border_normal; d.c2 = theme.bg; d.t1 = G_thin < d.t ? G_thin : d.t; }
+  if (c->role == UI_BAR) d.bg = theme.bar_bg;
+  d.R = corner_size(c);
+  if (d.rad > d.R) d.rad = d.R;
+  int t = d.t, w = r.w, h = r.h, R = d.R;
+  for (int y = y0; y < y1; y++) {
+    unsigned *row = row_at(y);
+    unsigned char *mk = mask_at(y);
+    int ly = y - r.y, a = x0 - r.x, b = x1 - r.x;
+    if (ly < R || ly >= h - R) {
+      int cy = ly < R ? ly : h - 1 - ly;
+      int m0 = a > R ? a : R, m1 = b < w - R ? b : w - R;
+      for (int lx = a; lx < b && lx < R; lx++) ncorner_px(&d, row + r.x + lx, mk + r.x + lx, lx, cy, lx, ly);
+      if (m0 < m1) {
+        if (cy < t) { unsigned col = band(&d, cy); for (int lx = m0; lx < m1; lx++) { row[r.x + lx] = col; mk[r.x + lx] = 1; } }
+        else ncontent_span(&d, row + r.x + m0, mk + r.x + m0, m0 - t, ly - t, m1 - m0);
+      }
+      for (int lx = a > w - R ? a : w - R; lx < b; lx++) if (lx >= R) ncorner_px(&d, row + r.x + lx, mk + r.x + lx, w - 1 - lx, cy, lx, ly);
+    } else {
+      int lx = a;
+      for (; lx < b && lx < t; lx++) { row[r.x + lx] = band(&d, lx); mk[r.x + lx] = 1; }
+      int e = b < w - t ? b : w - t;
+      if (lx < e) { ncontent_span(&d, row + r.x + lx, mk + r.x + lx, lx - t, ly - t, e - lx); lx = e; }
+      for (; lx < b; lx++) { row[r.x + lx] = band(&d, w - 1 - lx); mk[r.x + lx] = 1; }
+    }
+  }
+}
+
 /* ---------- cursor ---------- */
 static const char *arrow[] = {
   "X           ", "XX          ", "X.X         ", "X..X        ", "X...X       ", "X....X      ",
@@ -189,6 +282,7 @@ static void draw_cursor(const rect *D) {
       char ch = arrow[j][i];
       if (ch == ' ' || x < D->x || x >= D->x + D->w) continue;
       row_at(y)[x] = ch == 'X' ? GFX_HEX(0x101010) : theme.fg;
+      if (nocopy) mask_at(y)[x] = 1;
     }
   }
 }
@@ -219,7 +313,7 @@ static void draw_windows(int ws, int dx, const rect *D, int with_bars, int only_
       int kind = c->floating ? 3 : c->fullscreen ? 2 : c->role == UI_BAR ? 1 : 0;
       if (kind != pass) continue;
       c->r.x += dx;
-      if (only_list) add_solid(c, D); else draw_window(c, D);
+      if (only_list) add_solid(c, D); else if (nocopy) ndraw_window(c, D); else draw_window(c, D);
       c->r.x -= dx;
     }
   cur_ws = keep;
@@ -264,6 +358,7 @@ static void wall_row(int y, int shift) {
 /* Paint D, which lies inside the strip. */
 static void paint(const rect *D) {
   for (int y = D->y; y < D->y + D->h; y++) wall_span(y, 0, D->x, D->x + D->w);
+  if (nocopy) for (int y = D->y; y < D->y + D->h; y++) memset(mask_at(y) + D->x, 1, D->w);
   draw_windows(cur_ws, 0, D, 1, 0);
   draw_cursor(D);
 }
@@ -281,6 +376,105 @@ static void put(const rect *D) {
     stats_writes++; stats_bytes += D->w * 4;
   }
 }
+/* PIX prototype: write the known pixels of D, a run at a time. */
+static void nput(const rect *D) {
+  int all = 1;
+  for (int y = D->y; y < D->y + D->h && all; y++) all = !memchr(mask_at(y) + D->x, 0, D->w);
+  if (all) { put(D); return; }
+  for (int y = D->y; y < D->y + D->h; y++) {
+    const unsigned char *m = mask_at(y);
+    for (int x = D->x, e = D->x + D->w; x < e;) {
+      while (x < e && !m[x]) x++;
+      int a = x;
+      while (x < e && m[x]) x++;
+      if (x > a) {
+        __syscall4(SYS_pwrite64, fb_fd, row_at(y) + a, (x - a) * 4, ((long)y * scr_w + a) * 4);
+        stats_writes++; stats_bytes += (x - a) * 4;
+      }
+    }
+  }
+}
+/* Rows of window c have arrived: w x h pixels at px, for (x, y) of its own picture. Paint
+ * that part of the screen with them and write what is known. */
+void compose_from(client *c, int x, int y, int w, int h, const unsigned *px) {
+  rect cr;
+  content_rect(c, &cr);
+  int x0 = x < 0 ? 0 : x, y0 = y < 0 ? 0 : y, x1 = x + w > cr.w ? cr.w : x + w, y1 = y + h > cr.h ? cr.h : y + h;
+  rect D = {cr.x + x0, cr.y + y0, x1 - x0, y1 - y0};
+  if (D.x < 0) { D.w += D.x; D.x = 0; }
+  if (D.y < 0) { D.h += D.y; D.y = 0; }
+  if (D.w > scr_w - D.x) D.w = scr_w - D.x;
+  if (D.h > scr_h - D.y) D.h = scr_h - D.y;
+  if (D.w <= 0 || D.h <= 0) return;
+  double t0 = now_ms(), paint_ms = 0, put_ms = 0;
+  src_c = c; src_px = px; src_x = x; src_y = y; src_w = w; src_h = h;
+  for (int yb = D.y; yb < D.y + D.h; yb += strip_rows) {
+    rect band = {D.x, yb, D.w, D.y + D.h - yb < strip_rows ? D.y + D.h - yb : strip_rows};
+    strip_y0 = yb;
+    paint(&band);
+    double t1 = now_ms();
+    nput(&band);
+    double t2 = now_ms();
+    paint_ms += t1 - t0; put_ms += t2 - t1;
+    t0 = t2;
+  }
+  src_c = NULL;
+  stats_frames++;
+  stats_compose_ms += paint_ms;
+  write_ms += put_ms;
+}
+/* Take s out of the rectangles in list (n of them, room for cap). Returns the new count, or
+ * n with the list untouched if the pieces would not fit. */
+static int rect_sub(rect *list, int n, int cap, rect s) {
+  rect out[16];
+  int m = 0;
+  if (cap > 16) cap = 16;
+  for (int i = 0; i < n; i++) {
+    rect r = list[i];
+    int ix0 = r.x > s.x ? r.x : s.x, iy0 = r.y > s.y ? r.y : s.y;
+    int ix1 = r.x + r.w < s.x + s.w ? r.x + r.w : s.x + s.w, iy1 = r.y + r.h < s.y + s.h ? r.y + r.h : s.y + s.h;
+    rect p[4];
+    int k = 0;
+    if (ix0 >= ix1 || iy0 >= iy1) p[k++] = r;
+    else {
+      if (iy0 > r.y) p[k++] = (rect){r.x, r.y, r.w, iy0 - r.y};
+      if (iy1 < r.y + r.h) p[k++] = (rect){r.x, iy1, r.w, r.y + r.h - iy1};
+      if (ix0 > r.x) p[k++] = (rect){r.x, iy0, ix0 - r.x, iy1 - iy0};
+      if (ix1 < r.x + r.w) p[k++] = (rect){ix1, iy0, r.x + r.w - ix1, iy1 - iy0};
+    }
+    if (m + k > cap) return n;
+    for (int j = 0; j < k; j++) out[m++] = p[j];
+  }
+  memcpy(list, out, (size_t)m * sizeof(rect));
+  return m;
+}
+static int kind_of(const client *c) { return c->floating ? 3 : c->fullscreen ? 2 : c->role == UI_BAR ? 1 : 0; }
+/* Ask every window whose pixels show inside D to send that part again, leaving out what
+ * the windows above it cover completely. */
+static void expose(const rect *D) {
+  for (int i = 0; i < nclients; i++) {
+    client *c = order[i];
+    if (!visible(c) || !c->pw) continue;
+    rect cr;
+    content_rect(c, &cr);
+    if (cr.w > c->pw) cr.w = c->pw;
+    if (cr.h > c->ph) cr.h = c->ph;
+    int x0 = D->x > cr.x ? D->x : cr.x, y0 = D->y > cr.y ? D->y : cr.y;
+    int x1 = D->x + D->w < cr.x + cr.w ? D->x + D->w : cr.x + cr.w, y1 = D->y + D->h < cr.y + cr.h ? D->y + D->h : cr.y + cr.h;
+    if (x0 >= x1 || y0 >= y1) continue;
+    rect list[16] = {{x0, y0, x1 - x0, y1 - y0}};
+    int n = 1;
+    for (int j = 0; j < nclients && n; j++) {
+      client *a = order[j];
+      if (a == c || !visible(a) || kind_of(a) < kind_of(c) || (kind_of(a) == kind_of(c) && j < i)) continue;
+      int R = corner_size(a);
+      rect in = {a->r.x + R, a->r.y + R, a->r.w - 2 * R, a->r.h - 2 * R};
+      if (in.w > 0 && in.h > 0) n = rect_sub(list, n, 16, in);
+    }
+    for (int k = 0; k < n; k++) send_expose(c, list[k].x - cr.x, list[k].y - cr.y, list[k].w, list[k].h);
+  }
+}
+
 /* ---------- workspace slide ---------- */
 /* On a workspace switch the old and the new workspace pan across the screen for
  * cfg.animation_ms milliseconds (0 turns the slide off). Nothing is copied aside: every frame
@@ -317,7 +511,7 @@ void anim_begin(void) {
 /* Call after it. dir +1: the viewer moves right along the workspaces, so the picture moves
  * left. -1: the other way. */
 void anim_go(int dir) {
-  if (cfg.animation_ms <= 0 || !strip_rows || anim_from == cur_ws) return;
+  if (cfg.animation_ms <= 0 || !strip_rows || anim_from == cur_ws || nocopy) return; /* PIX prototype: no slide without copies */
   anim_to = cur_ws;
   anim_dir = dir;
   anim_len = cfg.animation_ms;
@@ -404,6 +598,32 @@ static int compose_anim(void) {
   return 1;
 }
 void compose(void) {
+  if (nocopy) { /* PIX prototype: paint what is known (wallpaper, frames, cursor), ask for the rest */
+    double paint_ms = 0, put_ms = 0, t0 = now_ms();
+    rect list[MAX_DAMAGE];
+    int n = ndmg;
+    memcpy(list, dmg, sizeof(rect) * (size_t)n);
+    ndmg = 0;
+    src_c = NULL;
+    for (int i = 0; i < n; i++) {
+      rect D = list[i];
+      for (int y0 = D.y; y0 < D.y + D.h; y0 += strip_rows) {
+        rect band = {D.x, y0, D.w, D.y + D.h - y0 < strip_rows ? D.y + D.h - y0 : strip_rows};
+        strip_y0 = y0;
+        paint(&band);
+        double t1 = now_ms();
+        nput(&band);
+        double t2 = now_ms();
+        paint_ms += t1 - t0; put_ms += t2 - t1;
+        t0 = t2;
+      }
+      expose(&D);
+    }
+    stats_frames++;
+    stats_compose_ms += paint_ms;
+    write_ms += put_ms;
+    return;
+  }
   if (anim_on && compose_anim()) return;
   double paint_ms = 0, put_ms = 0, t0 = now_ms();
   for (int i = 0; i < ndmg; i++) {

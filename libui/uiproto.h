@@ -39,10 +39,12 @@ enum {
   UIP_PRESENT,
   UIP_COMMAND,
   UIP_GETSTATE,
+  UIP_EXPOSED,   /* PIX prototype: no payload; the answer to one EXPOSE, after the pixels */
   UIP_CONFIGURE = 0x81,
   UIP_EVENT,
   UIP_STATE,
   UIP_REPLY,
+  UIP_EXPOSE,    /* PIX prototype: struct uip_rect in window pixels: send these pixels again */
 };
 #define UIP_F_REPLY 1
 
@@ -50,6 +52,7 @@ struct uip_hdr { unsigned short type, flags; unsigned len; };
 struct uip_hello { int version, pid, role, w, h; char app_id[32]; };
 struct uip_present { int bw, bh, x, y, w, h; };
 struct uip_size { int w, h; };
+struct uip_rect { int x, y, w, h; };
 struct uip_event { int type, key, mods, repeat; unsigned codepoint; int x, y, button, wheel; };
 struct uip_state { int workspace, workspace_count; unsigned occupied_mask; char focused_title[128]; };
 

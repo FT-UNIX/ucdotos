@@ -561,6 +561,12 @@ static void on_event(tevent *e) {
     if (t->focus_events) send(e->type == TE_FOCUS ? "\x1b[I" : "\x1b[O", 3);
     t->dirty[t->y] = 1;
     break;
+  case TE_EXPOSE: /* PIX prototype: the manager needs a rectangle again; draw it from what is on screen */
+    if (T.be->band) {
+      render_expose_band(&T.r, T.be->w, T.be->h, (render_rect){e->x, e->y, e->x + e->w, e->y + e->h}, T.be->emit, T.be);
+      T.be->exposed(T.be);
+    }
+    return;
   case TE_CLOSE:
     exit(0);
   }
@@ -572,7 +578,8 @@ static void draw(void) {
   double t0 = now_ms();
   render_rect d;
   sel_sync();
-  if (render_draw(&T.r, T.t, &T.be->surf, T.be->focused, &d)) T.be->present(T.be, d);
+  if (T.be->band) render_draw_band(&T.r, T.t, T.be->w, T.be->h, T.be->focused, T.be->emit, T.be);
+  else if (render_draw(&T.r, T.t, &T.be->surf, T.be->focused, &d)) T.be->present(T.be, d);
   if (T.t->title_changed && !T.title_fixed) { T.be->set_title(T.be, T.t->title); }
   T.t->title_changed = 0;
   double dt = now_ms() - t0;

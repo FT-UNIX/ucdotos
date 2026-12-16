@@ -29,6 +29,9 @@ long long stats_bytes;
 double stats_compose_ms;
 int trace;
 int bar_h;
+int nocopy;
+static int xbench_left, xbench_n; /* PIX prototype: full repaints timed end to end */
+static double xbench_t0;
 
 static int ev_fd = -1, listen_fd = -1;
 static char sock_path[108];
@@ -93,6 +96,12 @@ void send_configure(client *c) {
   c->cw = cr.w; c->ch = cr.h;
   struct uip_size s = {cr.w, cr.h};
   queue_msg(c, UIP_CONFIGURE, 0, &s, sizeof s);
+}
+void send_expose(client *c, int x, int y, int w, int h) {
+  if (!c || !c->hello || w <= 0 || h <= 0) return;
+  struct uip_rect r = {x, y, w, h};
+  c->exp_pending++;
+  queue_msg(c, UIP_EXPOSE, 0, &r, sizeof r);
 }
 static void fill_state(struct uip_state *s) {
   memset(s, 0, sizeof *s);
@@ -322,6 +331,11 @@ int run_command(client *src, const char *cmd) {
     cfg.animation_ms = ms < 0 ? 0 : ms > 5000 ? 5000 : ms;
     return 0;
   }
+  if (!strcmp(verb, "xbench")) { /* PIX prototype: N full repaints, each timed until every window has answered */
+    xbench_n = xbench_left = atoi(arg) > 0 ? atoi(arg) : 20;
+    xbench_t0 = 0;
+    return 0;
+  }
   if (!strcmp(verb, "bench")) {
     int n = atoi(arg) > 0 ? atoi(arg) : 20;
     double ms = bench_compose(n);
@@ -354,7 +368,7 @@ void drop_client(client *c) {
   if (drag == c) drag = NULL;
   close(c->fd);
   if (c->hello) relayout(); /* repaints the screen and tells the bar */
-  free(c->buf); free(c->out);
+  free(c->buf); free(c->out); free(c->land);
   free(c);
 }
 
@@ -405,6 +419,9 @@ static int handle_ctl(client *c) {
       if (order[i] == c) { queue_msg(c, UIP_REPLY, 0, &st, 4); return 1; }
     return 0; /* the command removed this very client */
   }
+  case UIP_EXPOSED:
+    if (c->exp_pending > 0) c->exp_pending--;
+    return 1;
   case UIP_GETSTATE: {
     struct uip_state s;
     fill_state(&s);
@@ -425,7 +442,12 @@ static int begin_present(client *c) {
       p->x > p->bw - p->w || p->y > p->bh - p->h ||
       (unsigned long long)c->cur.len != sizeof *p + (unsigned long long)p->w * p->h * 4)
     return -1;
-  if (p->bw != c->pw || p->bh != c->ph) {
+  if (nocopy) {
+    if (!c->land && !(c->land = malloc(LAND_BYTES))) return -1;
+    c->pw = p->bw; c->ph = p->bh;
+    c->land_rows = LAND_BYTES / ((unsigned)p->w * 4);
+    c->land_r0 = 0;
+  } else if (p->bw != c->pw || p->bh != c->ph) {
     /* Free first: the old pixels are dropped anyway, and wasm memory never shrinks, so
      * allocating before freeing would leave both sizes claimed for good. */
     free(c->buf);
@@ -442,6 +464,7 @@ static int begin_present(client *c) {
 static void end_present(client *c) {
   c->in_pixels = 0;
   c->hdr_got = 0;
+  if (nocopy) { if (trace && visible(c)) c->traced = 1; return; } /* the rows went to the screen as they came */
   if (!visible(c)) return;
   rect cr;
   content_rect(c, &cr);
@@ -457,6 +480,23 @@ static void end_present(client *c) {
 /* Feed received bytes through the state machine. Returns 0 if the client was dropped. */
 static int feed(client *c, const unsigned char *p, unsigned n) {
   while (n) {
+    if (c->in_pixels && nocopy) { /* a band of whole rows at a time: landing buffer, then the screen */
+      unsigned row = (unsigned)c->pp.w * 4, band = row * c->land_rows;
+      while (n && c->px_got < c->px_total) {
+        unsigned off = c->px_got - c->land_r0 * row, k = band - off;
+        if (k > n) k = n;
+        if (k > c->px_total - c->px_got) k = c->px_total - c->px_got;
+        memcpy((unsigned char *)c->land + off, p, k);
+        p += k; n -= k; c->px_got += k; off += k;
+        if (off == band || c->px_got == c->px_total) {
+          unsigned rows = off / row;
+          if (visible(c)) compose_from(c, c->pp.x, c->pp.y + (int)c->land_r0, c->pp.w, (int)rows, c->land);
+          c->land_r0 += rows;
+        }
+      }
+      if (c->px_got == c->px_total) end_present(c);
+      continue;
+    }
     if (c->in_pixels) { /* stream pixel bytes straight into the client's buffer */
       unsigned row = (unsigned)c->pp.w * 4;
       while (n && c->px_got < c->px_total) {
@@ -480,7 +520,7 @@ static int feed(client *c, const unsigned char *p, unsigned n) {
       c->ctl_got = 0;
       int t = c->cur.type;
       int ok = t == UIP_PRESENT ? c->cur.len > sizeof(struct uip_present)
-               : (t >= UIP_HELLO && t <= UIP_GETSTATE && c->cur.len <= UIP_CTL_MAX);
+               : (t >= UIP_HELLO && t <= UIP_EXPOSED && c->cur.len <= UIP_CTL_MAX);
       if (!ok) { fprintf(stderr, "wm: client %d sent a bad message (type %d, length %u); closing it\n", c->pid, t, c->cur.len); drop_client(c); return 0; }
     }
     unsigned want = c->cur.type == UIP_PRESENT ? sizeof(struct uip_present) : c->cur.len;
@@ -534,6 +574,7 @@ static void handle_key(int code, int value) {
     if (value) mods |= mb; else mods &= ~mb;
     /* keep the bit if the other side's key is still held: simplification, both sides share it */
   }
+  if (code == 87 && value == 1 && mods == (UI_CTRL | UI_ALT | UI_SHIFT)) { run_command(NULL, "xbench 20"); return; } /* PIX prototype: F11 */
   if (code < 256 && !mb && value == 1) {
     for (int i = 0; i < cfg.nbinds; i++)
       if (cfg.binds[i].key == code && cfg.binds[i].mods == mods) {
@@ -693,6 +734,15 @@ int main(int argc, char **argv) {
   /* a client that dies while the manager writes to it must not take the manager with it:
    * writes to clients use MSG_NOSIGNAL (flush_out), so SIGPIPE stays at its default here and
    * in every program the manager starts */
+  { /* PIX prototype: the switch is a word on the kernel command line */
+    char cl[300] = "";
+    int cfd = open("/proc/cmdline", O_RDONLY | O_CLOEXEC);
+    if (cfd >= 0) { long n = read(cfd, cl, sizeof cl - 1); cl[n > 0 ? n : 0] = 0; close(cfd); }
+    char *dd = strstr(cl, " -- ");
+    if (dd) *dd = 0;
+    nocopy = strstr(cl, "ucos.wm=nocopy") != NULL;
+    if (nocopy) fprintf(stderr, "wm: PIX prototype: no copies of windows (ucos.wm=nocopy)\n");
+  }
   ui_theme_load(&theme, NULL);
   config_load(1);
   for (int i = 0; i < MAX_WS; i++) master_of[i] = cfg.master;
@@ -721,6 +771,11 @@ int main(int argc, char **argv) {
       double left = next_frame - now_ms();
       timeout = left <= 0 ? 0 : (int)left + 1;
     }
+    if (xbench_left && timeout < 0) { /* PIX prototype: do not sleep between timed repaints */
+      int owed = 0;
+      for (int i = 0; i < nclients; i++) owed += order[i]->exp_pending + order[i]->in_pixels;
+      if (!owed) timeout = 0;
+    }
     int r = poll(pf, n, timeout);
     if (r > 0) {
       if (pf[0].revents & POLLIN) input_readable();
@@ -742,8 +797,28 @@ int main(int argc, char **argv) {
         if (pf[i].revents & (POLLIN | POLLHUP | POLLERR | 0x20)) client_readable(c);
       }
     }
+    if (xbench_left) { /* one full repaint at a time; the next starts when nothing is owed */
+      int owed = damage_pending();
+      for (int i = 0; i < nclients; i++) owed += order[i]->exp_pending + order[i]->in_pixels;
+      if (!owed) {
+        double t = now_ms();
+        if (xbench_t0 > 0 && !--xbench_left)
+          fprintf(stderr, "wm: xbench %d full repaints, %.3f ms each (%s)\n", xbench_n, (t - xbench_t0) / xbench_n, nocopy ? "nocopy" : "copy");
+        if (xbench_t0 == 0) xbench_t0 = t;
+        if (xbench_left) { damage_all(); next_frame = 0; }
+      }
+    }
     lock_update();
     if (state_dirty) { state_dirty = 0; broadcast_state(); }
+    if (nocopy && trace) { /* PIX prototype: the rows of a PRESENT are on the screen when its last byte is in */
+      double t = now_ms();
+      for (int i = 0; i < nclients; i++)
+        if (order[i]->traced) {
+          order[i]->traced = 0;
+          fprintf(stderr, "wm: trace t=%.3f present %dx%d from pid %d: first byte -> framebuffer %.3f ms\n",
+                  t, order[i]->pp.w, order[i]->pp.h, order[i]->pid, t - order[i]->t_first);
+        }
+    }
     if (damage_pending() && now_ms() >= next_frame) {
       compose();
       next_frame = now_ms() + 15;

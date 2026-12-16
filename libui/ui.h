@@ -47,6 +47,8 @@ enum {
   UI_EV_ZOOM,       /* the user pressed a zoom key (Ctrl+= Ctrl+- Ctrl+0 by default): wheel = +1 bigger,
                      * -1 smaller, 0 back to normal. A program that has no use for it ignores it. */
   UI_EV_MOUSE_REL,  /* x, y: how far the mouse moved, while it is captured for this window (ui_pointer_lock) */
+  UI_EV_EXPOSE,     /* PIX prototype, only for a window without a pixel buffer (ui_no_surface): the manager
+                     * needs the rectangle x, y, w, h again. Send it with ui_present_buf, then call ui_exposed. */
 };
 typedef struct {
   int type;
@@ -69,6 +71,13 @@ int ui_height(ui_window *win);
 
 /* Tell the manager a rectangle changed. Sends those pixels. */
 void ui_present(ui_window *win, int x, int y, int w, int h);
+
+/* PIX prototype. ui_no_surface(1) before ui_open: the window gets no pixel buffer (ui_pixels is
+ * NULL). The program sends rectangles from a buffer of its own with ui_present_buf (px points
+ * at the rectangle's first pixel, stride in pixels) and answers UI_EV_EXPOSE. */
+void ui_no_surface(int on);
+void ui_present_buf(ui_window *win, const unsigned int *px, int stride, int x, int y, int w, int h);
+void ui_exposed(ui_window *win);
 
 /* Events. ui_fd() is the socket, for poll() together with other descriptors. */
 int ui_fd(ui_window *win);

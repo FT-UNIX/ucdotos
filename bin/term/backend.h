@@ -7,12 +7,13 @@
 #include "render.h"
 
 enum { TE_KEY, TE_KEY_UP, TE_TEXT, TE_WHEEL, TE_RESIZE, TE_FOCUS, TE_BLUR, TE_CLOSE,
-       TE_MOUSE_DOWN, TE_MOUSE_UP, TE_MOUSE_MOVE, TE_ZOOM };
+       TE_MOUSE_DOWN, TE_MOUSE_UP, TE_MOUSE_MOVE, TE_ZOOM, TE_EXPOSE /* PIX prototype: x, y, w, h */ };
 typedef struct {
   int type;
   int key, mods;     /* TE_KEY: Linux key code, KM_* modifiers */
   unsigned cp;       /* TE_TEXT: Unicode character */
   int x, y, button;  /* mouse, window pixels; button 0 left, 1 middle, 2 right */
+  int w, h;          /* TE_EXPOSE */
   int wheel;         /* TE_WHEEL: +1 up, -1 down. TE_ZOOM: +1 bigger, -1 smaller, 0 normal */
 } tevent;
 
@@ -25,6 +26,10 @@ typedef struct backend {
   void (*set_title)(struct backend *, const char *);
   void (*close)(struct backend *);
   void *priv;
+  /* PIX prototype, ucos.term=band: no picture of the window is kept; rectangles are sent as they are drawn */
+  int band;
+  void (*emit)(void *self, const unsigned *px, int stride, int x, int y, int w, int h);
+  void (*exposed)(struct backend *);
 } backend;
 
 backend *be_fb_open(void);

@@ -44,10 +44,15 @@ let logText = '';
 
 let audioStats = null;
 let pointerLocked = false;
+// PIX prototype: UCOS_CMDLINE adds kernel command line words; with ucos.fb=host the tool keeps the
+// screen itself (shadow), as the canvas does in a browser; pixOnFrame is a hook for the speed scripts.
+const pixCmd = process.env.UCOS_CMDLINE ? ' ' + process.env.UCOS_CMDLINE : '';
+let shadow = null;
+const pixHooks = { onFrame: null, puts: 0, putBytes: 0 };
 const sys = await boot({
   kernel: fs.readFileSync(root + build + '/kernel.wasm'),
   initrd: fs.readFileSync(root + build + '/initrd.tar'),
-  cmdline: 'init=' + opt('init', '/bin/init') + (args.includes('--admin') ? ' ucos.admin=1' : '') + (opt('args', '') ? ' -- ' + opt('args', '') : ''),
+  cmdline: 'init=' + opt('init', '/bin/init') + (args.includes('--admin') ? ' ucos.admin=1' : '') + pixCmd + (opt('args', '') ? ' -- ' + opt('args', '') : ''),
   screen: { width: W, height: H },
   log: (s) => { logText += s; if (!quiet) process.stdout.write(s); },
   debug: args.includes('--debug'),
@@ -55,6 +60,15 @@ const sys = await boot({
   onIdle: () => { console.error('[shot] every process has exited'); },
   sound: { capture: opt('audio-capture', null), expose: (s) => { audioStats = s; } },
   onPointerLock: (on) => { pointerLocked = on; },
+  onFrame: () => { if (pixHooks.onFrame) pixHooks.onFrame(); },
+  onFbPut: (buf, ptr, x, y, w, h) => {
+    if (!shadow || shadow.length !== sys.k.fb_width() * sys.k.fb_height() * 4) shadow = new Uint8Array(sys.k.fb_width() * sys.k.fb_height() * 4);
+    const W = sys.k.fb_width(), src = new Uint8Array(buf, ptr, w * h * 4);
+    if (x === 0 && w === W) shadow.set(src, y * W * 4);
+    else for (let j = 0; j < h; j++) shadow.set(src.subarray(j * w * 4, (j + 1) * w * 4), ((y + j) * W + x) * 4);
+    pixHooks.puts++; pixHooks.putBytes += w * h * 4;
+    if (pixHooks.onFrame) pixHooks.onFrame();
+  },
 });
 
 function png(rgba, w, h) {
@@ -79,11 +93,11 @@ function png(rgba, w, h) {
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const syn = () => sys.input(K.EV_SYN, 0, 0);
 const t = {
-  sys, sleep,
+  sys, sleep, pix: pixHooks, frameBytes() { const f = sys.frame(); return f.addr ? new Uint8Array(sys.memory.buffer, f.addr, f.width * f.height * 4) : shadow; },
   get log() { return logText; },
   shot(name = 'screen') {
     const f = sys.frame();
-    const px = new Uint8Array(sys.memory.buffer, f.addr, f.width * f.height * 4);
+    const px = f.addr ? new Uint8Array(sys.memory.buffer, f.addr, f.width * f.height * 4) : shadow || new Uint8Array(f.width * f.height * 4);
     const path = `${outDir}/${name}.png`;
     fs.writeFileSync(path, png(px, f.width, f.height));
     console.error(`[shot] ${path} (${f.width}x${f.height})`);
@@ -91,7 +105,7 @@ const t = {
   },
   pixel(x, y) {
     const f = sys.frame();
-    const px = new Uint8Array(sys.memory.buffer, f.addr + (y * f.width + x) * 4, 4);
+    const px = f.addr ? new Uint8Array(sys.memory.buffer, f.addr + (y * f.width + x) * 4, 4) : (shadow || new Uint8Array(f.width * f.height * 4)).subarray((y * f.width + x) * 4, (y * f.width + x) * 4 + 4);
     return [px[0], px[1], px[2], px[3]];
   },
   key(code, down, text = 0) {

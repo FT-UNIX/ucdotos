@@ -57,7 +57,8 @@ const url = `${at ? at.replace(/\/+$/, '') : 'http://127.0.0.1:' + server.addres
 // ---- Chromium and the DevTools protocol ----
 const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'ucos-chromium-'));
 const chrome = spawn(opt('chromium', process.env.CHROMIUM || 'chromium'), [
-  '--headless=new', '--remote-debugging-port=0', `--user-data-dir=${profile}`, '--no-first-run', '--disable-gpu',
+  // PIX prototype: --chrome-arg=X adds a Chromium flag; --gpu leaves out --disable-gpu (still headless, no window)
+  '--headless=new', ...args.filter((a) => a.startsWith('--chrome-arg=')).map((a) => a.slice(13)), '--remote-debugging-port=0', `--user-data-dir=${profile}`, '--no-first-run', ...(args.includes('--gpu') ? [] : ['--disable-gpu']),
   '--hide-scrollbars', `--window-size=${W},${H}`, 'about:blank',
 ], { stdio: ['ignore', 'ignore', 'pipe'] });
 const wsUrl = await new Promise((resolve, reject) => {
@@ -115,7 +116,7 @@ const modBits = (m = {}) => (m.alt ? 1 : 0) | (m.ctrl ? 2 : 0) | (m.meta ? 4 : 0
 const named = { Enter: '\r', Tab: '\t', Space: ' ' };
 let mouseX = 0, mouseY = 0;
 const t = {
-  sleep, send,
+  sleep, send, profile, chromePid: chrome.pid, browser: (method, params) => sendTo(null, method, params), url,
   get log() { return logText; },
   get requests() { return requests; },
   on(method, f) { if (!listeners.has(method)) listeners.set(method, []); listeners.get(method).push(f); },

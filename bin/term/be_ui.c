@@ -5,12 +5,15 @@
 #include "ui.h"
 #include <stdlib.h>
 #include <string.h>
+#include <fcntl.h>
+#include <unistd.h>
 
 static ui_window *W(backend *b) { return b->priv; }
 
 static void ui_surface(backend *b) {
   b->w = ui_width(W(b)); b->h = ui_height(W(b));
   unsigned *px = ui_pixels(W(b));
+  if (b->band) { gfx_init(&b->surf, NULL, 0, 0, 0); return; }
   if (!px || b->w <= 0 || b->h <= 0) { b->w = b->h = 0; gfx_init(&b->surf, NULL, 0, 0, 0); return; }
   gfx_init(&b->surf, px, b->w, b->h, b->w);
 }
@@ -38,6 +41,7 @@ static int ui_next(backend *b, tevent *t) {
   case UI_EV_BLUR: b->focused = 0; t->type = TE_BLUR; break;
   case UI_EV_CLOSE: t->type = TE_CLOSE; break;
   case UI_EV_ZOOM: t->type = TE_ZOOM; t->wheel = e.wheel; break;
+  case UI_EV_EXPOSE: t->type = TE_EXPOSE; t->w = e.w; t->h = e.h; break;
   default: return ui_next(b, t); /* not for us: try the next one */
   }
   return 1;
@@ -49,12 +53,29 @@ static void ui_present_(backend *b, render_rect r) {
 static void ui_title(backend *b, const char *t) { ui_set_title(W(b), t); }
 static void ui_close_(backend *b) { ui_close(W(b)); free(b); }
 
+static void ui_emit(void *self, const unsigned *px, int stride, int x, int y, int w, int h) { ui_present_buf(W(self), px, stride, x, y, w, h); }
+static void ui_exposed_(backend *b) { ui_exposed(W(b)); }
+static int band_wanted(void) { /* PIX prototype: the switch is a word on the kernel command line */
+  char cl[300] = "";
+  int fd = open("/proc/cmdline", O_RDONLY);
+  if (fd < 0) return 0;
+  long n = read(fd, cl, sizeof cl - 1);
+  close(fd);
+  cl[n > 0 ? n : 0] = 0;
+  char *dd = strstr(cl, " -- ");
+  if (dd) *dd = 0;
+  return strstr(cl, "ucos.term=band") != NULL;
+}
+
 backend *be_ui_open(const char *title, int w, int h, int fullscreen) {
+  int band = band_wanted();
+  ui_no_surface(band);
   ui_window *win = ui_open(title, "term", w, h, fullscreen ? UI_FULLSCREEN : UI_NORMAL);
   if (!win) return NULL;
   backend *b = calloc(1, sizeof *b);
   if (!b) { ui_close(win); return NULL; }
   b->priv = win;
+  b->band = band; b->emit = ui_emit; b->exposed = ui_exposed_;
   b->focused = 1;
   b->fd = ui_fd_; b->next = ui_next; b->present = ui_present_; b->set_title = ui_title; b->close = ui_close_;
   /* the manager decides the size and sends UI_EV_RESIZE before the first draw */

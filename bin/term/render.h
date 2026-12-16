@@ -28,6 +28,8 @@ typedef struct {
    * the first time a glyph is missing from the regular font. May return NULL. */
   const ttf_font *(*load_fallback)(void);
   int cursor_default;       /* DECSCUSR style used while the program has not set one (0 = block) */
+  unsigned *band;           /* PIX prototype: one text row of pixels, band_w x ch */
+  int band_w, band_h;
 } render;
 
 int render_init(render *r, const ttf_font *reg, const ttf_font *bold, const ttf_font *fallback, float px);
@@ -44,5 +46,13 @@ void render_invalidate(render *r);
 int render_draw(render *r, vt *t, gfx_surface *s, int focused, render_rect *damage);
 /* libgfx colour of a vt colour (fg_default/bg_default for VT_DEFAULT) */
 unsigned render_color(const render *r, uint32_t c, unsigned def);
+
+/* PIX prototype, switch ucos.term=band: draw without a picture of the whole window. One text
+ * row at a time is drawn into a band of W x ch pixels and handed to emit() as rectangles
+ * (px points at the rectangle's first pixel). render_draw_band draws what changed;
+ * render_expose_band draws a rectangle again from what is on screen. */
+typedef void (*render_emit)(void *ctx, const unsigned *px, int stride, int x, int y, int w, int h);
+int render_draw_band(render *r, vt *t, int W, int H, int focused, render_emit emit, void *ctx);
+void render_expose_band(render *r, int W, int H, render_rect e, render_emit emit, void *ctx);
 
 #endif

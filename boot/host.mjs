@@ -115,7 +115,7 @@ export function checkSupport() {
 // remote(url): how remote files are fetched (kernel/remote.c); a Promise of a fetch Response.
 // The page passes fetch relative to its own folder; the Node tools read the build directory.
 // onClipboard(text): the clipboard (clipd) has text for the computer's clipboard.
-export async function boot({ kernel, initrd, cmdline = '', screen = null, log = () => {}, onIdle = () => {}, onFrame = () => {}, onPointerLock = () => {}, onClipboard = () => {}, debug = false, extend = null, store = null, storeFlags = 0, sound = {}, net = {}, remote = (url) => fetch(url) }) {
+export async function boot({ kernel, initrd, cmdline = '', screen = null, log = () => {}, onIdle = () => {}, onFrame = () => {}, onFbPut = null, onPointerLock = () => {}, onClipboard = () => {}, debug = false, extend = null, store = null, storeFlags = 0, sound = {}, net = {}, remote = (url) => fetch(url) }) {
   const dec = new TextDecoder();
   let clipParts = null, clipLast = null; // pieces of the text on its way out, and the last whole one
   // What the device reports, for sysinfo. Browsers that do not say get a 4 GiB default.
@@ -172,6 +172,19 @@ export async function boot({ kernel, initrd, cmdline = '', screen = null, log = 
     random() { crypto.getRandomValues(rnd); return rnd[0]; },
     memory: () => deviceMemory,
     fb_dirty() { onFrame(); },
+    // PIX prototype, fb=host: the kernel keeps no framebuffer. A write to /dev/fb0 arrives here as
+    // (pid, address in that process, byte offset on the screen, length) and goes to onFbPut as
+    // rectangles (buffer, address, x, y, w, h): at most a row tail, whole rows, a row head.
+    fb_put(pid, ptr, off, len) {
+      const P = procs.get(pid);
+      if (!P || !P.inst || !onFbPut) return;
+      const buf = P.inst.exports.memory.buffer, W = k.fb_width(), stride = W * 4;
+      let x = (off % stride) / 4, y = Math.floor(off / stride);
+      if (x) { const n = Math.min(len, stride - x * 4); onFbPut(buf, ptr, x, y, n / 4, 1); ptr += n; len -= n; y++; }
+      const rows = Math.floor(len / stride);
+      if (rows) { onFbPut(buf, ptr, 0, y, W, rows); ptr += rows * stride; len -= rows * stride; y += rows; }
+      if (len) onFbPut(buf, ptr, 0, y, len / 4, 1);
+    },
     // /dev/dsp: samples go to the browser's audio thread, or a stand-in (boot/audio.mjs)
     ...audio(() => k, { log, ...sound }),
     // persistence (boot/store.mjs); without a store the kernel never calls these
@@ -459,6 +472,7 @@ export async function boot({ kernel, initrd, cmdline = '', screen = null, log = 
   const put = (bytes) => { const p = k.boot_alloc(bytes.length); mem().set(bytes, p); return p; };
   const initrdPtr = put(initrd);
   const cmdPtr = put(new TextEncoder().encode(cmdline + '\0'));
+  if (onFbPut && /(^|\s)ucos\.fb=host(\s|$)/.test(cmdline.split(' -- ')[0])) k.fb_mode(1); // PIX prototype
   if (screen) k.fb_resize(screen.width, screen.height);
   if (store) store.preboot(k, put, storeFlags); // the stored layer goes over the image inside kmain, before init starts
   const rc = k.kmain(initrdPtr, initrd.length, cmdPtr);
