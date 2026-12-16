@@ -1,0 +1,28 @@
+<!DOCTYPE html><html><head><style>html,body{margin:0;height:100%}#c{width:100%;height:100%;background:#333}</style></head><body><div id=c tabindex=0></div><script>
+window.log = [];
+const prevent = location.search.includes('prevent');
+const which = new URLSearchParams(location.search).get('on') || 'all';
+const c = document.getElementById('c');
+for (const t of ['pointerdown','pointerup','mousedown','mouseup','auxclick','click','contextmenu']) {
+  c.addEventListener(t, (e) => {
+    log.push(t + ':' + e.button + ':' + e.buttons);
+    if (prevent && (which === 'all' || which === t)) e.preventDefault();
+  });
+}
+addEventListener('keydown', (e) => { log.push('keydown:' + e.code + (e.ctrlKey?'+ctrl':'') + (e.metaKey?'+meta':'')); });
+window.fsTry = async () => {
+  const r = {};
+  r.hasKeyboard = !!navigator.keyboard; r.hasLock = !!(navigator.keyboard && navigator.keyboard.lock);
+  try { await navigator.keyboard.lock(); r.lockOutside = 'resolved'; } catch (e) { r.lockOutside = 'rejected: ' + e.name + ' ' + e.message; }
+  try { await document.documentElement.requestFullscreen({ navigationUI: 'hide' }); r.fs = 'granted'; } catch (e) { r.fs = 'refused: ' + e.name + ' ' + e.message; }
+  r.fsEl = !!document.fullscreenElement;
+  try { await navigator.keyboard.lock(); r.lockInside = 'resolved'; } catch (e) { r.lockInside = 'rejected: ' + e.name + ' ' + e.message; }
+  try { await navigator.keyboard.lock(['KeyW','KeyN','KeyT','MetaLeft','F5','Escape']); r.lockList = 'resolved'; } catch (e) { r.lockList = 'rejected: ' + e.name + ' ' + e.message; }
+  try { await navigator.keyboard.lock(['NotAKey']); r.lockBad = 'resolved'; } catch (e) { r.lockBad = 'rejected: ' + e.name; }
+  try { const m = await navigator.keyboard.getLayoutMap(); r.layoutMap = m.size + ' keys, KeyQ=' + m.get('KeyQ'); } catch (e) { r.layoutMap = 'rejected: ' + e.name; }
+  r.displayMode = matchMedia('(display-mode: fullscreen)').matches ? 'fullscreen' : matchMedia('(display-mode: standalone)').matches ? 'standalone' : 'browser';
+  r.wco = !!navigator.windowControlsOverlay;
+  return r;
+};
+addEventListener('keydown', (e) => { if (e.code === 'KeyF' && !window.fsDone) { window.fsDone = 1; fsTry().then((r) => { window.fsResult = r; }); } });
+</script></body></html>
