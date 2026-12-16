@@ -100,6 +100,48 @@ const ZCOPY = new Uint8Array([
   0x0a, ZCOPY_BODY.length + 2, 0x01, ZCOPY_BODY.length, ...ZCOPY_BODY,
 ]);
 
+// PROTOTYPE (recycled process memories, measurement only). Zero-filler for a recycled memory,
+// made from the clone copier: c(bytes) looks at each 4 KiB page of the one imported memory and
+// fills it with zeros only if it holds a non-zero byte, so clean pages are read, not written.
+const ZCLEAR_BODY = [...ZCOPY_BODY];
+{
+  const at = ZCLEAR_BODY.findIndex((b, i, a) => b === 0xfc && a[i + 1] === 0x0a) - 7;
+  ZCLEAR_BODY.splice(at, 11, 0x20, 0x01, 0x41, 0x00, 0x41, 0x80, 0x20, 0xfc, 0x0b, 0x00); // memory.fill(p, 0, 4096)
+}
+const ZCLEAR = new Uint8Array([
+  0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+  0x01, 0x05, 0x01, 0x60, 0x01, 0x7f, 0x00,                                           // type (i32) -> ()
+  0x02, 0x0a, 0x01, 0x01, 0x73, 0x03, 0x6d, 0x65, 0x6d, 0x02, 0x00, 0x00,             // import s.mem
+  0x03, 0x02, 0x01, 0x00, 0x07, 0x05, 0x01, 0x01, 0x63, 0x00, 0x00,                   // func c, exported
+  0x0a, ZCLEAR_BODY.length + 2, 0x01, ZCLEAR_BODY.length, ...ZCLEAR_BODY,
+]);
+// PROTOTYPE. Does this program import its memory (wasm-ld --import-memory)? Returns
+// { module, name, min, max } read from the import section, or null (it defines its own).
+function memImport(b) {
+  let p = 8;
+  const leb = () => { let r = 0, s = 0, c; do { c = b[p++]; r |= (c & 0x7f) << s; s += 7; } while (c & 0x80); return r >>> 0; };
+  const str = () => { const n = leb(); const t = new TextDecoder().decode(b.subarray(p, p + n)); p += n; return t; };
+  const limits = () => { const f = leb(), min = leb(); return { min, max: f & 1 ? leb() : undefined, flags: f }; };
+  while (p < b.length) {
+    const id = b[p++], size = leb(), end = p + size;
+    if (id === 2) {
+      for (let n = leb(); n > 0 && p < end; n--) {
+        const module = str(), name = str(), kind = b[p++];
+        if (kind === 0) leb();
+        else if (kind === 1) { p++; limits(); }
+        else if (kind === 2) { const l = limits(); return l.flags & ~1 ? undefined : { module, name, min: l.min, max: l.max }; }
+        else if (kind === 3) p += 2;
+        else if (kind === 4) { p++; leb(); }
+        else return undefined;
+      }
+      return null;
+    }
+    if (id > 2) return null;
+    p = end;
+  }
+  return null;
+}
+
 export function checkSupport() {
   const missing = [];
   if (typeof WebAssembly !== 'object') missing.push('WebAssembly');
@@ -151,6 +193,67 @@ export async function boot({ kernel, initrd, cmdline = '', screen = null, log = 
   const shimModule = await WebAssembly.compile(SHIM);
   const trampModule = await WebAssembly.compile(TRAMPOLINE);
   const zcopyModule = await WebAssembly.compile(ZCOPY);
+  // ---- PROTOTYPE: recycled process memories (measurement only, not for main) ----
+  // A program linked with --import-memory gets its memory from the host. With pooling on, the
+  // memory of a process that ended goes to a small pool and the next process takes it, zeroed.
+  // UCOS_POOL (Node) or ?pool= (page): 0 = a new memory per process, 1 = pool, zero with
+  // Uint8Array.fill, 2 = pool, zero only the 4 KiB pages that hold something (wasm).
+  // UCOS_POOL_NOZERO=1 skips the zeroing (to show what a process would then see).
+  // UCOS_POOL_DETACH=1 clears a dead process's table slots even with the pool off.
+  // UCOS_POOL_STATS=1 prints the counters when the machine goes idle.
+  const penv = (n, d) => {
+    const e = globalThis.process && globalThis.process.env && globalThis.process.env['UCOS_' + n.toUpperCase()];
+    if (e !== undefined) return e;
+    try { const q = new URLSearchParams(globalThis.location.search).get(n.toLowerCase().replace('_', '')); if (q !== null) return q; } catch { /* no page */ }
+    return d;
+  };
+  const POOL = Number(penv('pool', '1')), POOL_MAX = Number(penv('pool_max', '32')), POOL_PAGES = Number(penv('pool_pages', '64'));
+  const POOL_NOZERO = penv('pool_nozero', '0') === '1', POOL_DETACH = POOL > 0 || penv('pool_detach', '0') === '1';
+  const pool = [];                // memories of ended processes, ready for the next one
+  const pstat = { made: 0, reused: 0, pooled: 0, dropped: 0, zeroedPages: 0, defined: 0, cleared: 0 };
+  const zclearModule = await WebAssembly.compile(ZCLEAR);
+  const memInfo = new WeakMap();  // compiled module -> its memory import (memImport)
+  const slotOwner = new Map();    // table slot -> the process record whose shim is in it
+  // A memory of at least min pages and, when it comes from the pool, at most most pages
+  // before growing (clone and migrate want exactly the size of the memory they copy).
+  function takeMemory(info, most = Infinity) {
+    if (POOL > 0 && info.max === undefined) {
+      for (let i = pool.length - 1; i >= 0; i--) {
+        const m = pool[i], pages = m.buffer.byteLength / 65536;
+        if (pages > most) continue;
+        pool.splice(i, 1);
+        if (!POOL_NOZERO) {
+          if (POOL === 2) new WebAssembly.Instance(zclearModule, { s: { mem: m } }).exports.c(pages * 65536);
+          else new Uint8Array(m.buffer).fill(0);
+          pstat.zeroedPages += pages;
+        }
+        if (pages < info.min) m.grow(info.min - pages);
+        pstat.reused++;
+        return m;
+      }
+    }
+    pstat.made++;
+    return new WebAssembly.Memory(info.max === undefined ? { initial: info.min } : { initial: info.min, maximum: info.max });
+  }
+  // The process record P is finished with its memory once its stack has ended (P.ended) and
+  // its copy shim is out of the kernel's table (P.detached): only then may another process get it.
+  function release(P) {
+    if (P.ended && !P.detached && P.reaped && slotOwner.get(P.shimSlot) === P && POOL_DETACH) {
+      // reaped and unwound: the kernel no longer calls this shim. Empty its three slots.
+      for (let i = 0; i < 3; i++) table.set(P.shimSlot + i, null);
+      slotOwner.delete(P.shimSlot);
+      P.detached = true;
+      pstat.cleared++;
+    }
+    if (!P.ended || !P.detached || !P.mem) return;
+    const m = P.mem;
+    P.mem = null;
+    if (!P.poolable) return;
+    if (POOL > 0 && pool.length < POOL_MAX && m.buffer.byteLength / 65536 <= POOL_PAGES) { pool.push(m); pstat.pooled++; }
+    else pstat.dropped++;
+  }
+  const pstats = () => { if (penv('pool_stats', '0') === '1') (globalThis.process ? (s) => process.stderr.write(s) : log)(`[pool] mode ${POOL} ${JSON.stringify(pstat)} in pool ${pool.length}\n`); };
+  // ---- end of the prototype's state ----
   const procs = new Map();        // pid -> { pid, dead, wake, timer, slot }
   const modules = new Map();      // cache of compiled programs
   const freeSlots = [];
@@ -218,7 +321,10 @@ export async function boot({ kernel, initrd, cmdline = '', screen = null, log = 
       procs.delete(pid);
       stop(P);
       if (P.slot !== undefined) freeSlots.push(P.slot);
-      if (procs.size === 0) queueMicrotask(() => { if (procs.size === 0) onIdle(); });
+      P.reaped = true;
+      if (P.detached === undefined) P.detached = true; // never attached: nothing of it is in the table
+      release(P);
+      if (procs.size === 0) queueMicrotask(() => { if (procs.size === 0) { pstats(); onIdle(); } });
     },
     spawn(pid, ptr, len, cacheable) {
       const P = { pid, dead: false, wake: null, timer: 0, slot: undefined };
@@ -244,8 +350,9 @@ export async function boot({ kernel, initrd, cmdline = '', screen = null, log = 
       if (!PP || !PP.inst || typeof PP.inst.exports.__fork_child !== 'function') return -8;
       const P = { pid: cpid, dead: false, wake: null, timer: 0, slot: undefined };
       try {
-        instantiate(P, PP.mod, new WebAssembly.Instance(trampModule, { k: { sys: k.syscall_pid }, p: { pid: cpid } }));
-        const src = PP.inst.exports.memory, dst = P.inst.exports.memory;
+        const src = PP.mem;
+        instantiate(P, PP.mod, new WebAssembly.Instance(trampModule, { k: { sys: k.syscall_pid }, p: { pid: cpid } }), src.buffer.byteLength / 65536);
+        const dst = P.mem;
         const grow = (src.buffer.byteLength - dst.buffer.byteLength) / 65536;
         if (grow > 0) dst.grow(grow);
         const bytes = src.buffer.byteLength;
@@ -256,6 +363,9 @@ export async function boot({ kernel, initrd, cmdline = '', screen = null, log = 
       } catch (e) {
         if (debug) log(`[host] clone of pid ${ppid} failed: ${e && e.message}\n`);
         if (P.slot !== undefined) freeSlots.push(P.slot);
+        P.ended = P.reaped = true; // it never ran
+        if (P.detached === undefined) P.detached = true;
+        release(P);
         return -12;
       }
       procs.set(cpid, P);
@@ -272,13 +382,13 @@ export async function boot({ kernel, initrd, cmdline = '', screen = null, log = 
   host.migrate = (pid, ptr, n) => {
     const PP = procs.get(pid);
     if (!PP || !PP.inst || typeof PP.inst.exports.__migrate_resume !== 'function') return -8;
-    const src = PP.inst.exports.memory, bytes = src.buffer.byteLength;
+    const src = PP.mem, bytes = src.buffer.byteLength;
     const r = new Uint32Array(src.buffer, ptr, n * 2).slice();
     for (let i = 0; i < n; i++) if (r[2 * i] + r[2 * i + 1] > bytes) return -14;
     const P = { pid, dead: false, wake: null, timer: 0, slot: undefined };
     try {
-      instantiate(P, PP.mod, new WebAssembly.Instance(trampModule, { k: { sys: k.syscall_pid }, p: { pid } }));
-      const dst = P.inst.exports.memory;
+      instantiate(P, PP.mod, new WebAssembly.Instance(trampModule, { k: { sys: k.syscall_pid }, p: { pid } }), bytes / 65536);
+      const dst = P.mem;
       const grow = (bytes - dst.buffer.byteLength) / 65536;
       if (grow > 0) dst.grow(grow);
       const s8 = new Uint8Array(src.buffer), d8 = new Uint8Array(dst.buffer);
@@ -288,6 +398,9 @@ export async function boot({ kernel, initrd, cmdline = '', screen = null, log = 
       attach(P);
     } catch (e) {
       if (debug) log(`[host] migrate of pid ${pid} failed: ${e && e.message}\n`);
+      P.ended = true; // it never ran; if its shim reached the table, the old one is gone: not handled here
+      if (P.detached === undefined) P.detached = true;
+      release(P);
       return -12;
     }
     PP.slot = undefined;
@@ -300,7 +413,8 @@ export async function boot({ kernel, initrd, cmdline = '', screen = null, log = 
     const key = ptr + ':' + len;
     let compiled = cacheable ? modules.get(key) : undefined;
     if (!compiled) {
-      compiled = WebAssembly.compile(mem().slice(ptr, ptr + len));
+      const bytes = mem().slice(ptr, ptr + len);
+      compiled = WebAssembly.compile(bytes).then((mod) => { memInfo.set(mod, memImport(bytes)); return mod; });
       if (cacheable) modules.set(key, compiled);
     }
     compiled.then((mod) => start(P, mod), (e) => { if (debug) log(`[host] pid ${P.pid}: ${e.message}\n`); if (!P.dead) k.proc_crashed(P.pid, 4); });
@@ -346,19 +460,35 @@ export async function boot({ kernel, initrd, cmdline = '', screen = null, log = 
     });
   }
   // The program instance (synchronous: clone needs it within the parent's system call).
-  function instantiate(P, mod, tramp) {
+  // PROTOTYPE: a program that imports its memory gets one from takeMemory (most: see there).
+  function instantiate(P, mod, tramp, most) {
     P.mod = mod;
-    P.inst = new WebAssembly.Instance(mod, { host: { syscall: tramp.exports.c, block: makeBlock(P) } });
+    const imports = { host: { syscall: tramp.exports.c, block: makeBlock(P) } };
+    const info = memInfo.get(mod);
+    if (info) {
+      P.mem = takeMemory(info, most);
+      P.poolable = info.max === undefined;
+      (imports[info.module] ||= {})[info.name] = P.mem;
+    }
+    P.inst = new WebAssembly.Instance(mod, imports);
+    if (!info) { P.mem = P.inst.exports.memory; P.poolable = false; pstat.defined++; }
   }
   // The copy shim, in the kernel's table (an exec reuses the slots of the program it replaces).
   function attach(P) {
-    const shim = new WebAssembly.Instance(shimModule, { k: { mem: k.memory }, p: { mem: P.inst.exports.memory } });
+    const shim = new WebAssembly.Instance(shimModule, { k: { mem: k.memory }, p: { mem: P.mem } });
     const slot = P.slot !== undefined ? P.slot : freeSlots.length ? freeSlots.pop() : table.grow(3);
     P.slot = slot;
+    // PROTOTYPE: whoever had its shim in these slots (an exec or migrate's old instance, or a
+    // dead process whose slots were handed on) is out of the table from here.
+    const prev = slotOwner.get(slot);
+    slotOwner.set(slot, P);
+    P.shimSlot = slot;
+    P.detached = false;
     table.set(slot, shim.exports.i);
     table.set(slot + 1, shim.exports.o);
     table.set(slot + 2, shim.exports.s);
     k.proc_attach(P.pid, slot, slot + 1, slot + 2);
+    if (prev && prev !== P) { prev.detached = true; release(prev); }
   }
   async function start(P, mod) {
     if (P.dead) return;
@@ -370,6 +500,9 @@ export async function boot({ kernel, initrd, cmdline = '', screen = null, log = 
       attach(P);
     } catch (e) {
       if (debug) log(`[host] pid ${pid} failed to load: ${e.message}\n`);
+      P.ended = true;
+      if (P.detached === undefined) P.detached = true;
+      release(P);
       if (!P.dead) k.proc_crashed(pid, 4);
       return;
     }
@@ -377,7 +510,7 @@ export async function boot({ kernel, initrd, cmdline = '', screen = null, log = 
   }
   // Run the program from an entry point (_start, or __fork_child in a cloned process).
   async function run(P, entry) {
-    if (P.dead) return;
+    if (P.dead) { P.ended = true; release(P); return; }
     const pid = P.pid;
     k.set_current(pid);
     P.t0 = performance.now();
@@ -392,6 +525,8 @@ export async function boot({ kernel, initrd, cmdline = '', screen = null, log = 
         if (!P.dead) k.proc_crashed(pid, 11);
       }
     }
+    P.ended = true; // PROTOTYPE: its stack is gone, nothing of this instance runs again
+    release(P);
   }
 
   // ---- remote files and imports (kernel/remote.c) ----
@@ -464,7 +599,7 @@ export async function boot({ kernel, initrd, cmdline = '', screen = null, log = 
   const rc = k.kmain(initrdPtr, initrd.length, cmdPtr);
   if (store) store.started();
   return {
-    k, rc, procs,
+    k, rc, procs, pool, pstat,
     memory: k.memory,
     // Screen: the kernel owns the pixels; the host only shows them.
     frame() { return { addr: k.fb_addr(), width: k.fb_width(), height: k.fb_height() }; },

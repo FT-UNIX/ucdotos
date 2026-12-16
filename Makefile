@@ -15,6 +15,17 @@ LIBC_OBJ := $(patsubst %.c,$(B)/obj/%.o,$(LIBC_SRC)) $(B)/obj/lib/mem.o
 LIBC_HDR := $(wildcard libc/include/*.h libc/include/sys/*.h) abi/abi.h
 UCFLAGS := $(CFLAGS) -Ilibc/include -Ilibgfx -Ilibui -Ilibclip -Ilibuconf -Ilibarc
 ULDFLAGS := -Wl,--entry=_start -Wl,-z,stack-size=1048576 -Wl,--stack-first -Wl,--fatal-warnings -Wl,--export=__stack_pointer
+# PROTOTYPE (recycled process memories, measurement only): MEMIMPORT=1 makes every program
+# import its memory as env.memory instead of defining and exporting it; MEMIMPORT=0 is main's link.
+MEMIMPORT ?= 1
+# MALLOCFIX=1: malloc's first request uses the room already in the memory before growing it.
+MALLOCFIX ?= 0
+ifeq ($(MALLOCFIX),1)
+UCFLAGS += -DMALLOC_FIRST_FITS
+endif
+ifeq ($(MEMIMPORT),1)
+ULDFLAGS += -Wl,--import-memory
+endif
 # (the stack pointer is exported so that the clone primitive can copy it into a forked child)
 CRT     := $(B)/obj/crt0_2.o $(B)/obj/crt0_3.o
 

@@ -11,6 +11,19 @@ static struct blk *free_list;
 static unsigned char *heap_end;
 
 static struct blk *grow(unsigned need) {
+#ifdef MALLOC_FIRST_FITS /* PROTOTYPE (recycled memories): the first request takes the room that is
+   * already there, from __heap_base to the end of memory, and grows only if that is too small.
+   * Without this every process that calls malloc adds a page to whatever memory it was given. */
+  if (!heap_end) {
+    struct blk *f = (struct blk *)(((size_t)&__heap_base + 15) & ~15u);
+    unsigned char *end = (unsigned char *)((size_t)__builtin_wasm_memory_size(0) << 16);
+    if ((unsigned char *)f < end && (unsigned)(end - (unsigned char *)f) >= need) {
+      heap_end = end;
+      f->size = end - (unsigned char *)f;
+      return f;
+    }
+  }
+#endif
   unsigned pages = (need + 65535) >> 16; /* no minimum above one page: memory never shrinks */
   unsigned old = __builtin_wasm_memory_grow(0, pages);
   if (old == (unsigned)-1) return 0;
