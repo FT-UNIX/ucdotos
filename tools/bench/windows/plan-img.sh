@@ -1,0 +1,2 @@
+# Lazy boot image prototype (mem-image, the memory research stream) in Chromium: whole twice, Blob, Range. Boot marks and Pss.
+ab3 img-boot whole=mem-image:build-image,ctl=mem-image:build-image,blob=mem-image:build-image,range=mem-image:build-image 560 --rounds=16 --max-load=5 --mode=browser --prog= --script=opt-mem/tools/bench/mem/imgboot.mjs '--query=scale=1&nostore' '--query-blob=scale=1&nostore&image=blob' '--query-range=scale=1&nostore&image=range'

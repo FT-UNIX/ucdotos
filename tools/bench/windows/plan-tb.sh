@@ -1,0 +1,2 @@
+# Band terminal (term-band build-tb of the development stream, copy opt-mem/build-tbn) against main 2c91118 (ctrlc-old build-main, copy opt-mem/build-tbb) in Chromium: base twice, new once. Typed characters, screenfuls, flood, idle, terminal memory and page Pss with 1 and 4 terminals.
+ab3 tb-term base=opt-mem:build-tbb,ctl=opt-mem:build-tbb,new=opt-mem:build-tbn 560 --rounds=16 --max-load=5 --mode=browser --prog= --script=opt-mem/tools/bench/mem/tband.mjs '--query=scale=1&nostore'

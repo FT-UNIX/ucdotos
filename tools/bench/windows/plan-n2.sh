@@ -1,0 +1,1 @@
+ab3 ngate-node-copy main=opt-n0:build-n,ctl=opt-n0:build-n,k1=opt-n1:build-n,k2=opt-n2:build-n,k3r=opt-n4:build-n,k3u=opt-n4:build-n 570 --rounds=16 --max-load=5 --prog=/bin/init "--args=/bin/sysbench --json --only read,write,pipe,clock_gettime" "--args-k3r=--root /bin/sysbench --json --only read,write,pipe,clock_gettime"

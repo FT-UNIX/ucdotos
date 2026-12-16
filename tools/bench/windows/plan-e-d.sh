@@ -1,0 +1,1 @@
+run eng-d ${UC_ROOT:-$HOME/uc-os}/.worktrees/opt-engines 580 node tools/bench/engines/prim.mjs --batch-ms=20 --batches=5 --modes=jspi --runs=8 "--engines=node,node+v8=--wasm-enforce-bounds-checks,chromium,chromium+v8=--wasm-enforce-bounds-checks" '--only=load i32, memory 0$|store i32, memory 0$|load i32, address|load i32, memory 1' --json=$OUT/eng-d.json

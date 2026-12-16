@@ -1,0 +1,1 @@
+ab3 kgate-node-spawn main=opt-k0:build-k,ctl=opt-k0:build-k,k1=opt-k1:build-k,k2=opt-k2:build-k,k3r=opt-k3:build-k,k3u=opt-k3:build-k 570 --rounds=16 --max-load=5 --prog=/bin/init "--args=/bin/sysbench --json --only getppid,open_close,stat,spawn_wait,spawn_sh" "--args-k3r=--root /bin/sysbench --json --only getppid,open_close,stat,spawn_wait,spawn_sh"

@@ -1,0 +1,3 @@
+# Combo prototype (mem-combo, the memory research stream) in Chromium: terminal as pid 1, font scenes. old twice, r16 (Blob, 16 KiB blocks), r16 plus glyf read-ahead 16 KiB.
+export FONT_PAGES=${UC_ROOT:-$HOME/uc-os}/.worktrees/opt-mem/build-font
+ab3 cmb-font old=mem-combo:../opt-mem/build-cmb,ctl=mem-combo:../opt-mem/build-cmb,r16=mem-combo:../opt-mem/build-cmb,r16g=mem-combo:../opt-mem/build-cmb 560 --rounds=16 --max-load=5 --mode=browser --prog=/bin/term --args= --script=opt-mem/tools/bench/mem/fontspeed.mjs '--query=scale=1&nostore' '--query-r16=scale=1&nostore&image=blob&fill=ranged' '--query-r16g=scale=1&nostore&image=blob&fill=ranged' --cmdline-old=ucos.font=whole --cmdline-ctl=ucos.font=whole --cmdline-r16g=ucos.glyfra=16384

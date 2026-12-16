@@ -1,0 +1,2 @@
+# PR #74 (web browser) merged on main 28d5f5c (archive copy opt-pr74/build-o) against main (opt-main74/build-o) in Chromium: boot first frame, worst frame gap, page Pss. Every program already on main is byte-identical in both images; only the image grows.
+ab3 boot74 main=opt-main74:build-o,ctl=opt-main74:build-o,pr=opt-pr74:build-o 560 --rounds=16 --max-load=5 --mode=browser --prog= --script=opt-mem/tools/bench/mem/imghold.mjs '--query=scale=1&nostore'

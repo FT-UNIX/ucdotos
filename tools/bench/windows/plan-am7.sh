@@ -1,0 +1,5 @@
+# Final arena build (arena-m/build-am7: fast path, spare 200 by default, tables kept), copied with wbench v3 and vibench appended: off twice, on (no parameter).
+ab3 am7-wb-node off=arena-m:../opt-mem/build-am7,ctl=arena-m:../opt-mem/build-am7,on=arena-m:../opt-mem/build-am7 140 --rounds=16 --max-load=5 --prog=/bin/wbench --env-off=UCOS_ARENA=0 --env-ctl=UCOS_ARENA=0
+ab3 am7-wb-browser off=arena-m:../opt-mem/build-am7,ctl=arena-m:../opt-mem/build-am7,on=arena-m:../opt-mem/build-am7 200 --rounds=16 --max-load=5 --mode=browser --prog=/bin/wbench --cmdline-off=ucos.arena=0 --cmdline-ctl=ucos.arena=0
+ab3 am7-sys-node off=arena-m:../opt-mem/build-am7,ctl=arena-m:../opt-mem/build-am7,on=arena-m:../opt-mem/build-am7 100 --rounds=16 --max-load=5 --prog=/bin/sysbench --env-off=UCOS_ARENA=0 --env-ctl=UCOS_ARENA=0
+ab3 am7-sys-browser off=arena-m:../opt-mem/build-am7,ctl=arena-m:../opt-mem/build-am7,on=arena-m:../opt-mem/build-am7 140 --rounds=16 --max-load=5 --mode=browser --prog=/bin/sysbench --cmdline-off=ucos.arena=0 --cmdline-ctl=ucos.arena=0

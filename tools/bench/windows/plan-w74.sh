@@ -1,0 +1,2 @@
+# PR #74 (web browser), merge e27aed1 (archive copy opt-pr74/build-o) only, in Chromium: web --bench per stage, js-bench, window paint and settle, scroll, web memory and page Pss per DOM size. Two identical sides, so the second is the control.
+ab3 web74 pr=opt-pr74:build-o,ctl=opt-pr74:build-o 560 --rounds=8 --max-load=5 --mode=browser --prog= --script=opt-mem/tools/bench/mem/web74.mjs '--query=scale=1&nostore'

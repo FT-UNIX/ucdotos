@@ -1,0 +1,2 @@
+# the development stream's yield choice: the fixed merge 96abff0 (opt-fx74/build-o, twice) against four yield variants built on it: WEB_YIELD_MS 50, kernel sched_yield preempting at slice end, 256 getpid calls, host serving sub-ms waits as one event-loop turn. Chromium, web74.mjs rows.
+ab3 yc74 fix=opt-fx74:build-o,ctl=opt-fx74:build-o,y50=opt-fxy50:build-o,sy=opt-fxsy:build-o,g256=opt-fxg256:build-o,h0=opt-fxh0:build-o 560 --rounds=8 --max-load=5 --mode=browser --prog= --script=opt-mem/tools/bench/mem/web74.mjs '--query=scale=1&nostore'

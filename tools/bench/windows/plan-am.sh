@@ -1,0 +1,5 @@
+# the development stream's clean arena build (arena-m/build-am2, copied to opt-mem with wbench v3 and vibench appended to its image): off twice, on.
+ab3 am-wb-node off=arena-m:../opt-mem/build-am2,ctl=arena-m:../opt-mem/build-am2,on=arena-m:../opt-mem/build-am2 140 --rounds=16 --max-load=5 --prog=/bin/wbench --env-off=UCOS_ARENA=0 --env-ctl=UCOS_ARENA=0
+ab3 am-wb-browser off=arena-m:../opt-mem/build-am2,ctl=arena-m:../opt-mem/build-am2,on=arena-m:../opt-mem/build-am2 200 --rounds=16 --max-load=5 --mode=browser --prog=/bin/wbench --cmdline-off=ucos.arena=0 --cmdline-ctl=ucos.arena=0
+ab3 am-sys-node off=arena-m:../opt-mem/build-am2,ctl=arena-m:../opt-mem/build-am2,on=arena-m:../opt-mem/build-am2 100 --rounds=16 --max-load=5 --prog=/bin/sysbench --env-off=UCOS_ARENA=0 --env-ctl=UCOS_ARENA=0
+ab3 am-sys-browser off=arena-m:../opt-mem/build-am2,ctl=arena-m:../opt-mem/build-am2,on=arena-m:../opt-mem/build-am2 140 --rounds=16 --max-load=5 --mode=browser --prog=/bin/sysbench --cmdline-off=ucos.arena=0 --cmdline-ctl=ucos.arena=0

@@ -1,0 +1,2 @@
+# R-067: the fixed browser merged on main 28d5f5c (the development stream's pr74/build-pr74, read only) against main (opt-main74/build-o) in Chromium: boot first frame, worst frame gap, page Pss.
+ab3 bootf74 main=opt-main74:build-o,ctl=opt-main74:build-o,merged=opt-main74:../pr74/build-pr74 560 --rounds=16 --max-load=5 --mode=browser --prog= --script=opt-mem/tools/bench/mem/imghold.mjs '--query=scale=1&nostore'

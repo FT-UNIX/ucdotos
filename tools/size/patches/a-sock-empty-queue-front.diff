@@ -1,0 +1,38 @@
+# a. An empty socket queue starts again at the front.   Against main 3e5abe7, kernel/sock.c.
+#
+# What it changes: one line in sock_read. When a read takes the last queued byte, rx_head goes
+# back to 0. Today the head keeps its place, so a queue that never holds more than a few
+# bytes still walks through all 512 KiB of its buffer, and every page of it ends up written.
+# Nothing else changes: sizes, limits, short writes, blocking and poll are as before.
+#
+# Memory, before and after (16 socket pairs, 2 MiB sent through one direction of each in
+# 4 KiB messages, each message read before the next is written):
+#   node --import ./tools/size/memhook.mjs tools/size/kobj.mjs --build=BUILD sockio 16 2097152
+#   kernel pages (4 KiB) that hold data, growth:   8,523,776 bytes before   266,240 after
+#   kernel heap in use per pair:                   1,048,960 before         1,048,960 after (not the point of this change)
+# Desktop (node --import ./tools/size/memhook.mjs tools/shot.mjs --build=BUILD --quiet
+# --script=tools/size/rest.mjs --terms=2), bytes of socket buffers lying in pages that hold data,
+# one run each: after boot 983,104 before, 680,000 after; with three terminals 2,117,760
+# before, 1,740,928 after. A direction that carries window pixels fills its buffer either way.
+#
+# Suites on build-p-a (2026-11-26, under Node): ktest 109 checks, 0 failed; libctest 290 checks,
+# 0 failed; sh-tests 238 checks, 238 passed; window manager tests (bin/wm/tests, the 8
+# scripts one by one) 126 PASS, 0 FAIL. The same counts as the unchanged kernel.
+#
+# Not tested: speed (no timing was possible, the machine was never quiet); Chromium; the
+# fork stream's kernel (a dry run of `patch` on its kernel/sock.c applies cleanly).
+# With patch b the same line goes in the same place; `patch` applies it on top of b with fuzz.
+#
+# Images: `make B=build-all2` (main 3e5abe7 plus the measuring programs bin/kobj.c,
+# bin/sockbench.c, bin/sockfail.c), then `sh tools/size/kvariant.sh build-all2 build-p-X FILE=PATCHED`
+# builds the kernel from a private copy of kernel/ with this change and puts it beside the same image.
+--- a/kernel/sock.c
++++ b/kernel/sock.c
+@@ -33,6 +33,7 @@
+   if (copy_to_user(ubuf, s->rx + s->rx_head, first) || copy_to_user(ubuf + first, s->rx, len - first)) return -EFAULT;
+   s->rx_head = (s->rx_head + len) % SOCK_BUF;
+   s->rx_len -= len;
++  if (!s->rx_len) s->rx_head = 0; /* an empty queue starts again at the front: it does not creep through the buffer */
+   wq_wake(&s->wq);
+   return len;
+ }

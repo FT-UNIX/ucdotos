@@ -1,0 +1,2 @@
+ab3 walk-node-user main=opt-w0:build-n,ctl=opt-w0:build-n,v1=opt-w1:build-n,v2=opt-w2:build-n 280 --rounds=16 --max-load=5 --prog=/bin/init "--args=/bin/sysbench --json --only getppid,open_close,stat"
+ab3 walk-node-root main=opt-w0:build-n,ctl=opt-w0:build-n,v1=opt-w1:build-n,v2=opt-w2:build-n 280 --rounds=16 --max-load=5 --prog=/bin/init "--args=--root /bin/sysbench --json --only getppid,open_close,stat"

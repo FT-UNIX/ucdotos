@@ -1,0 +1,2 @@
+# arena follow-up (2 MiB grow step, spare arena) in Chromium: main twice, arena with 1 MiB step (old build), 2 MiB step, 2 MiB step plus a 200 ms spare and range zeroing.
+ab3 arena2-browser main=opt-mem:build-m,ctl=opt-mem:build-m,a1=opt-mem:build-arena,a2=opt-mem:build-arena2,a2s=opt-mem:build-arena2 560 --rounds=16 --max-load=5 --mode=browser --prog=/bin/wbench '--query-a1=scale=1&arena=256' '--query-a2=scale=1&arena=256' '--query-a2s=scale=1&arena=256&aspare=200&azero=range'
