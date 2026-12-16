@@ -1,0 +1,68 @@
+diff --git a/boot/host.mjs b/boot/host.mjs
+index b3b5b79..b6a6755 100644
+--- a/boot/host.mjs
++++ b/boot/host.mjs
+@@ -159,7 +159,31 @@ export async function boot({ kernel, initrd, cmdline = '', screen = null, log =
+   const rnd = new Uint32Array(1);
+   let ktimer = 0, kgen = 0;
+ 
++  // MEASUREMENT ONLY (worktree stackmark, never for main): the deepest stack byte each program
++  // wrote, per module length, appended to the file named by UCOS_STACKMARK when Node exits.
++  const MARKFILE = typeof process !== 'undefined' && process.env && process.env.UCOS_STACKMARK;
++  const marks = new Map();        // module length -> [deepest, top, processes]
++  function mark(P) {
++    if (!MARKFILE || !P.inst || P.marked || !P.top) return;
++    P.marked = true;
++    try {
++      const top = P.top >>> 0, buf = P.inst.exports.memory.buffer;
++      const w = new Uint32Array(buf, 0, Math.min(top, buf.byteLength) >>> 2);
++      let i = 0; while (i < w.length && w[i] === 0) i++;
++      const m = marks.get(P.key) || [0, top, 0];
++      if (top - i * 4 > m[0]) m[0] = top - i * 4;
++      m[2]++;
++      marks.set(P.key, m);
++    } catch { /* a detached buffer */ }
++  }
++  if (MARKFILE) process.on('exit', () => {
++    for (const P of procs.values()) mark(P);
++    let out = '';
++    for (const [key, m] of marks) out += `${key} ${m[0]} ${m[1]} ${m[2]}\n`;
++    process.getBuiltinModule('node:fs').appendFileSync(MARKFILE, out);
++  });
+   function stop(P) {              // let a parked stack unwind
++    mark(P);
+     P.dead = true;
+     if (P.wake) { const w = P.wake; P.wake = null; w(); }
+   }
+@@ -245,6 +269,7 @@ export async function boot({ kernel, initrd, cmdline = '', screen = null, log =
+       const P = { pid: cpid, dead: false, wake: null, timer: 0, slot: undefined };
+       try {
+         instantiate(P, PP.mod, new WebAssembly.Instance(trampModule, { k: { sys: k.syscall_pid }, p: { pid: cpid } }));
++        P.key = PP.key; // stackmark
+         const src = PP.inst.exports.memory, dst = P.inst.exports.memory;
+         const grow = (src.buffer.byteLength - dst.buffer.byteLength) / 65536;
+         if (grow > 0) dst.grow(grow);
+@@ -278,6 +303,7 @@ export async function boot({ kernel, initrd, cmdline = '', screen = null, log =
+     const P = { pid, dead: false, wake: null, timer: 0, slot: undefined };
+     try {
+       instantiate(P, PP.mod, new WebAssembly.Instance(trampModule, { k: { sys: k.syscall_pid }, p: { pid } }));
++      P.key = PP.key; // stackmark
+       const dst = P.inst.exports.memory;
+       const grow = (bytes - dst.buffer.byteLength) / 65536;
+       if (grow > 0) dst.grow(grow);
+@@ -298,6 +324,7 @@ export async function boot({ kernel, initrd, cmdline = '', screen = null, log =
+   };
+   function load(P, ptr, len, cacheable) {
+     const key = ptr + ':' + len;
++    P.key = len; // stackmark
+     let compiled = cacheable ? modules.get(key) : undefined;
+     if (!compiled) {
+       compiled = WebAssembly.compile(mem().slice(ptr, ptr + len));
+@@ -349,6 +376,7 @@ export async function boot({ kernel, initrd, cmdline = '', screen = null, log =
+   function instantiate(P, mod, tramp) {
+     P.mod = mod;
+     P.inst = new WebAssembly.Instance(mod, { host: { syscall: tramp.exports.c, block: makeBlock(P) } });
++    P.top = P.inst.exports.__stack_pointer ? P.inst.exports.__stack_pointer.value : 0; // stackmark
+   }
+   // The copy shim, in the kernel's table (an exec reuses the slots of the program it replaces).
+   function attach(P) {
