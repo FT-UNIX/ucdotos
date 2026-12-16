@@ -1,0 +1,13 @@
+diff --git a/opt-fx74/libweb/dom.c b/opt-fxy50/libweb/dom.c
+index e49846d..522be91 100644
+--- a/opt-fx74/libweb/dom.c
++++ b/opt-fxy50/libweb/dom.c
+@@ -97,7 +97,7 @@ double web_now_ms(void) {
+ /* Long work (a script, a big picture) calls this now and then so that the rest of UC.OS
+  * keeps running: UC.OS switches processes only when one waits in the kernel, and a sleep
+  * of one nanosecond is the shortest wait there is. At most one sleep per WEB_YIELD_MS. */
+-#define WEB_YIELD_MS 8.0
++#define WEB_YIELD_MS 50.0 /* opt test */
+ void web_yield(void) {
+   static double last;
+   double now = web_now_ms();

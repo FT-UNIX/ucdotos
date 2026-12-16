@@ -1,0 +1,22 @@
+diff --git a/opt-fx74/boot/host.mjs b/opt-fxh0/boot/host.mjs
+index 24a1e43..9e49afa 100644
+--- a/opt-fx74/boot/host.mjs
++++ b/opt-fxh0/boot/host.mjs
+@@ -278,7 +278,7 @@ export async function boot({ kernel, initrd, cmdline = '', screen = null, log =
+       const g = ++kgen;
+       if (ms < 0) return;
+       const fire = () => { if (g === kgen) k.timer_fire(); };
+-      if (ms === 0) yieldTask(fire); else ktimer = setTimeout(() => { turn(); fire(); }, ms);
++      if (ms < 1) yieldTask(fire); /* opt test */ else ktimer = setTimeout(() => { turn(); fire(); }, ms);
+     },
+     clip_out(p, n, flags) {
+       if (flags & 1) clipParts = [];
+@@ -419,7 +419,7 @@ export async function boot({ kernel, initrd, cmdline = '', screen = null, log =
+       if (ms !== -2) await new Promise((resolve) => { // -2: do not wait (a signal handler is to run)
+         P.wake = resolve;
+         const fire = () => { if (P.wake === resolve) { P.wake = null; resolve(); } };
+-        if (ms === 0) yieldTask(fire);
++        if (ms >= 0 && ms < 1) yieldTask(fire); /* opt test */
+         else if (ms > 0) { P.deadline = performance.now() + ms; P.fire = fire; sleepers.add(P); P.timer = setTimeout(() => { turn(); fire(); }, ms); }
+       });
+       sleepers.delete(P);

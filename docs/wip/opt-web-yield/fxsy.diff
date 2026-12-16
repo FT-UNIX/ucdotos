@@ -1,0 +1,43 @@
+diff --git a/opt-fx74/libweb/dom.c b/opt-fxsy/libweb/dom.c
+index e49846d..f385b6b 100644
+--- a/opt-fx74/libweb/dom.c
++++ b/opt-fxsy/libweb/dom.c
+@@ -6,6 +6,7 @@
+ #include <stdlib.h>
+ #include <string.h>
+ #include <time.h>
++#include <sys/syscall.h>
+ #include "web.h"
+ 
+ /* ------------------------------------------------------------------ buffers */
+@@ -102,8 +103,7 @@ void web_yield(void) {
+   static double last;
+   double now = web_now_ms();
+   if (now - last < WEB_YIELD_MS) return;
+-  struct timespec one = {0, 1};
+-  nanosleep(&one, NULL);
++  __syscall0(SYS_sched_yield); /* opt test: yields only when the slice is over */
+   last = web_now_ms();
+ }
+ void web_poll(void) {
+diff --git a/opt-fx74/kernel/syscall.c b/opt-fxsy/kernel/syscall.c
+index ab76407..7857203 100644
+--- a/opt-fx74/kernel/syscall.c
++++ b/opt-fxsy/kernel/syscall.c
+@@ -259,6 +259,7 @@ static long sys_getrandom(u32 ubuf, u32 len) {
+ 
+ /* Every call except the four hottest. Kept out of syscall_pid so that the hot path has no
+  * stack frame: several of these cases need large buffers on the kernel stack. */
++static int slice_over(long nr); static long preempt(void); /* opt test */
+ static __attribute__((noinline)) long syscall_slow(long nr, long a, long b, long c, long d, long e, long f) {
+   switch (nr) {
+   /* file system: the most frequent ones skip the second dispatch in fs_syscall (kernel/fs_sys.c) */
+@@ -276,7 +277,7 @@ static __attribute__((noinline)) long syscall_slow(long nr, long a, long b, long
+   case SYS_ppoll: return sys_ppoll(a, b, c);
+   case SYS_nanosleep: return sys_nanosleep(a);
+   case SYS_clock_gettime: return sys_clock_gettime(a, b);
+-  case SYS_sched_yield: return 0;
++  case SYS_sched_yield: return slice_over(nr) ? preempt() : 0; /* opt test */
+   case SYS_uname: return sys_uname(a);
+   case SYS_getrandom: return sys_getrandom(a, b);
+   case SYS_wait4: return proc_wait(a, b, c);

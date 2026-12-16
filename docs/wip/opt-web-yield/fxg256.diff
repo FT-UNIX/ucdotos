@@ -1,0 +1,22 @@
+diff --git a/opt-fx74/libweb/dom.c b/opt-fxg256/libweb/dom.c
+index e49846d..5648317 100644
+--- a/opt-fx74/libweb/dom.c
++++ b/opt-fxg256/libweb/dom.c
+@@ -6,6 +6,7 @@
+ #include <stdlib.h>
+ #include <string.h>
+ #include <time.h>
++#include <unistd.h>
+ #include "web.h"
+ 
+ /* ------------------------------------------------------------------ buffers */
+@@ -102,8 +103,7 @@ void web_yield(void) {
+   static double last;
+   double now = web_now_ms();
+   if (now - last < WEB_YIELD_MS) return;
+-  struct timespec one = {0, 1};
+-  nanosleep(&one, NULL);
++  for (int i = 0; i < 256; i++) getpid(); /* opt test: exactly one slice check */
+   last = web_now_ms();
+ }
+ void web_poll(void) {
