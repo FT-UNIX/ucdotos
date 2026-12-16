@@ -8,13 +8,13 @@ CFLAGS  := -O2 -ffreestanding -nostdlib -fvisibility=hidden $(WARN)
 B       := build
 
 KSRC    := $(wildcard kernel/*.c) lib/string.c lib/fmt.c lib/mem.s
-KLDFLAGS := -Wl,--no-entry -Wl,--export-table -Wl,--growable-table -Wl,-z,stack-size=262144 -Wl,--stack-first
+KLDFLAGS := -Wl,--no-entry -Wl,--export-table -Wl,--growable-table -Wl,-z,stack-size=262144 -Wl,--stack-first -Wl,-Map=$(B)/kernel.map -Wl,--export=__heap_base -Wl,--export=__data_end
 
 LIBC_SRC := $(wildcard libc/src/*.c) lib/string.c lib/fmt.c
 LIBC_OBJ := $(patsubst %.c,$(B)/obj/%.o,$(LIBC_SRC)) $(B)/obj/lib/mem.o
 LIBC_HDR := $(wildcard libc/include/*.h libc/include/sys/*.h) abi/abi.h
 UCFLAGS := $(CFLAGS) -Ilibc/include -Ilibgfx -Ilibui -Ilibclip -Ilibuconf -Ilibarc
-ULDFLAGS := -Wl,--entry=_start -Wl,-z,stack-size=1048576 -Wl,--stack-first -Wl,--fatal-warnings -Wl,--export=__stack_pointer
+ULDFLAGS := -Wl,--entry=_start -Wl,-z,stack-size=1048576 -Wl,--stack-first -Wl,--fatal-warnings -Wl,--export=__stack_pointer -Wl,--export=__heap_base -Wl,--export=__data_end
 # (the stack pointer is exported so that the clone primitive can copy it into a forked child)
 CRT     := $(B)/obj/crt0_2.o $(B)/obj/crt0_3.o
 
@@ -206,7 +206,8 @@ $(B)/initrd.tar.gz: $(B)/initrd.tar
 # A directory ready to be served by any static web server.
 dist: all $(B)/initrd.tar.gz
 	@mkdir -p $(B)/dist
-	@cp boot/index.html boot/page.mjs boot/host.mjs boot/audio.mjs boot/audio-worklet.js boot/hostnet.mjs boot/keys.mjs boot/store.mjs boot/settings.mjs $(B)/kernel.wasm $(B)/initrd.tar $(B)/initrd.tar.gz $(B)/dist/
+	@cp boot/index.html boot/page.mjs boot/host.mjs boot/audio.mjs boot/audio-worklet.js boot/hostnet.mjs boot/keys.mjs boot/store.mjs boot/settings.mjs boot/image.mjs $(B)/kernel.wasm $(B)/initrd.tar $(B)/initrd.tar.gz $(B)/dist/
+	@node tools/mkindex.mjs $(B)/initrd.tar >/dev/null && cp $(B)/initrd.tar.idx $(B)/dist/
 	@cp rootfs/usr/share/fonts/FiraCode-Regular.ttf $(B)/dist/backup-fira-code.ttf
 	@cp -r $(B)/files $(B)/dist/
 	@echo "  DIST  $(B)/dist"

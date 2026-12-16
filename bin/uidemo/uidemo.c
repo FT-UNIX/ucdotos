@@ -25,7 +25,6 @@ static ui_window *win;
 static ui_theme th;
 static ttf_font font;
 static ttf_cache *big, *small;
-static unsigned char *font_data;
 static char title[64] = "uidemo";
 static int focused, square, stubborn;
 
@@ -38,11 +37,9 @@ static void load_theme(void) {
   ui_theme_load(&th, NULL);
   if (big) ttf_cache_free(big);
   if (small) ttf_cache_free(small);
-  free(font_data);
+  ttf_close(&font);
   big = small = NULL;
-  unsigned len;
-  font_data = ui_read_file(th.font, &len);
-  if (font_data && ttf_open(&font, font_data, len) == 0) {
+  if (ttf_open_file(&font, th.font) == 0) {
     big = ttf_cache_new(&font, th.font_size * 1.6f, 128);
     small = ttf_cache_new(&font, th.font_size, 128);
   }

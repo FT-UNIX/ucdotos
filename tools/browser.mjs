@@ -35,7 +35,9 @@ const root = new URL('..', import.meta.url).pathname;
 const args = process.argv.slice(2);
 const opt = (n, d) => { const a = args.find((x) => x.startsWith(`--${n}=`)); return a ? a.slice(n.length + 3) : d; };
 const build = opt('build', 'build');
-const dist = path.join(root, build, 'dist');
+const dist = opt('dist', path.join(root, build, 'dist')); // ACCT: --dist=ABSOLUTE
+const extraDir = opt('extra', null); // ACCT: a second folder for files the dist does not have
+const coi = args.includes('--coi'); // ACCT: cross-origin isolation headers
 const outDir = opt('out', path.join(root, build, 'shots'));
 let [W, H] = opt('size', '1280x720').split('x').map(Number);
 const at = opt('at', null);
@@ -46,19 +48,29 @@ fs.mkdirSync(outDir, { recursive: true });
 const types = { '.html': 'text/html', '.mjs': 'text/javascript', '.js': 'text/javascript', '.wasm': 'application/wasm', '.tar': 'application/x-tar' };
 const server = http.createServer((req, res) => {
   const name = decodeURIComponent(new URL(req.url, 'http://x').pathname);
-  const file = path.join(dist, name === '/' ? 'index.html' : name);
-  if (!file.startsWith(dist) || !fs.existsSync(file)) { res.writeHead(404); res.end('not found'); return; }
-  res.writeHead(200, { 'content-type': types[path.extname(file)] || 'application/octet-stream', 'cache-control': 'no-store' });
+  let file = path.join(dist, name === '/' ? 'index.html' : name);
+  if (extraDir && file.startsWith(dist) && !fs.existsSync(file)) { const f2 = path.join(extraDir, name); if (f2.startsWith(extraDir) && fs.existsSync(f2)) file = f2; }
+  if (!(file.startsWith(dist) || (extraDir && file.startsWith(extraDir))) || !fs.existsSync(file)) { res.writeHead(404); res.end('not found'); return; }
+  const iso = coi ? { 'cross-origin-opener-policy': 'same-origin', 'cross-origin-embedder-policy': 'require-corp' } : {};
+  // Range requests, for the lazy image (boot/image.mjs); --no-range answers them with the whole file, as some servers do
+  const range = /^bytes=(\d+)-(\d+)$/.exec(req.headers.range || '');
+  if (range && !args.includes('--no-range')) {
+    const size = fs.statSync(file).size, a = Number(range[1]), b = Math.min(Number(range[2]), size - 1);
+    res.writeHead(206, { ...iso, 'content-type': 'application/octet-stream', 'cache-control': 'no-store', 'content-range': `bytes ${a}-${b}/${size}`, 'content-length': b - a + 1 });
+    fs.createReadStream(file, { start: a, end: b }).pipe(res);
+    return;
+  }
+  res.writeHead(200, { ...iso, 'content-type': types[path.extname(file)] || 'application/octet-stream', 'cache-control': 'no-store' });
   fs.createReadStream(file).pipe(res);
 });
 if (!at) await new Promise((r) => server.listen(0, '127.0.0.1', r));
-const url = `${at ? at.replace(/\/+$/, '') : 'http://127.0.0.1:' + server.address().port}/?${opt('query', 'scale=1')}`;
+const url = `${at ? at.replace(/\/+$/, '') : 'http://127.0.0.1:' + server.address().port}${opt('path', '/')}?${opt('query', 'scale=1')}`;
 
 // ---- Chromium and the DevTools protocol ----
 const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'ucos-chromium-'));
 const chrome = spawn(opt('chromium', process.env.CHROMIUM || 'chromium'), [
-  '--headless=new', '--remote-debugging-port=0', `--user-data-dir=${profile}`, '--no-first-run', '--disable-gpu',
-  '--hide-scrollbars', `--window-size=${W},${H}`, 'about:blank',
+  ...(args.includes('--headed') ? [] : ['--headless=new']), ...args.filter((a) => a.startsWith('--chrome-arg=')).map((a) => a.slice(13)), '--remote-debugging-port=0', `--user-data-dir=${profile}`, '--no-first-run',
+  ...(args.includes('--gpu') ? ['--hide-scrollbars'] : ['--disable-gpu', '--hide-scrollbars']), `--window-size=${W},${H}`, 'about:blank',
 ], { stdio: ['ignore', 'ignore', 'pipe'] });
 const wsUrl = await new Promise((resolve, reject) => {
   let err = '';
@@ -115,7 +127,7 @@ const modBits = (m = {}) => (m.alt ? 1 : 0) | (m.ctrl ? 2 : 0) | (m.meta ? 4 : 0
 const named = { Enter: '\r', Tab: '\t', Space: ' ' };
 let mouseX = 0, mouseY = 0;
 const t = {
-  sleep, send,
+  sleep, send, profile, chromePid: chrome.pid, browser: (method, params) => sendTo(null, method, params), url,
   get log() { return logText; },
   get requests() { return requests; },
   on(method, f) { if (!listeners.has(method)) listeners.set(method, []); listeners.get(method).push(f); },

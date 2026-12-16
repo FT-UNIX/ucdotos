@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+#define KLIB_IMPL
 #include "kernel.h"
 
 void kprintf(const char *fmt, ...) {
@@ -90,3 +91,7 @@ void *krealloc(void *p, usize n) {
   return q;
 }
 u32 kmem_used(void) { return used; }
+void *ktag(void *p, const char *site) { if (p) ((struct blk *)((u8 *)p - HDR))->next_free = (struct blk *)site; return p; }
+static u32 acct[4];
+EXPORT(kheap_info) u32 *kheap_info(void) { acct[0] = (u32)(((usize)&__heap_base + 15) & ~15u); acct[1] = (u32)(usize)heap_end; acct[2] = used; acct[3] = (u32)(usize)free_list; return acct; }
+EXPORT(proc_name) const char *proc_name(int pid) { return pid >= 0 && pid < NPROC ? procs[pid].name : 0; }

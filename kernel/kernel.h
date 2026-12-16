@@ -46,6 +46,16 @@ void *kzalloc(usize n);
 void *krealloc(void *p, usize n);
 void kfree(void *p);
 u32 kmem_used(void);
+/* ACCT (measurement only): an in-use block carries the address of a "file:line" string in
+ * the header word that is the free-list link while the block is free. */
+void *ktag(void *p, const char *site);
+#ifndef KLIB_IMPL
+#define KS2(x) #x
+#define KS(x) KS2(x)
+#define kmalloc(n) ktag(kmalloc(n), __FILE__ ":" KS(__LINE__))
+#define kzalloc(n) ktag(kzalloc(n), __FILE__ ":" KS(__LINE__))
+#define krealloc(p, n) ktag(krealloc(p, n), __FILE__ ":" KS(__LINE__))
+#endif
 
 /* wait queues: a set of pids to wake when something changes */
 typedef u64 waitq;
@@ -94,6 +104,7 @@ struct inode {
   struct lock *locks;
   u32 sid;      /* id in the persistent store, 0 = none */
   struct sdirty *sd; /* changes not yet handed to the store (store.c), or NULL */
+  u32 iid;      /* lazy image (image.c): entry number + 1 while this is an unchanged image file, else 0 */
 };
 extern struct inode *vfs_root;
 void vfs_init(void);
@@ -180,6 +191,20 @@ int procfs_list(struct inode *dir, u32 idx, char *name, u32 *ino, u8 *type); /* 
 struct file *procfs_open(struct inode *i, int flags);
 void procfs_init(void);
 void store_apply(void);              /* kmain: after the image, before init */
+/* lazy image (image.c) */
+extern int image_lazy;
+void image_init(const char *cmdline);
+void image_note(u32 index_bytes, u32 inline_bytes);
+int image_add(struct inode *i, u32 off, int wasm);
+void image_forget(struct inode *i);
+int image_is_lazy(struct inode *i);
+long image_read(struct inode *i, u32 off, u32 ubuf, u32 len);
+int image_keep_lazy(struct inode *i, int flags);
+long image_need_data(struct inode *i);
+void image_last_put(struct inode *i);
+int image_direct(struct inode *i);
+int image_exec_bad(struct inode *exe);
+int image_spawn(int pid, struct inode *exe, int exec);
 void store_statfs(u64 *total, u64 *free);
 long store_need_data(struct inode *i);
 void store_replaced_data(struct inode *i);
@@ -264,6 +289,9 @@ struct proc {
   u8 blk_signal, blk_norestart; /* a blocked call was interrupted by a signal; it never restarts */
   u8 in_delivery, want_eintr, eintr_next, in_sigsuspend;
   double alarm_at, alarm_ival; /* ITIMER_REAL, host clock in ms; 0 = off */
+  /* lazy image, direct mode (image.c): the read the host is answering. state: 1 asked, 2 answered, 3 failed */
+  u32 img_seq, img_iid, img_off, img_len, img_ubuf;
+  u8 img_state;
 };
 extern struct proc procs[NPROC];
 extern struct proc *cur;

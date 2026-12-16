@@ -12,6 +12,15 @@ typedef struct { long long quot, rem; } lldiv_t;
 void *malloc(size_t);
 void *calloc(size_t, size_t);
 void *realloc(void *, size_t);
+/* ACCT (measurement only): see libc/src/malloc.c __mtag */
+void *__mtag(void *p, const char *site);
+#if !defined(MALLOC_IMPL) && !defined(NO_MTAG)
+#define MTS2(x) #x
+#define MTS(x) MTS2(x)
+#define malloc(n) __mtag(malloc(n), __FILE__ ":" MTS(__LINE__))
+#define calloc(a, b) __mtag(calloc(a, b), __FILE__ ":" MTS(__LINE__))
+#define realloc(p, n) __mtag(realloc(p, n), __FILE__ ":" MTS(__LINE__))
+#endif
 void free(void *);
 void exit(int) __attribute__((noreturn));
 void abort(void) __attribute__((noreturn));

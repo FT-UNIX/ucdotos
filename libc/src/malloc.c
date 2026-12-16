@@ -1,3 +1,4 @@
+#define MALLOC_IMPL
 // SPDX-License-Identifier: GPL-2.0-or-later
 /* Heap for user programs: first-fit free list with coalescing, grown with memory.grow.
  * No system call is involved: a wasm instance grows its own memory. */
@@ -86,3 +87,5 @@ int __malloc_holes(unsigned *out, int cap, unsigned min) {
     if (b->size - HDR >= min) { out[2 * n] = (unsigned)(size_t)b + HDR; out[2 * n + 1] = b->size - HDR; n++; }
   return n;
 }
+
+void *__mtag(void *p, const char *site) { if (p) ((struct blk *)((unsigned char *)p - HDR))->next_free = (struct blk *)site; return p; }

@@ -34,6 +34,7 @@ EXPORT(kmain) int kmain(u8 *initrd, u32 initrd_len, const char *cmdline) {
       init_buf[n] = 0; init = init_buf;
       if (!*c) break;
     }
+  image_init(cmdline);
   double t0 = host_now();
   vfs_init();
   pty_init();
@@ -41,6 +42,7 @@ EXPORT(kmain) int kmain(u8 *initrd, u32 initrd_len, const char *cmdline) {
   fb_init();
   audio_init();
   int files = vfs_load_tar(initrd, initrd_len);
+  if (image_lazy) kfree(initrd); /* it was the index: nothing points into it */
   remote_init(); /* remote.c: files from /etc/remote-files, fetched on first open; before the store, which may hold the user's own file of that name */
   store_apply(); /* file system: lay the persistent store over the image (kernel/store.c) */
   kprintf("[kernel] %s %s (wasm32), initrd %u KiB, %d files, up in %.2f ms\n", OS_NAME, OS_RELEASE,

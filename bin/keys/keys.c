@@ -32,7 +32,6 @@ static char modval[24], toggle_keys[48], where[64];
 static ui_window *sheet, *hint;
 static ui_theme th;
 static ttf_font font, bold;
-static unsigned char *font_data, *bold_data;
 static ttf_cache *reg, *bld;
 static ttf_metrics met;
 static int pad = 12, row_h, key_w, act_w, cols;
@@ -94,16 +93,14 @@ static void load_theme(void) {
     return; /* same fonts: only the colours changed, and they are already in th */
   if (reg) ttf_cache_free(reg);
   if (bld) ttf_cache_free(bld);
-  free(font_data); free(bold_data); /* first: memory never shrinks */
+  ttf_close(&font); ttf_close(&bold); /* first: memory never shrinks */
   reg = bld = NULL;
-  font_data = bold_data = NULL;
   int px = th.font_size > 7 ? th.font_size - 1 : th.font_size;
-  unsigned len;
-  if ((font_data = ui_read_file(th.font, &len)) && ttf_open(&font, font_data, len) == 0) {
+  if (ttf_open_file(&font, th.font) == 0) {
     reg = ttf_cache_new(&font, px, 128);
     ttf_metrics_px(&font, px, &met);
   }
-  if ((bold_data = ui_read_file(th.font_bold, &len)) && ttf_open(&bold, bold_data, len) == 0) bld = ttf_cache_new(&bold, px, 96);
+  if (ttf_open_file(&bold, th.font_bold) == 0) bld = ttf_cache_new(&bold, px, 96);
   if (!bld && reg) bld = ttf_cache_new(&font, px, 96);
   row_h = (reg ? met.line_height : px) + 4;
 }

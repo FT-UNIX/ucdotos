@@ -12,6 +12,7 @@
 import fs from 'node:fs';
 import { boot, checkSupport } from '../boot/host.mjs';
 import { openStore } from '../boot/store.mjs';
+import { fileImage } from '../boot/image.mjs';
 import { nodeRemote } from './remote-node.mjs';
 const root = new URL('..', import.meta.url).pathname;
 const args = process.argv.slice(2);
@@ -20,10 +21,12 @@ const missing = checkSupport();
 if (missing.length) { console.error('missing: ' + missing.join(', ')); process.exit(2); }
 // --store=FILE keeps the file system in FILE across runs (boot/store.mjs); --store-crash=N stops after N storage writes
 const store = opt('store', null) && await openStore({ kind: 'file', fs, path: opt('store'), crashAfter: Number(opt('store-crash', 0)), quota: Number(opt('quota', 0)), reportQuota: Number(opt('quota-report', 0)), log: (s) => process.stdout.write(s) });
+const IMG_LAZY = ['lazy', 'ranged', 'direct'].includes(process.env.UCOS_IMAGE);
 const sys = await boot({
   kernel: fs.readFileSync(root + opt('build', 'build') + '/kernel.wasm'),
-  initrd: fs.readFileSync(root + opt('build', 'build') + '/initrd.tar'),
-  cmdline: 'init=' + opt('init', '/bin/init') + (args.includes('--admin') ? ' ucos.admin=1' : '') + (opt('args', '') ? ' -- ' + opt('args', '') : ''),
+  // UCOS_IMAGE=lazy or ranged: the kernel gets the image's index and files come from the archive on first use (prototype; boot/image.mjs)
+  ...(IMG_LAZY ? { image: await fileImage(fs, root + opt('build', 'build') + '/initrd.tar') } : { initrd: fs.readFileSync(root + opt('build', 'build') + '/initrd.tar') }),
+  cmdline: 'init=' + opt('init', '/bin/init') + (args.includes('--admin') ? ' ucos.admin=1' : '') + (process.env.UCOS_FONT === 'whole' ? ' ucos.font=whole' : '') + (process.env.UCOS_EXTRA ? ' ' + process.env.UCOS_EXTRA.replace(/,/g, ' ') : '') + (opt('args', '') ? ' -- ' + opt('args', '') : ''),
   screen: { width: 640, height: 400 },
   log: (s) => process.stdout.write(s),
   debug: args.includes('--debug'),
