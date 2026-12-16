@@ -7,6 +7,7 @@
 // the kernel's wasm export directly.
 import { audio } from './audio.mjs';
 import { hostnet } from './hostnet.mjs';
+import { memImage, indexFiles, parseProfile } from './image.mjs';
 
 const EXIT = Symbol('exit');
 const P_RUN = 1;
@@ -115,8 +116,98 @@ export function checkSupport() {
 // remote(url): how remote files are fetched (kernel/remote.c); a Promise of a fetch Response.
 // The page passes fetch relative to its own folder; the Node tools read the build directory.
 // onClipboard(text): the clipboard (clipd) has text for the computer's clipboard.
-export async function boot({ kernel, initrd, cmdline = '', screen = null, log = () => {}, onIdle = () => {}, onFrame = () => {}, onPointerLock = () => {}, onClipboard = () => {}, debug = false, extend = null, store = null, storeFlags = 0, sound = {}, net = {}, remote = (url) => fetch(url) }) {
+// image: a source of the boot image (boot/image.mjs) instead of initrd, the archive's bytes.
+// How the image is used is a boot parameter, ucos.image=whole (the archive is copied into
+// kernel memory, as always) or ucos.image=lazy (kernel/image.c); under Node the environment
+// variable UCOS_IMAGE says the same. Prototype, for measurements.
+export async function boot({ kernel, initrd = null, image = null, cmdline = '', screen = null, log = () => {}, onIdle = () => {}, onFrame = () => {}, onPointerLock = () => {}, onClipboard = () => {}, debug = false, extend = null, store = null, storeFlags = 0, sound = {}, net = {}, remote = (url) => fetch(url) }) {
   const dec = new TextDecoder();
+  const env = (globalThis.process && globalThis.process.env) || {};
+  const bootParam = (name, envName) => { const m = new RegExp('(?:^|\\s)ucos\\.' + name + '=(\\S+)').exec(cmdline.split(' -- ')[0]); return m ? m[1] : env[envName] || ''; };
+  // lazy: whole files on first use. ranged: only the blocks a read touches (ucos.block=BYTES).
+  // direct: a read copies from the source into the program's memory, the kernel keeps nothing.
+  const imageMode = bootParam('image', 'UCOS_IMAGE');
+  const lazy = imageMode === 'lazy' || imageMode === 'ranged' || imageMode === 'direct';
+  const imageSync = lazy && env.UCOS_IMAGE_SYNC === '1'; // Node only: fill a file inside the kernel's request, no parking
+  if (lazy) {
+    if (!image) image = await memImage(initrd);
+    const extra = ['image=' + imageMode, bootParam('block', 'UCOS_BLOCK') && 'block=' + bootParam('block', 'UCOS_BLOCK'), bootParam('progs', 'UCOS_PROGS') && 'progs=' + bootParam('progs', 'UCOS_PROGS'), bootParam('evict', 'UCOS_EVICT') && 'evict=' + bootParam('evict', 'UCOS_EVICT')]
+      .filter((w) => w && !new RegExp('(?:^|\\s)ucos\\.' + w.split('=')[0] + '=').test(cmdline.split(' -- ')[0]));
+    if (extra.length) cmdline = extra.map((w) => 'ucos.' + w).join(' ') + (cmdline ? ' ' + cmdline : '');
+  } else if (!initrd) initrd = await image.read(0, image.size);
+  // What the kernel and the host took from the image, for measurements: bytes by kind.
+  const imageUse = { kernel: { programs: 0, fonts: 0, rest: 0 }, host: { programs: 0, fonts: 0, rest: 0 }, user: { programs: 0, fonts: 0, rest: 0 }, fetches: 0, userReads: 0, compiles: 0, fetchMs: 0, files: new Map() };
+  const imageFiles = lazy ? indexFiles(image.index).sort((a, b) => a.off - b.off) : null;
+  const fileAt = (off) => { // the file whose data holds this archive offset
+    let lo = 0, hi = imageFiles.length - 1;
+    while (lo < hi) { const m = (lo + hi + 1) >> 1; if (imageFiles[m].off <= off) lo = m; else hi = m - 1; }
+    const f = imageFiles[lo];
+    return f && off >= f.off && off < f.off + Math.max(f.size, 1) ? f : { name: '?', kind: 'rest', size: 0 };
+  };
+  const noteUse = (who, off, len) => {
+    const f = fileAt(off);
+    imageUse[who][f.kind] += len;
+    const u = imageUse.files.get(f.name) || { kind: f.kind, size: f.size, kernel: 0, host: 0, user: 0, bytes: 0 };
+    u[who]++; u.bytes += len;
+    imageUse.files.set(f.name, u);
+  };
+  // ---- third prototype: fewer round trips to the image's source (measurements only) ----
+  // ucos.imagelog=1    every request for image bytes is recorded (sys.imageLog()), to make a boot profile from
+  // ucos.profile=NAME  the boot profile FILE.prof.NAME (boot/image.mjs): its ranges are read in one request
+  //                    before the kernel starts, and its programs are compiled, before anybody asks
+  // ucos.prefetch=0    ...but not that part: the profile is only read for its list of later programs
+  // ucos.idle=MS       MS after boot the profile's later programs are read in one request and compiled, one per idle period
+  // ucos.coalesce=1|2  requests made before the next microtask (1) or the next task (2) go to the source as one
+  // ucos.profkeep=MS   bytes of the profile nobody took are dropped MS after boot (default 3000)
+  // (ucos.first=N, the first fetch of a file brings N blocks, is the kernel's: kernel/image.c)
+  const imgLog = lazy && bootParam('imagelog', 'UCOS_IMAGELOG') ? [] : null;
+  const coalesce = lazy ? Number(bootParam('coalesce', 'UCOS_COALESCE')) || 0 : 0;
+  const profName = lazy ? bootParam('profile', 'UCOS_PROFILE') : '';
+  const prefetch = bootParam('prefetch', 'UCOS_PREFETCH') !== '0';
+  const idleMs = lazy ? Number(bootParam('idle', 'UCOS_IDLE')) || 0 : 0;
+  const keepMs = Number(bootParam('profkeep', 'UCOS_PROFKEEP')) || 3000;
+  // requests: reads of the source (round trips); bytes: what they brought. pre*: the profile's part of it.
+  const req = { requests: 0, bytes: 0, merged: 0, profile: '', profMs: 0, profTextMs: 0, profMissing: 0, preRanges: 0, preBytes: 0, preHits: 0, preHitBytes: 0, preDropped: -1,
+    preProgs: 0, preProgBytes: 0, preProgsUsed: 0, idleProgs: 0, idleBytes: 0, idleUsed: 0 };
+  let pre = [];                 // bytes of the profile not yet taken: { off, len, bytes, taken }
+  const preKeys = new Map();    // programs compiled ahead and not yet started: cache key -> 'boot' | 'idle'
+  let idleList = [];
+  const preTake = (off, len) => {
+    for (let i = 0; i < pre.length; i++) {
+      const e = pre[i];
+      if (off < e.off || off + len > e.off + e.len) continue;
+      e.taken += len;
+      if (e.taken >= e.len) pre.splice(i, 1); // every block of a file is asked for once: this range is used up
+      req.preHits++; req.preHitBytes += len;
+      return e.bytes.subarray(off - e.off, off - e.off + len);
+    }
+    return null;
+  };
+  let waiting = null;           // coalescing: the requests of this turn
+  const flushSource = () => {
+    const list = waiting;
+    waiting = null;
+    req.requests++; req.bytes += list.reduce((a, q) => a + q.len, 0);
+    if (list.length === 1) image.read(list[0].off, list[0].len).then(list[0].ok, list[0].no);
+    else { req.merged += list.length - 1; image.readMany(list).then((parts) => list.forEach((q, i) => q.ok(parts[i])), (e) => list.forEach((q) => q.no(e))); }
+  };
+  // The next task: under Node setImmediate (the first message of a MessageChannel took about 80 ms there), in a page yieldTask.
+  const nextTask = (f) => typeof setImmediate === 'function' ? setImmediate(f) : yieldTask(f);
+  // len bytes at off of the archive, from the source
+  const source = (off, len) => {
+    if (!coalesce || !image.readMany) { req.requests++; req.bytes += len; return image.read(off, len); }
+    return new Promise((ok, no) => {
+      if (!waiting) { waiting = []; if (coalesce === 2) nextTask(flushSource); else queueMicrotask(flushSource); }
+      waiting.push({ off, len, ok, no });
+    });
+  };
+  const logReq = (who, off, len) => {
+    if (!imgLog) return null;
+    const f = fileAt(off);
+    const e = { who, name: f.name, rel: f.off === undefined ? 0 : off - f.off, len, at: performance.now(), ms: -1, pre: false };
+    imgLog.push(e);
+    return e;
+  };
   let clipParts = null, clipLast = null; // pieces of the text on its way out, and the last whole one
   // What the device reports, for sysinfo. Browsers that do not say get a 4 GiB default.
   const deviceMemory = ((globalThis.navigator && globalThis.navigator.deviceMemory) || 4) * 2 ** 30;
@@ -224,6 +315,61 @@ export async function boot({ kernel, initrd, cmdline = '', screen = null, log = 
       const P = { pid, dead: false, wake: null, timer: 0, slot: undefined };
       procs.set(pid, P);
       load(P, ptr, len, cacheable);
+    },
+    // Lazy image (kernel/image.c). image_fetch: read len bytes at off of the archive into
+    // kernel memory at dst, then image_filled(id, ok). Returns 1 if the bytes are there already.
+    image_fetch(id, off, len, dst) {
+      noteUse('kernel', off, len);
+      imageUse.fetches++;
+      const L = logReq('k', off, len);
+      const hit = preTake(off, len); // the boot profile brought it already: nobody parks
+      if (hit) { mem().set(hit, dst); if (L) { L.ms = 0; L.pre = true; } return 1; }
+      if (imageSync && image.readSync) { image.readSync(mem(), dst, off, len); return 1; }
+      const t0 = performance.now();
+      source(off, len).then((b) => { mem().set(b, dst); const d = performance.now() - t0; imageUse.fetchMs += d; if (L) L.ms = d; k.image_filled(id, 1); },
+        (e) => { log(`[host] image: ${e && e.message || e}\n`); k.image_filled(id, 0); });
+      return 0;
+    },
+    // Direct mode: len bytes at off of the archive go into the memory of process pid at
+    // ubuf, and nothing into the kernel. image_user_done(pid, seq, ok) says whether that
+    // process still waits for this very read; only then are the bytes copied. It wakes the
+    // process, which runs after this turn, so the copy is in place before it looks.
+    image_user(pid, seq, off, len, ubuf) {
+      noteUse('user', off, len);
+      imageUse.userReads++;
+      const P = procs.get(pid);
+      if (!P || !P.inst) return -1;
+      if (imageSync && image.readSync) { image.readSync(new Uint8Array(P.inst.exports.memory.buffer), ubuf, off, len); return 1; }
+      const t0 = performance.now();
+      source(off, len).then((b) => {
+        imageUse.fetchMs += performance.now() - t0;
+        if (procs.get(pid) === P && !P.dead && k.image_user_done(pid, seq, 1)) new Uint8Array(P.inst.exports.memory.buffer).set(b, ubuf);
+      }, (e) => { log(`[host] image: ${e && e.message || e}\n`); if (procs.get(pid) === P && !P.dead) k.image_user_done(pid, seq, 0); });
+      return 0;
+    },
+    // spawn or execve of an unchanged image file. ptr 0: the bytes are not in kernel memory,
+    // the host reads them from its source. Either way the compiled program is cached by the
+    // file's offset in the archive (an address in kernel memory would not do: the data moves).
+    spawn_img(pid, ptr, off, len, exec) {
+      const old = exec ? procs.get(pid) : null;
+      const P = { pid, dead: false, wake: null, timer: 0, slot: undefined };
+      if (old) { P.slot = old.slot; old.slot = undefined; stop(old); }
+      procs.set(pid, P);
+      const key = 'i' + off;
+      let compiled = modules.get(key);
+      if (compiled && preKeys.has(key)) { req[preKeys.get(key) === 'idle' ? 'idleUsed' : 'preProgsUsed']++; preKeys.delete(key); }
+      if (!compiled) {
+        imageUse.compiles++;
+        if (ptr) compiled = WebAssembly.compile(mem().slice(ptr, ptr + len));
+        else {
+          noteUse('host', off, len);
+          const L = logReq('p', off, len), t0 = performance.now(), hit = preTake(off, len);
+          compiled = (hit ? Promise.resolve(hit) : source(off, len)).then((b) => { if (L) { L.ms = performance.now() - t0; L.pre = !!hit; } return WebAssembly.compile(b); });
+        }
+        modules.set(key, compiled);
+        compiled.catch(() => modules.delete(key)); // a failed fetch must not stay cached
+      }
+      compiled.then((mod) => start(P, mod), (e) => { log(`[host] pid ${P.pid}: ${e && e.message || e}\n`); if (!P.dead) k.proc_crashed(P.pid, 4); });
     },
     // execve: the same pid gets a new program. The old instance is inside this very system
     // call; the kernel returns -ERESTARTSYS to it, and its block() finds it dead and throws
@@ -452,19 +598,90 @@ export async function boot({ kernel, initrd, cmdline = '', screen = null, log = 
   }
   // ---- end of remote files ----
 
+  // The boot profile: one request for everything it lists, while the kernel is being instantiated.
+  const ahead = (key, bytes, why) => { const c = WebAssembly.compile(bytes); modules.set(key, c); c.catch(() => modules.delete(key)); preKeys.set(key, why); return c; };
+  const preload = (async () => {
+    if (!profName || !image.profile) return;
+    const t0 = performance.now();
+    const text = await image.profile(profName);
+    req.profTextMs = performance.now() - t0;
+    const prof = text && parseProfile(text, imageFiles);
+    if (!prof) { log(`[host] image: no boot profile ${profName}\n`); return; }
+    req.profile = prof.name; req.profMissing = prof.missing;
+    idleList = prof.idle;
+    const all = prefetch && image.readMany ? [...prof.ranges, ...prof.programs] : [];
+    if (all.length) {
+      const parts = await image.readMany(all);
+      req.requests++; req.bytes += all.reduce((a, r) => a + r.len, 0);
+      prof.ranges.forEach((r, i) => { pre.push({ off: r.off, len: r.len, bytes: parts[i], taken: 0 }); req.preRanges++; req.preBytes += r.len; });
+      prof.programs.forEach((p, i) => { if (!modules.has('i' + p.off)) { ahead('i' + p.off, parts[prof.ranges.length + i], 'boot'); req.preProgs++; req.preProgBytes += p.len; } });
+    }
+    req.profMs = performance.now() - t0;
+  })().catch((e) => log(`[host] image: boot profile ${profName}: ${e && e.message || e}\n`));
   const imports = extend ? extend(host, { get k() { return k; }, procs, log, debug }) : host;
   const { instance } = await WebAssembly.instantiate(kernel, { host: imports });
   k = instance.exports;
   table = k.__indirect_function_table;
   const put = (bytes) => { const p = k.boot_alloc(bytes.length); mem().set(bytes, p); return p; };
-  const initrdPtr = put(initrd);
+  // Prototype (reference case): initrd = { size, stream } instead of bytes. The archive goes from
+  // the stream straight into kernel memory, one chunk at a time, and is hashed there before the
+  // kernel starts (hash: true), so the page never holds it as an array.
+  let streamed = null;
+  if (!lazy && initrd && initrd.stream) {
+    const p = k.boot_alloc(initrd.size), reader = initrd.stream.getReader();
+    let got = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (got + value.length > initrd.size) throw new Error('the image is longer than announced');
+      mem().set(value, p + got); got += value.length;
+    }
+    if (got !== initrd.size) throw new Error(`the image is ${got} bytes, ${initrd.size} were announced`);
+    streamed = { ptr: p, length: got, sha256: null, hashMs: 0 };
+    if (initrd.hash) { const t0 = performance.now(); streamed.sha256 = new Uint8Array(await crypto.subtle.digest('SHA-256', new Uint8Array(k.memory.buffer, p, got))); streamed.hashMs = performance.now() - t0; }
+  }
+  const bootImage = lazy ? image.index : streamed || initrd; // lazy: the kernel gets the index, and frees it after reading it
+  const initrdPtr = streamed ? streamed.ptr : put(bootImage);
   const cmdPtr = put(new TextEncoder().encode(cmdline + '\0'));
   if (screen) k.fb_resize(screen.width, screen.height);
   if (store) store.preboot(k, put, storeFlags); // the stored layer goes over the image inside kmain, before init starts
-  const rc = k.kmain(initrdPtr, initrd.length, cmdPtr);
+  await preload;
+  const rc = k.kmain(initrdPtr, bootImage.length, cmdPtr);
+  if (profName) { // what nobody took goes after a while: a profile of another boot must not hold memory for good
+    const tm = setTimeout(() => { req.preDropped = pre.reduce((a, e) => a + e.len - e.taken, 0); pre = []; }, keepMs);
+    if (tm.unref) tm.unref();
+  }
+  if (idleMs && profName) { // programs likely to be started later: read together, compiled one per idle period
+    const tm = setTimeout(async () => {
+      const list = idleList.filter((p) => !modules.has('i' + p.off));
+      if (!list.length) return;
+      const idle = globalThis.requestIdleCallback ? (f) => globalThis.requestIdleCallback(f, { timeout: 1000 }) : (f) => setTimeout(f, 1);
+      try {
+        const parts = list.length > 1 && image.readMany ? await image.readMany(list) : [await image.read(list[0].off, list[0].len)];
+        req.requests++; req.bytes += list.reduce((a, r) => a + r.len, 0);
+        for (let i = 0; i < list.length; i++) {
+          await new Promise(idle);
+          if (modules.has('i' + list[i].off)) continue;
+          req.idleProgs++; req.idleBytes += list[i].len;
+          await ahead('i' + list[i].off, parts[i], 'idle').catch(() => {});
+        }
+      } catch (e) { log(`[host] image: idle compile: ${e && e.message || e}\n`); }
+    }, idleMs);
+    if (tm.unref) tm.unref();
+  }
   if (store) store.started();
+  const IMAGE_STATS = ['lazy', 'files', 'bytes', 'loaded', 'fetches', 'fetchBytes', 'refetches', 'refetchBytes', 'evictions', 'evictBytes', 'kused', 'kpages', 'failed', 'inlineBytes', 'hostSpawns', 'indexBytes', 'mode', 'block', 'blkHeld', 'blkFetches', 'blkFetchBytes', 'blkTables', 'directReads', 'directBytes'];
   return {
     k, rc, procs,
+    // Lazy image, for measurements: the kernel's counters and what was taken from the source.
+    imageStats() {
+      const v = new Uint32Array(k.memory.buffer, k.image_stats(), IMAGE_STATS.length);
+      return { ...Object.fromEntries(IMAGE_STATS.map((n, i) => [n, v[i]])), memory: k.memory.buffer.byteLength, use: imageUse, modules: modules.size,
+        req: { ...req, coalesce, idleMs, preLeft: pre.reduce((a, e) => a + e.len - e.taken, 0), aheadUnused: preKeys.size } };
+    },
+    imageLog() { return imgLog; }, // ucos.imagelog=1: every request so far
+    streamed, // the reference case above: where the archive is in kernel memory, its SHA-256 and what the hash cost
+    imageEvict() { return k.image_evict(); },
     memory: k.memory,
     // Screen: the kernel owns the pixels; the host only shows them.
     frame() { return { addr: k.fb_addr(), width: k.fb_width(), height: k.fb_height() }; },

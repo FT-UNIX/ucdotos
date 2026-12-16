@@ -115,7 +115,8 @@ async function readSettings(sys, store) {
   return snapshot;
 }
 
-export function settingsDialog(sys, store, canvas, kernel, initrd) {
+// buildIdGiven (prototype): the 64 bytes already made at boot, so that neither array has to be kept.
+export function settingsDialog(sys, store, canvas, kernel, initrd, buildIdGiven = null) {
   const dialog = document.getElementById('settings-backup');
   const form = dialog.querySelector('form');
   const password = form.elements['password'];
@@ -126,7 +127,7 @@ export function settingsDialog(sys, store, canvas, kernel, initrd) {
   const closeButton = form.elements['close'];
   const canEncrypt = !!globalThis.crypto?.subtle;
   const systemButton = form.querySelector('button[value=system]');
-  let buildId;
+  let buildId = buildIdGiven;
   const identity = () => buildId ??= buildIdentity(kernel, initrd);
 
   function updateControls() {

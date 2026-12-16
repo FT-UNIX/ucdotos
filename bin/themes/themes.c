@@ -31,7 +31,6 @@ static int n, sel, first, start_sel, shown_sel = -1;
 static ui_window *win;
 static ui_theme cur;          /* the picker's own colours: the theme active when it opened */
 static ttf_font font, bold;
-static unsigned char *font_data, *bold_data;
 static ttf_cache *reg, *bld;
 static ttf_metrics met;
 static int pad = 14, head_h;
@@ -42,11 +41,8 @@ static void list_themes(void) {
 }
 
 static void load_fonts(void) {
-  unsigned len;
-  font_data = ui_read_file(cur.font, &len);
-  if (font_data && ttf_open(&font, font_data, len) == 0) { reg = ttf_cache_new(&font, cur.font_size, 128); ttf_metrics_px(&font, cur.font_size, &met); }
-  bold_data = ui_read_file(cur.font_bold, &len);
-  if (bold_data && ttf_open(&bold, bold_data, len) == 0) bld = ttf_cache_new(&bold, cur.font_size, 96);
+  if (ttf_open_file(&font, cur.font) == 0) { reg = ttf_cache_new(&font, cur.font_size, 128); ttf_metrics_px(&font, cur.font_size, &met); }
+  if (ttf_open_file(&bold, cur.font_bold) == 0) bld = ttf_cache_new(&bold, cur.font_size, 96);
   if (!bld && reg) bld = ttf_cache_new(&font, cur.font_size, 96);
   head_h = (reg ? met.line_height : cur.font_size) + 14;
 }

@@ -4,7 +4,9 @@
 // canvas and forwards raw input events. Everything you see is drawn in C.
 import { boot, checkSupport } from './host.mjs';
 import { openStore } from './store.mjs';
+import { blobImage, rangeImage } from './image.mjs';
 import { settingsDialog } from './settings.mjs';
+import { storedImage } from './imagestore.mjs';
 import * as K from './keys.mjs';
 
 const canvas = document.getElementById('screen');
@@ -121,7 +123,47 @@ async function main() {
   };
   // nobody signed in: the question comes as soon as the platform has answered
   const asked = whoami().then(async (who) => { window.ucosPlatform = who; if (who && !who.signed_in) await signInStop(); return who; });
-  const [kernel, initrd] = await Promise.all([get(`${base}/kernel.wasm`), image()]);
+  // Lazy image (prototype; boot/image.mjs, kernel/image.c). ?image=blob: the archive is
+  // fetched whole but kept as a Blob, which the browser may hold on disk, never as an array;
+  // ?image=range: only the index is fetched now and each file later by an HTTP Range request
+  // on initrd.tar. Anything else: the archive goes into kernel memory whole, as always.
+  const imageMode = params.get('image');
+  // Third prototype: ?image=cache|opfs|idb keep the archive in the browser between visits
+  // (boot/imagestore.mjs); ?image=range takes &check=etag|length (every answer is held against
+  // the index's tag) and &httpcache (the range requests may be kept by the HTTP cache);
+  // ?image=stream is the old way with the archive streamed into kernel memory and hashed there.
+  const profileText = async (name) => { const r = await fetch(`${base}/initrd.tar.prof.${name}`).catch(() => null); return r && r.ok ? r.text() : null; };
+  const imageInfo = window.ucosImage = { mode: imageMode || 'whole', st: {} };
+  const lazyImage = async () => {
+    if (imageMode === 'range') return rangeImage(`${base}/initrd.tar`, fetch, { check: params.get('check') || '', cache: params.has('httpcache') ? 'default' : undefined, stats: imageInfo.st });
+    if (imageMode === 'cache' || imageMode === 'opfs' || imageMode === 'idb') return storedImage(imageMode, base, { st: imageInfo.st, profile: profileText, say });
+    let r = await fetch(`${base}/initrd.tar.gz`);
+    let blob;
+    if (r.ok) {
+      const packed = await r.blob();
+      const head = new Uint8Array(await packed.slice(0, 2).arrayBuffer());
+      blob = head[0] === 0x1f && head[1] === 0x8b ? await new Response(packed.stream().pipeThrough(new DecompressionStream('gzip'))).blob() : packed;
+    } else {
+      r = await fetch(`${base}/initrd.tar`);
+      if (!r.ok) throw new Error(`${base}/initrd.tar: HTTP ${r.status}`);
+      blob = await r.blob();
+    }
+    const idx = await fetch(`${base}/initrd.tar.idx`).catch(() => null);
+    const img = await blobImage(blob, idx && idx.ok ? new Uint8Array(await idx.arrayBuffer()) : null, profileText);
+    say(`  image: ${(blob.size / 1024).toFixed(0)} KiB kept as a Blob, index ${(img.index.length / 1024).toFixed(0)} KiB\n`);
+    return img;
+  };
+  const lazy = ['blob', 'range', 'cache', 'opfs', 'idb'].includes(imageMode);
+  const streamImage = async () => { // the length first (it is not known from a .gz stream), then the unpacked bytes as a stream
+    const head = await fetch(`${base}/initrd.tar`, { method: 'HEAD' });
+    const size = Number(head.headers.get('content-length'));
+    const r = await fetch(`${base}/initrd.tar.gz`);
+    if (!head.ok || !size || !r.ok) throw new Error('?image=stream needs initrd.tar (for its length) and initrd.tar.gz');
+    return { size, stream: r.body.pipeThrough(new DecompressionStream('gzip')), hash: true };
+  };
+  let [kernel, initrd] = await Promise.all([get(`${base}/kernel.wasm`), lazy ? lazyImage() : imageMode === 'stream' ? streamImage() : image()]);
+  let kernelSha = null;
+  if (imageMode === 'stream') { const t0 = performance.now(); kernelSha = new Uint8Array(await crypto.subtle.digest('SHA-256', kernel)); imageInfo.st.kernelHashMs = performance.now() - t0; }
   marks.fetched = performance.now();
   const me = await asked;
   if (me) say(me.signed_in ? `  platform: signed in as ${me.login}${me.member ? ', member' : ''}${me.admin ? ', administrator' : ''}\n` : '  platform: not signed in\n');
@@ -169,16 +211,16 @@ async function main() {
       if (on) lockPointer();
       else if (document.pointerLockElement === canvas) document.exitPointerLock();
     },
-    kernel, initrd,
+    kernel, ...(lazy ? { image: initrd } : { initrd }),
     // ucos.admin (may this session become root?) is not for the address bar: it comes from
     // the server that serves the page, as <meta name="ucos-admin" content="1">, or from the
     // platform on this origin saying that an administrator is signed in. Default: no.
-    cmdline: [(params.get('cmdline') || '').replace(/(^|\s)ucos\.admin=\S*/g, ' ').trim(),
+    cmdline: [lazy ? 'ucos.image=' + (['ranged', 'direct'].includes(params.get('fill')) ? params.get('fill') : 'lazy') : '', (params.get('cmdline') || '').replace(/(^|\s)ucos\.admin=\S*/g, ' ').trim(),
       document.querySelector('meta[name="ucos-admin"]')?.content === '1' || (me && me.signed_in && me.admin === true) ? 'ucos.admin=1' : ''].filter(Boolean).join(' '),
     // the router's ways out through the platform (boot/hostnet.mjs): the proxy when signed in, the relay for members
     net: me && me.signed_in ? { platform: { signedIn: true, member: me.member === true } } : {},
     screen: s,
-    log: (text) => { say(text); console.log(text.replace(/\n$/, '')); },
+    log: (text) => { say(text); console.log(text.replace(/\n$/, '')); if (window.ucosHook && window.ucosHook.log) window.ucosHook.log(text); },
     onFrame: () => { dirty = true; },
     // What is copied in UC.OS goes to the computer's clipboard too. Browsers allow this
     // only on a secure page (https or localhost) that has the focus; Firefox and Safari
@@ -194,8 +236,17 @@ async function main() {
   });
   window.ucos = sys; // for the developer console
   marks.kernelUp = performance.now();
+  if (window.ucosHook && window.ucosHook.boot) window.ucosHook.boot(sys, marks); // measuring scripts (tools/browser.mjs --preload)
 
-  const showSettingsBackup = settingsDialog(sys, store, canvas, kernel, initrd);
+  // ?image=stream: both hashes exist already, so neither the kernel's bytes nor the archive is kept for the dialog.
+  let buildId = null;
+  if (imageMode === 'stream') {
+    buildId = new Uint8Array(64); buildId.set(kernelSha); buildId.set(sys.streamed.sha256, 32);
+    imageInfo.st.imageHashMs = sys.streamed.hashMs;
+    imageInfo.buildId = [...buildId].map((b) => b.toString(16).padStart(2, '0')).join('');
+    kernel = null; initrd = null;
+  }
+  const showSettingsBackup = settingsDialog(sys, store, canvas, kernel, lazy ? null : initrd, buildId && Promise.resolve(buildId)) /* lazy image: the backup's build identity hashes the whole archive; not done in the prototype */;
 
   // ---- screen ----
   // Only the rectangle the kernel saw written since the last frame is copied to the canvas.

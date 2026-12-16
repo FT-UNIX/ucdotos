@@ -35,7 +35,6 @@ static char query[64];
 static ui_window *win;
 static ui_theme th;
 static ttf_font font, bold;
-static unsigned char *font_data, *bold_data;
 static ttf_cache *reg, *bld;
 static ttf_metrics met;
 static int pad = 14, row_h, prompt_h;
@@ -108,13 +107,10 @@ static void load_theme(void) {
   ui_theme_load(&th, NULL);
   if (reg) ttf_cache_free(reg);
   if (bld) ttf_cache_free(bld);
-  free(font_data); free(bold_data);
+  ttf_close(&font); ttf_close(&bold);
   reg = bld = NULL;
-  unsigned n;
-  font_data = ui_read_file(th.font, &n);
-  if (font_data && ttf_open(&font, font_data, n) == 0) { reg = ttf_cache_new(&font, th.font_size, 160); ttf_metrics_px(&font, th.font_size, &met); }
-  bold_data = ui_read_file(th.font_bold, &n);
-  if (bold_data && ttf_open(&bold, bold_data, n) == 0) bld = ttf_cache_new(&bold, th.font_size, 160);
+  if (ttf_open_file(&font, th.font) == 0) { reg = ttf_cache_new(&font, th.font_size, 160); ttf_metrics_px(&font, th.font_size, &met); }
+  if (ttf_open_file(&bold, th.font_bold) == 0) bld = ttf_cache_new(&bold, th.font_size, 160);
   if (!bld && reg) bld = ttf_cache_new(&font, th.font_size, 160);
   row_h = (reg ? met.line_height : th.font_size) + 8;
   prompt_h = row_h + 10;

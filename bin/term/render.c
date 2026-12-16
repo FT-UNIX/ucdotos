@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+int render_fallback_glyphs = 256; /* prototype switch: glyphs the fallback font's cache holds (ucos.fbcache=N) */
 int render_init(render *r, const ttf_font *reg, const ttf_font *bold, const ttf_font *fallback, float px) {
   for (int i = 0; i < 3; i++) if (r->cache[i]) ttf_cache_free(r->cache[i]);
   free(r->shadow);
@@ -13,7 +14,7 @@ int render_init(render *r, const ttf_font *reg, const ttf_font *bold, const ttf_
   r->missing = missing ? memset(missing, 0, 0x4000) : calloc(1, 0x4000);
   r->font[0] = reg; r->font[1] = bold ? bold : reg; r->font[2] = fallback;
   r->px = px;
-  for (int i = 0; i < 3; i++) if (r->font[i]) r->cache[i] = ttf_cache_new(r->font[i], px, i == 2 ? 256 : 1024);
+  for (int i = 0; i < 3; i++) if (r->font[i]) r->cache[i] = ttf_cache_new(r->font[i], px, i == 2 ? render_fallback_glyphs : 1024);
   if (!r->cache[0] || !r->cache[1] || !r->missing) return -1;
   ttf_metrics m;
   ttf_metrics_px(reg, px, &m);
@@ -83,7 +84,7 @@ static void load_fallback(render *r) {
   const ttf_font *(*load)(void) = r->load_fallback;
   r->load_fallback = NULL; /* only ever once */
   const ttf_font *f = load();
-  if (f && (r->cache[2] = ttf_cache_new(f, r->px, 256))) r->font[2] = f;
+  if (f && (r->cache[2] = ttf_cache_new(f, r->px, render_fallback_glyphs))) r->font[2] = f;
 }
 static ttf_cache *pick(render *r, uint32_t c, int bold) {
   ttf_cache *main = r->cache[bold ? 1 : 0];
