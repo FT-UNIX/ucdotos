@@ -1,0 +1,8 @@
+/bin/sysbench --json --only spawn_wait,spawn_sh, field "average", 8 run(s) per engine, alternating; load 2.9 to 4.46; 2026-11-26 13:26 UTC
+  A = node  (node v26.13.1, v8 14.6.202.34-node.40, build-eng)
+  B = node~--clock-res 100  (node v26.13.1, v8 14.6.202.34-node.40, build-eng)
+  C = chromium  (Chrome/158.0.8127.36, v8 15.8.62.31, build-eng)
+  D = chromium+nosandbox  (Chrome/158.0.8127.36, v8 15.8.62.31, build-eng)
+row               unit    A best    A med |   B best    B med |   C best    C med |   D best    D med   med X/A
+spawn_wait        us         159      184 |      159      193 |      198      206 |      180      194   1.04 1.12 1.05
+spawn_sh          us         186      197 |      184      221 |      218      242 |      199      220   1.12 1.23 1.12

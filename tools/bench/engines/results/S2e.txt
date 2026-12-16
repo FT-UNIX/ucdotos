@@ -1,0 +1,12 @@
+/bin/ubench --json --runs 5 --only qsort,sort,string,fib, field "value", 8 run(s) per engine, alternating; load 2.49 to 3.25; 2026-11-26 13:30 UTC
+  A = node  (node v26.13.1, v8 14.6.202.34-node.40, build-eng)
+  B = /usr/lib/electron41/electron  (electron 41.10.7, v8 14.6.202.34-electron.0, build-eng)
+  C = /usr/lib/electron42/electron  (electron 42.11.18, v8 14.8.178.38-electron.0, build-eng)
+  D = /usr/lib/electron43/electron  (electron 43.8.9, v8 15.0.245.31-electron.0, build-eng)
+  E = /usr/lib/electron44/electron  (electron 44.11.2, v8 15.2.124.45-electron.0, build-eng)
+  F = chromium+nosandbox  (Chrome/158.0.8127.36, v8 15.8.62.31, build-eng)
+row               unit    A best    A med |   B best    B med |   C best    C med |   D best    D med |   E best    E med |   F best    F med   med X/A
+sort              ms        91.5     99.4 |     82.9     90.9 |     82.8     97.7 |     83.8     97.0 |     82.1     94.3 |     83.0     89.8   0.91 0.98 0.98 0.95 0.90
+qsort             ms         170      193 |      191      226 |      198      229 |      201      225 |      195      225 |      205      246   1.17 1.19 1.17 1.17 1.27
+fib               ms        5.01     5.73 |     5.13     5.50 |     4.97     6.19 |     4.76     5.95 |     5.10     5.74 |     4.80     5.85   0.96 1.08 1.04 1.00 1.02
+string            ms        62.0     72.0 |     59.5     67.6 |     63.3     73.2 |     60.5     71.1 |     59.3     71.8 |     60.0     71.8   0.94 1.02 0.99 1.00 1.00

@@ -1,0 +1,56 @@
+run 1/8, load 3
+run 2/8, load 3.33
+run 3/8, load 3.38
+run 4/8, load 3.56
+run 5/8, load 4.72
+run 6/8, load 4.47
+run 7/8, load 4.91
+run 8/8, load 4.79
+waiting: load 4.79
+waiting: load 6.97
+waiting: load 9.97
+waiting: load 10.86
+waiting: load 13.2
+waiting: load 12.39
+waiting: load 11.28
+waiting: load 9.37
+waiting: load 7.96
+waiting: load 6.71
+waiting: load 5.9
+waiting: load 5.48
+waiting: load 4.78
+waiting: load 4.39
+waiting: load 8.45
+waiting: load 16.1
+waiting: load 23.44
+waiting: load 18.83
+waiting: load 19.66
+waiting: load 16.49
+waiting: load 13.36
+waiting: load 11
+waiting: load 9.28
+waiting: load 7.59
+waiting: load 6.43
+waiting: load 5.3
+waiting: load 4.49
+waiting: load 4.04
+waiting: load 3.96
+waiting: load 3.68
+waiting: load 3.16
+waiting: load 3.95, lock held
+waiting: load 4.43
+waiting: load 3.98
+waiting: load 3.54
+waiting: load 3.58
+waiting: load 3.72
+waiting: load 3.39
+waiting: load 3.23
+run 1/8, load 2.98
+run 2/8, load 3.14
+run 3/8, load 3.13
+run 4/8, load 3.04
+run 5/8, load 2.95
+run 6/8, load 2.88
+run 7/8, load 2.89
+run 8/8, load 3.14
+chain4 done

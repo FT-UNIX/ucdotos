@@ -1,0 +1,11 @@
+/bin/lx /lx/bench sort 3, field "value", 8 run(s) per engine, alternating; load 2.44 to 4.96; 2026-11-26 11:59 UTC
+  A = node  (node v26.13.1, v8 14.6.202.34-node.40, ../opt-lx/build-optlx)
+  B = node+ib  (node v26.13.1, v8 14.6.202.34-node.40, ../opt-lx/build-optlx)
+  C = chromium  (Chrome/158.0.8127.36, v8 15.8.62.31, ../opt-lx/build-optlx)
+  D = chromium+nosandbox  (Chrome/158.0.8127.36, v8 15.8.62.31, ../opt-lx/build-optlx)
+  E = node@build-optlx-nojt  (node v26.13.1, v8 14.6.202.34-node.40, ../opt-lx/build-optlx-nojt)
+  F = node+ib@build-optlx-nojt  (node v26.13.1, v8 14.6.202.34-node.40, ../opt-lx/build-optlx-nojt)
+  G = chromium@build-optlx-nojt  (Chrome/158.0.8127.36, v8 15.8.62.31, ../opt-lx/build-optlx-nojt)
+  H = chromium+nosandbox@build-optlx-nojt  (Chrome/158.0.8127.36, v8 15.8.62.31, ../opt-lx/build-optlx-nojt)
+row               unit    A best    A med |   B best    B med |   C best    C med |   D best    D med |   E best    E med |   F best    F med |   G best    G med |   H best    H med   med X/A
+sort              ms         249      270 |      701      809 |      770      908 |      226      279 |      282      324 |      293      346 |      327      382 |      300      355   3.00 3.36 1.03 1.20 1.28 1.41 1.31

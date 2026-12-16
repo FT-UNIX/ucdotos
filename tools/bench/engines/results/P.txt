@@ -1,0 +1,137 @@
+8 run(s) per engine, alternating; load 2.96 to 5.08; 2026-11-26 10:55 UTC
+  A = node  (node v26.13.1, v8 14.6.202.34-node.40)
+  B = chromium  (Chrome/158.0.8127.36, v8 15.8.62.31)
+row                                                          mode   A cold  A best   A med |  B cold  B best   B med  med B/A
+loop: xorshift32, 6 integer ops                              main     3.20    2.17    2.45 |    3.00    2.04    2.59  1.06
+loop: xorshift32, 6 integer ops                              jspi             2.29    2.49 |            1.92    2.59  1.04
+64-bit shifts, xor, multiply, rotate                         main     5.57    2.42    2.69 |    3.00    1.99    2.71  1.01
+64-bit shifts, xor, multiply, rotate                         jspi             2.15    2.69 |            2.01    2.72  1.01
+64-bit divide, unsigned + signed                             main     23.4    19.8    25.3 |    22.0    19.5    23.9  0.95
+64-bit divide, unsigned + signed                             jspi             20.6    23.2 |            18.6    24.0  1.04
+load i32, memory 0                                           main     1.61    0.39    0.43 |    1.00    0.36    0.45  1.05
+load i32, memory 0                                           jspi             0.38    0.41 |            0.36    0.43  1.05
+store i32, memory 0                                          main     2.37    0.54    0.61 |    2.00    0.52    0.66  1.07
+store i32, memory 0                                          jspi             0.54    0.61 |            0.55    0.68  1.12
+load i32, address from the last load                         main     4.37    3.41    3.86 |    4.00    2.89    3.69  0.95
+load i32, address from the last load                         jspi             3.43    3.83 |            2.68    3.65  0.95
+load byte + store byte                                       main     1.89    0.56    0.68 |    1.00    0.51    0.61  0.90
+load byte + store byte                                       jspi             0.54    0.65 |            0.50    0.63  0.97
+load i32, memory 0 (hand-assembled)                          main     3.51    0.70    0.84 |    3.00    0.63    0.82  0.98
+load i32, memory 0 (hand-assembled)                          jspi             0.72    0.83 |            0.67    0.86  1.04
+load i32, memory 1                                           main     3.49    0.71    0.90 |    3.00    0.67    0.93  1.03
+load i32, memory 1                                           jspi             0.71    0.88 |            0.66    0.88  0.99
+store i32, memory 0 (hand-assembled)                         main     3.58    0.65    0.76 |    4.00    0.59    0.76  1.01
+store i32, memory 0 (hand-assembled)                         jspi             0.63    0.74 |            0.57    0.77  1.04
+store i32, memory 1                                          main     4.17    0.67    0.80 |    3.00    0.59    0.76  0.95
+store i32, memory 1                                          jspi             0.70    0.80 |            0.61    0.82  1.03
+memory.size, memory 1                                        main     2.87    0.46    0.58 |    2.00    0.43    0.57  0.97
+memory.size, memory 1                                        jspi             0.48    0.53 |            0.41    0.55  1.02
+call, same instance (small callee)                           main     8.75    1.51    1.64 |    17.0    1.18    1.68  1.02
+call, same instance (small callee)                           jspi             1.46    1.66 |            1.19    1.64  0.99
+call, recursive fib(15) and fib(16), per call                main     4.09    1.21    1.67 |    5.42    1.13    1.53  0.92
+call, recursive fib(15) and fib(16), per call                jspi             1.20    1.62 |            1.18    1.45  0.89
+call, recursive fib(23) and fib(24), per call                main     1.43    1.26    1.61 |    0.82    1.15    1.47  0.91
+call, recursive fib(23) and fib(24), per call                jspi             1.37    1.54 |            1.20    1.45  0.94
+call_indirect, 4 targets in turn                             main     12.8    1.88    2.14 |    33.0    1.69    2.21  1.04
+call_indirect, 4 targets in turn                             jspi             1.94    2.14 |            1.74    2.21  1.03
+call_indirect, 1 target                                      main     12.1    0.71    0.81 |    30.0    0.49    0.65  0.81
+call_indirect, 1 target                                      jspi             0.72    0.83 |            0.50    0.63  0.76
+call into another instance (import)                          main     9.01    3.26    4.14 |    21.0    3.60    5.07  1.23
+call into another instance (import)                          jspi             3.28    4.27 |            3.74    4.80  1.12
+call into another instance, 8 arguments                      main     9.37    4.12    5.03 |    24.0    4.17    6.42  1.28
+call into another instance, 8 arguments                      jspi             3.94    5.20 |            4.15    5.70  1.10
+call through the trampoline (2 instances)                    main     14.6    10.1    11.7 |    20.0    9.22    11.6  0.98
+call through the trampoline (2 instances)                    jspi             10.1    12.2 |            9.38    12.1  0.99
+call_indirect into another instance                          main     9.52    3.86    4.65 |    21.0    3.84    5.29  1.14
+call_indirect into another instance                          jspi             3.99    4.57 |            3.79    5.37  1.18
+memcpy 16 B, lib/mem.s (call + memory.copy)                  main     16.6    7.42    9.49 |    42.0    17.7    25.1  2.64
+memcpy 16 B, lib/mem.s (call + memory.copy)                  jspi             7.41    10.0 |            18.4    25.0  2.50
+memcpy 64 B, lib/mem.s (call + memory.copy)                  main     7.53    8.03    9.64 |    17.0    17.6    25.9  2.68
+memcpy 64 B, lib/mem.s (call + memory.copy)                  jspi             8.06    9.26 |            18.2    25.5  2.75
+memcpy 4096 B, lib/mem.s (call + memory.copy)                main     62.3    64.3    73.1 |    60.0    61.9    80.1  1.10
+memcpy 4096 B, lib/mem.s (call + memory.copy)                jspi             59.9    67.9 |            59.7    81.7  1.20
+memset 16 B, lib/mem.s (call + memory.fill)                  main     17.2    7.03    8.51 |    38.0    19.6    28.3  3.32
+memset 16 B, lib/mem.s (call + memory.fill)                  jspi             7.24    9.51 |            21.7    29.1  3.06
+memset 64 B, lib/mem.s (call + memory.fill)                  main     8.67    8.04    9.79 |    22.0    21.4    31.1  3.18
+memset 64 B, lib/mem.s (call + memory.fill)                  jspi             8.03    10.6 |            20.8    30.2  2.84
+memset 4096 B, lib/mem.s (call + memory.fill)                main      103    89.7     109 |    85.0    78.6     124  1.13
+memset 4096 B, lib/mem.s (call + memory.fill)                jspi             95.0     106 |            76.5     114  1.07
+memcpy 8 B, lib/umem.s                                       main     11.3    5.15    5.95 |    11.0    4.00    5.71  0.96
+memcpy 8 B, lib/umem.s                                       jspi             5.04    5.78 |            4.14    5.93  1.03
+memcpy 16 B, lib/umem.s                                      main     4.83    4.92    5.47 |    4.00    3.90    5.63  1.03
+memcpy 16 B, lib/umem.s                                      jspi             4.72    5.70 |            3.95    6.12  1.07
+memcpy 64 B, lib/umem.s                                      main     10.5    11.4    15.0 |    23.0    19.8    27.3  1.82
+memcpy 64 B, lib/umem.s                                      jspi             11.6    14.8 |            20.4    28.2  1.90
+memset 8 B, lib/umem.s                                       main     11.6    4.99    5.99 |    15.0    4.43    6.29  1.05
+memset 8 B, lib/umem.s                                       jspi             4.73    5.82 |            4.43    6.53  1.12
+memset 16 B, lib/umem.s                                      main     4.64    4.79    6.01 |    4.00    4.41    6.43  1.07
+memset 16 B, lib/umem.s                                      jspi             4.84    5.59 |            4.68    6.61  1.18
+memset 64 B, lib/umem.s                                      main     10.6    10.5    14.0 |    25.0    22.0    32.3  2.30
+memset 64 B, lib/umem.s                                      jspi             10.7    13.6 |            21.7    33.9  2.50
+copy 16 B, length known to clang                             main     2.54    1.29    1.49 |    2.00    1.10    1.65  1.11
+copy 16 B, length known to clang                             jspi             1.29    1.51 |            1.33    1.77  1.18
+memory.copy 16 B, memory 0 to 0, in the loop                 main     10.0    9.60    11.6 |    34.0    19.8    27.8  2.41
+memory.copy 16 B, memory 0 to 0, in the loop                 jspi             9.15    11.0 |            20.0    29.9  2.71
+memory.copy 64 B, memory 0 to 0, in the loop                 main     9.53    9.19    11.7 |    19.0    20.0    27.8  2.38
+memory.copy 64 B, memory 0 to 0, in the loop                 jspi             9.17    11.7 |            19.7    26.8  2.29
+memory.copy 4096 B, memory 0 to 0, in the loop               main     57.3    60.5    71.4 |    55.0    58.3    78.6  1.10
+memory.copy 4096 B, memory 0 to 0, in the loop               jspi             58.3    65.8 |            71.4    77.8  1.18
+memory.copy 16 B, memory 0 to 1, in the loop                 main     10.1    9.09    10.7 |    40.0    22.8    27.3  2.54
+memory.copy 16 B, memory 0 to 1, in the loop                 jspi             9.05    10.7 |            22.9    27.8  2.58
+memory.copy 64 B, memory 0 to 1, in the loop                 main     9.08    9.53    11.5 |    22.0    23.2    27.4  2.38
+memory.copy 64 B, memory 0 to 1, in the loop                 jspi             9.68    11.2 |            22.4    27.1  2.42
+memory.copy 4096 B, memory 0 to 1, in the loop               main     62.0    58.9    72.6 |    70.0    72.5    81.7  1.12
+memory.copy 4096 B, memory 0 to 1, in the loop               jspi             58.2    65.8 |            69.9    83.0  1.26
+memory.copy 64 B, memory 1 to 0, in the loop                 main     10.2    9.58    11.4 |    41.0    22.4    27.7  2.42
+memory.copy 64 B, memory 1 to 0, in the loop                 jspi             9.66    12.1 |            23.5    28.9  2.38
+memory.fill 16 B, memory 0, in the loop                      main     9.43    7.27    9.23 |    31.0    21.8    24.9  2.70
+memory.fill 16 B, memory 0, in the loop                      jspi             7.12    10.7 |            20.3    26.4  2.48
+memory.fill 64 B, memory 0, in the loop                      main     7.81    8.66    10.1 |    23.0    22.9    29.0  2.87
+memory.fill 64 B, memory 0, in the loop                      jspi             8.82    10.0 |            23.8    29.0  2.89
+memory.fill 4096 B, memory 0, in the loop                    main     71.2    66.0    71.9 |    75.0    75.1    87.9  1.22
+memory.fill 4096 B, memory 0, in the loop                    jspi             69.4    78.8 |            79.0    95.6  1.21
+memory.fill 64 B, memory 1, in the loop                      main     10.6    9.55    11.2 |    32.0    25.0    27.7  2.48
+memory.fill 64 B, memory 1, in the loop                      jspi             9.51    11.1 |            24.2    28.1  2.53
+shim s(): memory.size of the other memory                    main     11.2    4.32    5.18 |    37.0    5.68    6.72  1.30
+shim s(): memory.size of the other memory                    jspi             4.48    5.38 |            5.78    7.14  1.33
+shim i(): copy 16 B in from the other memory                 main     19.9    11.1    14.0 |    70.0    29.1    33.7  2.40
+shim i(): copy 16 B in from the other memory                 jspi             11.5    14.9 |            29.3    35.0  2.34
+shim i(): copy 64 B in from the other memory                 main     10.6    11.3    13.7 |    31.0    28.9    32.6  2.37
+shim i(): copy 64 B in from the other memory                 jspi             11.4    14.7 |            29.4    32.8  2.23
+shim i(): copy 4096 B in from the other memory               main     76.8    70.6    84.9 |    85.0    83.1    91.5  1.08
+shim i(): copy 4096 B in from the other memory               jspi             75.8    90.8 |            80.6    91.8  1.01
+shim o(): copy 64 B out to the other memory                  main     20.2    11.3    13.7 |    70.0    29.5    35.7  2.60
+shim o(): copy 64 B out to the other memory                  jspi             11.1    14.4 |            30.8    38.3  2.66
+copy_to_user 64 B (s() + range check + o())                  main     28.6    20.1    25.1 |    62.0    42.4    50.4  2.00
+copy_to_user 64 B (s() + range check + o())                  jspi             18.9    25.9 |            40.5    49.0  1.89
+copy_to_user 16 B, real shim (2 calls)                       main     19.9    19.7    23.6 |    41.0    42.7    49.8  2.11
+copy_to_user 16 B, real shim (2 calls)                       jspi             18.9    24.5 |            43.0    51.4  2.10
+copy_to_user 64 B, real shim (2 calls)                       main     19.4    19.5    26.3 |    42.0    42.5    52.8  2.00
+copy_to_user 64 B, real shim (2 calls)                       jspi             18.9    24.5 |            44.9    49.1  2.00
+interpreter: br_table, registers in memory, per instruction  main     6.39    2.90    3.66 |    8.00    14.9    16.6  4.55
+interpreter: br_table, registers in memory, per instruction  jspi             2.89    3.71 |            15.1    16.3  4.39
+switch on a byte stream (br_table alone)                     main     5.80    1.95    2.55 |    5.00    14.7    15.9  6.23
+switch on a byte stream (br_table alone)                     jspi             1.97    2.61 |            14.2    15.8  6.03
+call a JavaScript import: (a, b) => a                        main     38.1    9.67    12.5 |    70.0    27.7    33.0  2.64
+call a JavaScript import: (a, b) => a                        jspi             25.3    33.0 |            30.9    35.5  1.08
+call a JavaScript import: function () {} with no arguments u main     32.0    8.94    11.8 |    65.0    27.8    35.5  3.01
+call a JavaScript import: function () {} with no arguments u jspi             23.7    33.5 |            32.3    39.8  1.19
+clock: performance.now.bind(performance)                     main      144    56.0    84.6 |     215     159     189  2.23
+clock: performance.now.bind(performance)                     jspi             65.5    96.6 |             165     199  2.06
+clock: () => performance.now()                               main     80.7    70.6    94.6 |     445     403     480  5.08
+clock: () => performance.now()                               jspi             85.3     129 |             412     477  3.70
+clock: Date.now                                              main     68.8    65.7    86.4 |    85.0    94.2     115  1.33
+clock: Date.now                                              jspi             80.4     110 |            93.2     114  1.04
+JSPI: suspend + resume, import is async () => {}             jspi      234     142     179 |     300     171     241  1.35
+JSPI: suspend + resume, import returns a resolved promise    jspi      186     131     164 |     200     164     204  1.24
+JSPI: Suspending import that returns no promise              jspi      187     135     185 |     250     187     218  1.18
+new WebAssembly.Memory, 18 pages (us)                        js       24.5    47.6    73.9 |    25.0    47.5    64.7  0.87
+new WebAssembly.Memory, 1 page (us)                          js       18.7    10.0    21.4 |    15.0    43.3    61.8  2.88
+new WebAssembly.Memory, 256 pages (us)                       js       77.2     156     208 |     290    43.7    68.6  0.33
+instantiate the trampoline (us)                              js       25.3    7.81    12.1 |    10.0    7.10    9.91  0.82
+instantiate the shim (us)                                    js       16.4    9.04    14.8 |    15.0    7.92    10.6  0.72
+instantiate callee.wasm: 3 functions, own 17-page memory (us js       35.2    68.6    84.3 |    25.0    57.4    93.4  1.11
+instantiate the two-memory module: 2 x 18 pages (us)         js        156     124     183 |     110     127     216  1.18
+instantiate /bin/true (us)                                   js       46.4    74.5     136 |    30.0    57.7     145  1.06
+new WebAssembly.Suspending (us)                              js       4.73    0.27    0.38 |    5.00    0.29    0.36  0.96
+WebAssembly.promising(export) (us)                           js       5.68    0.40    0.68 |    5.00    0.53    0.72  1.05

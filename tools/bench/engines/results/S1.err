@@ -1,0 +1,94 @@
+waiting: load 4.48, lock held
+waiting: load 4.22, lock held
+waiting: load 4.01, lock held
+waiting: load 4.27, lock held
+waiting: load 4.46, lock held
+waiting: load 3.98, lock held
+waiting: load 4.25, lock held
+waiting: load 4.45, lock held
+waiting: load 5.1, lock held
+waiting: load 4.57, lock held
+waiting: load 4.37, lock held
+waiting: load 5.26, lock held
+waiting: load 4.92, lock held
+waiting: load 5.92
+waiting: load 5.7
+waiting: load 7.34
+waiting: load 6.31
+waiting: load 5.34
+waiting: load 4.82
+waiting: load 5.39
+waiting: load 5.37
+waiting: load 5.31
+waiting: load 5.11
+waiting: load 4.91
+waiting: load 4.71
+waiting: load 5.18
+waiting: load 5.3
+waiting: load 5.22
+waiting: load 4.98
+waiting: load 5.07
+waiting: load 5.17
+waiting: load 4.89
+waiting: load 4.94
+waiting: load 4.97
+waiting: load 6.01
+waiting: load 7.36
+waiting: load 6.23
+waiting: load 5.29
+waiting: load 4.84
+waiting: load 4.93
+waiting: load 4.93
+waiting: load 6.36
+waiting: load 5.17
+waiting: load 5.28
+waiting: load 4.51
+waiting: load 6.13
+waiting: load 5.07
+waiting: load 4.46
+waiting: load 5.4
+waiting: load 6.24
+waiting: load 6.5
+waiting: load 5.79
+waiting: load 5.02
+waiting: load 4.89
+waiting: load 4.91
+waiting: load 4.95
+waiting: load 5.89
+waiting: load 5.18
+waiting: load 5
+waiting: load 6.25
+waiting: load 6.25
+waiting: load 5.67
+waiting: load 5.24
+waiting: load 4.99
+waiting: load 9.18
+waiting: load 8.39
+waiting: load 7.48
+waiting: load 6.27
+waiting: load 5.26
+waiting: load 5.32
+waiting: load 5.14
+waiting: load 4.98
+waiting: load 4.81
+waiting: load 4.5
+waiting: load 4.39
+waiting: load 4.44
+waiting: load 5.35
+waiting: load 5.05
+waiting: load 4.98
+waiting: load 4.84
+waiting: load 4.65
+waiting: load 4.13
+waiting: load 3.86
+waiting: load 3.75
+waiting: load 3.56
+waiting: load 3.14
+run 1/8, load 4.54
+run 2/8, load 4.04
+run 3/8, load 4.03
+run 4/8, load 3.81
+run 5/8, load 3.99
+run 6/8, load 3.61
+run 7/8, load 3.62
+run 8/8, load 3.92

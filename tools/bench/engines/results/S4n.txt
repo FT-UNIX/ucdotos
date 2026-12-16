@@ -1,0 +1,13 @@
+/bin/sysbench --json --only getppid,read,write,pipe,stat,clock_gettime, field "value", 8 run(s) per engine, alternating; load 1.93 to 3.49; 2026-11-26 13:19 UTC
+  A = node@build-var/plain:build-eng  (node v26.13.1, v8 14.6.202.34-node.40, build-var/plain/build-eng)
+  B = node@build-var/shimloop:build-eng  (node v26.13.1, v8 14.6.202.34-node.40, build-var/shimloop/build-eng)
+  C = node@build-var/shimchkloop:build-eng  (node v26.13.1, v8 14.6.202.34-node.40, build-var/shimchkloop/build-eng)
+  D = node@build-nojt  (node v26.13.1, v8 14.6.202.34-node.40, build-nojt)
+  E = node@build-var/noslice:build-eng  (node v26.13.1, v8 14.6.202.34-node.40, build-var/noslice/build-eng)
+row               unit    A best    A med |   B best    B med |   C best    C med |   D best    D med |   E best    E med   med X/A
+getppid           ns        10.0     11.0 |     10.0     10.6 |     10.0     11.0 |     10.4     11.1 |     9.92     10.1   0.97 1.00 1.01 0.92
+read              ns        43.0     47.4 |     43.4     46.3 |     40.1     46.3 |     44.7     50.1 |     40.3     46.6   0.98 0.98 1.06 0.98
+write             ns        17.8     19.5 |     17.5     18.8 |     17.4     19.6 |     18.2     20.1 |     17.4     19.1   0.96 1.00 1.03 0.98
+pipe              ns        80.9     98.3 |     85.0     95.7 |     78.1     84.7 |     86.5     95.3 |     79.8     89.5   0.97 0.86 0.97 0.91
+stat              ns         122      136 |      118      131 |      118      132 |      119      136 |      117      121   0.96 0.97 1.00 0.89
+clock_gettime     ns        89.0      102 |     86.2     95.1 |     84.3     91.7 |     89.3      100 |     87.9     91.3   0.93 0.90 0.99 0.90

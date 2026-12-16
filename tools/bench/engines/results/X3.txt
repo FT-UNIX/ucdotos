@@ -1,0 +1,13 @@
+8 run(s) per engine, alternating; load 2.83 to 4.91; 2026-11-26 13:31 UTC
+  A = node  (node v26.13.1, v8 14.6.202.34-node.40)
+  B = node+v8=--liftoff-only  (node v26.13.1, v8 14.6.202.34-node.40)
+  C = node+ib  (node v26.13.1, v8 14.6.202.34-node.40)
+  D = node+ib+v8=--liftoff-only  (node v26.13.1, v8 14.6.202.34-node.40)
+  E = chromium  (Chrome/158.0.8127.36, v8 15.8.62.31)
+  F = chromium+v8=--liftoff-only  (Chrome/158.0.8127.36, v8 15.8.62.31)
+  G = chromium+nosandbox  (Chrome/158.0.8127.36, v8 15.8.62.31)
+row                                                          mode   A cold  A best   A med |  B cold  B best   B med |  C cold  C best   C med |  D cold  D best   D med |  E cold  E best   E med |  F cold  F best   F med |  G cold  G best   G med  med B/A
+interpreter: br_table, registers in memory, per instruction  jspi     5.18    2.49    3.17 |    5.32    5.40    6.26 |    4.94    11.0    12.9 |    6.05    5.31    6.19 |    7.00    11.6    13.5 |    6.00    5.19    6.51 |    6.00    2.69    3.48  1.97
+interpreter built with -fno-jump-tables, per instruction     jspi     6.01    3.04    3.48 |    6.22    5.29    6.55 |    5.76    2.89    3.46 |    6.02    5.45    6.18 |    5.50    2.98    3.56 |    6.50    5.26    5.93 |    6.00    3.36    3.74  1.88
+switch on a byte stream (br_table alone)                     jspi     5.52    1.75    2.06 |    4.58    4.26    5.08 |    6.44    10.4    11.7 |    5.91    5.03    5.61 |    5.00    10.8    12.8 |    5.00    4.93    5.58 |    5.00    2.05    2.53  2.46
+switch built with -fno-jump-tables (compares)                jspi     5.75    2.20    2.40 |    5.44    4.78    5.71 |    5.78    2.08    2.57 |    6.16    5.30    6.20 |    6.00    2.36    2.73 |    6.00    5.32    6.09 |    6.00    2.62    2.87  2.37

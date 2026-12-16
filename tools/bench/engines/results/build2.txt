@@ -1,0 +1,29 @@
+  DIST  build-eng/dist
+built $UC_ROOT/.worktrees/opt-engines/build-var2/plain/build-eng
+  DIST  build-eng/dist
+built $UC_ROOT/.worktrees/opt-engines/build-var2/shimloop/build-eng
+  DIST  build-eng/dist
+built $UC_ROOT/.worktrees/opt-engines/build-var2/shimchkloop/build-eng
+  DIST  build-eng/dist
+built $UC_ROOT/.worktrees/opt-engines/build-var2/kmem/build-eng
+== suites on build-var2/plain
+  ok    kernel   : ktest: 109 checks, 0 failed
+  ok    C library: libctest: 290 checks, 0 failed
+  ok    shell    : sh-tests: 238 checks, 238 passed, 0 failed
+all suites passed
+== suites on build-var2/shimloop
+  ok    kernel   : ktest: 109 checks, 0 failed
+  ok    C library: libctest: 290 checks, 0 failed
+  ok    shell    : sh-tests: 238 checks, 238 passed, 0 failed
+all suites passed
+== suites on build-var2/shimchkloop
+  ok    kernel   : ktest: 109 checks, 0 failed
+  ok    C library: libctest: 290 checks, 0 failed
+  ok    shell    : sh-tests: 238 checks, 238 passed, 0 failed
+all suites passed
+== suites on build-var2/kmem
+  ok    kernel   : ktest: 109 checks, 0 failed
+  ok    C library: libctest: 290 checks, 0 failed
+  ok    shell    : sh-tests: 238 checks, 238 passed, 0 failed
+all suites passed
+build2 done

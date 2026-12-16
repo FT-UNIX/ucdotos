@@ -1,0 +1,8 @@
+8 run(s) per engine, alternating; load 1.93 to 4.07; 2026-11-26 13:20 UTC
+  A = node  (node v26.13.1, v8 14.6.202.34-node.40)
+  B = node+ib  (node v26.13.1, v8 14.6.202.34-node.40)
+  C = chromium  (Chrome/158.0.8127.36, v8 15.8.62.31)
+  D = chromium+nosandbox  (Chrome/158.0.8127.36, v8 15.8.62.31)
+row                                                          mode   A cold  A best   A med |  B cold  B best   B med |  C cold  C best   C med |  D cold  D best   D med  med B/A
+trampoline call, instance with a JavaScript clock import (no jspi     13.9    7.54    9.04 |    27.3    7.78    8.83 |    34.0    8.02    10.0 |    18.0    8.01    9.85  0.98
+trampoline call + the clock import on every 256th call       jspi     9.58    7.91    9.58 |    11.0    8.31    9.69 |    10.0    8.88    10.9 |    10.0    9.03    10.8  1.01

@@ -1,0 +1,15 @@
+/bin/sysbench --json --only getppid,read,write,pipe,stat,clock_gettime, field "value", 16 run(s) per engine, order reversed every round; 2026-11-26 14:39 UTC
+start 14:34: load 2.66; other processes above 20% of a core: Hyprland (pid 13522, nice 0) 24%
+end   14:39: load 2.39; other processes above 20% of a core: none
+  A = node@build-var2/plain:build-eng  (node v26.13.1, v8 14.6.202.34-node.40, build-var2/plain/build-eng)
+  B = node@build-var2/plain:build-eng  (node v26.13.1, v8 14.6.202.34-node.40, build-var2/plain/build-eng)
+  C = node@build-var2/shimloop:build-eng  (node v26.13.1, v8 14.6.202.34-node.40, build-var2/shimloop/build-eng)
+  D = node@build-var2/shimchkloop:build-eng  (node v26.13.1, v8 14.6.202.34-node.40, build-var2/shimchkloop/build-eng)
+  E = node@build-var2/kmem:build-eng  (node v26.13.1, v8 14.6.202.34-node.40, build-var2/kmem/build-eng)
+row             unit   A best    A q1   A med |  B best    B q1   B med |  C best    C q1   C med |  D best    D q1   D med |  E best    E q1   E med   med X/A
+getppid         ns       10.0    10.1    10.5 |    10.0    10.1    10.6 |    10.0    10.4    11.2 |    10.0    10.2    10.4 |    10.0    10.1    11.7   1.00 1.07 0.99 1.11
+read            ns       41.4    45.7    49.7 |    40.8    42.8    44.8 |    43.2    47.2    50.2 |    40.1    41.2    46.7 |    40.6    44.8    47.7   0.90 1.01 0.94 0.96
+write           ns       17.3    18.1    19.8 |    17.4    17.8    19.0 |    17.5    18.8    20.2 |    17.3    17.7    20.4 |    17.2    17.7    20.1   0.96 1.02 1.03 1.02
+pipe            ns       82.4    87.5    94.5 |    82.5    84.9    90.4 |    87.6    92.4    99.4 |    80.7    81.4    90.8 |    82.6    86.0    97.1   0.96 1.05 0.96 1.03
+stat            ns        118     134     141 |     118     124     131 |     118     128     139 |     117     121     138 |     119     125     142   0.93 0.98 0.98 1.01
+clock_gettime   ns       89.0    89.7     101 |    88.9    89.3    94.6 |    86.3    90.6    98.0 |    84.2    84.8    97.4 |    89.2    94.7     101   0.93 0.97 0.96 1.00

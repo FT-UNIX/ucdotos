@@ -1,0 +1,13 @@
+/bin/sysbench --json --only getppid,read,write,pipe,stat,clock_gettime, field "value", 8 run(s) per engine, alternating; load 2.87 to 8.09; 2026-11-26 12:22 UTC
+  A = chromium@build-var/plain:build-eng  (Chrome/158.0.8127.36, v8 15.8.62.31, build-var/plain/build-eng)
+  B = chromium@build-var/shimloop:build-eng  (Chrome/158.0.8127.36, v8 15.8.62.31, build-var/shimloop/build-eng)
+  C = chromium@build-var/shimchkloop:build-eng  (Chrome/158.0.8127.36, v8 15.8.62.31, build-var/shimchkloop/build-eng)
+  D = chromium@build-nojt  (Chrome/158.0.8127.36, v8 15.8.62.31, build-nojt)
+  E = chromium@build-var/noslice:build-eng  (Chrome/158.0.8127.36, v8 15.8.62.31, build-var/noslice/build-eng)
+row               unit    A best    A med |   B best    B med |   C best    C med |   D best    D med |   E best    E med   med X/A
+getppid           ns        12.4     14.1 |     11.7     13.7 |     11.9     13.8 |     11.2     13.2 |     10.7     11.3   0.97 0.98 0.94 0.80
+read              ns        75.2     81.2 |     61.8     68.9 |     55.5     63.3 |     69.0     78.9 |     70.1     75.2   0.85 0.78 0.97 0.93
+write             ns        22.2     24.1 |     20.2     22.5 |     20.9     24.0 |     19.9     22.6 |     20.0     22.0   0.94 1.00 0.94 0.91
+pipe              ns         125      138 |     96.6      107 |     91.8      102 |      114      129 |      112      130   0.77 0.73 0.93 0.94
+stat              ns         176      197 |      163      182 |      164      185 |      170      191 |      160      188   0.92 0.94 0.97 0.96
+clock_gettime     ns         174      195 |      152      162 |      145      165 |      179      189 |      164      189   0.83 0.85 0.97 0.97

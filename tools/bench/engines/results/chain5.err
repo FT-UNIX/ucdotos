@@ -1,0 +1,51 @@
+holding the lock, waiting for load below 3: 4.34
+holding the lock, waiting for load below 3: 4.87
+holding the lock, waiting for load below 3: 4.35
+holding the lock, waiting for load below 3: 3.91
+holding the lock, waiting for load below 3: 3.62
+holding the lock, waiting for load below 3: 3.21
+run 1/8, load 3.3
+run 2/8, load 2.86
+run 3/8, load 2.72
+run 4/8, load 3.86
+run 5/8, load 3.36
+run 6/8, load 3.9
+run 7/8, load 3.53
+run 8/8, load 4.26
+holding the lock, waiting for load below 3: 3.92
+holding the lock, waiting for load below 3: 3.54
+holding the lock, waiting for load below 3: 3
+run 1/16, load 2.39
+run 2/16, load 2.25
+run 3/16, load 1.98
+run 4/16, load 2.11
+run 5/16, load 1.93
+run 6/16, load 2.46
+run 7/16, load 2.15
+run 8/16, load 3.14
+run 9/16, load 5.23
+run 10/16, load 5.09
+run 11/16, load 4.3
+run 12/16, load 3.66
+run 13/16, load 3.32
+run 14/16, load 3.13
+run 15/16, load 2.82
+run 16/16, load 2.66
+run 1/16, load 2.67
+run 2/16, load 2.64
+run 3/16, load 2.46
+run 4/16, load 2.56
+run 5/16, load 2.44
+run 6/16, load 3.2
+run 7/16, load 2.94
+run 8/16, load 2.67
+run 9/16, load 2.37
+run 10/16, load 2.27
+run 11/16, load 2.12
+run 12/16, load 1.95
+run 13/16, load 2.18
+run 14/16, load 2.19
+run 15/16, load 2.39
+run 16/16, load 2.39
+run 1/8, load 3.79
+run 2/8, load 3.58
