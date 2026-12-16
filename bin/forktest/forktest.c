@@ -334,7 +334,7 @@ int main(int argc, char **argv) {
     CHECK("migrate() 16 calls deep: same pid, every local intact, returns 0", bad == 0 && q == 0 && getpid() == before);
   }
   { /* almost full process table */
-    pid_t kids[64];
+    pid_t kids[512]; /* PROTOTYPE (hybrid): the table has 512 entries */
     int n = 0;
     for (;;) { pid_t p = fork(); if (p == 0) { for (;;) pause(); } if (p < 0) break; kids[n++] = p; }
     int full = errno == EAGAIN;

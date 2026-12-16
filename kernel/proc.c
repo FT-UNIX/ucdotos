@@ -29,11 +29,13 @@ int str_from_user(char *kdst, u32 usrc, u32 cap) {
 }
 
 /* ---- wait queues and blocking ---- */
-void wq_add(waitq *q) { *q |= 1ull << cur->pid; }
+void wq_add(waitq *q) { q->w[cur->pid >> 6] |= 1ull << (cur->pid & 63); }
 void wq_wake(waitq *q) {
-  u64 m = *q;
-  *q = 0;
-  for (int pid = 0; m; pid++, m >>= 1) if (m & 1) host_wake(pid);
+  for (int i = 0; i < NPROC / 64; i++) {
+    u64 m = q->w[i];
+    q->w[i] = 0;
+    for (int pid = i * 64; m; pid++, m >>= 1) if (m & 1) host_wake(pid);
+  }
 }
 long block_raw(double timeout_ms) {
   cur->block_ms = timeout_ms;

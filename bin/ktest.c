@@ -1611,12 +1611,12 @@ int main(int argc, char **argv) {
     CHECK("ptys still work afterwards", ofd >= 0 && close(ofd) == 0);
 
     { /* the whole process table, every child parked on one pipe: pid 63 is bit 63 of the wait mask */
-      static int kids[64];
+      static int kids[512]; /* PROTOTYPE (hybrid): the table has 512 entries, the wait mask 8 words */
       int nk = 0, maxpid = 0, full = 0, fdn = open("/dev/null", O_WRONLY);
       pipe2(in, O_CLOEXEC);
       int kmap[3] = {in[0], fdn, fdn};
       char *ck[] = {"ktest", "child-count", 0};
-      for (int i = 0; i < 64; i++) {
+      for (int i = 0; i < 512; i++) {
         pid = spawn("/bin/ktest", ck, 0, kmap);
         if (pid < 0) { full = errno == EAGAIN; break; }
         kids[nk++] = pid;
@@ -1626,7 +1626,7 @@ int main(int argc, char **argv) {
       close(in[1]); close(in[0]); close(fdn);
       int allok = 1;
       for (int i = 0; i < nk; i++) allok &= waitpid(kids[i], &status, 0) == kids[i] && status == 0;
-      CHECK("a full process table: pid 63 is used, the next spawn is EAGAIN, all wake and exit", full && maxpid == 63 && allok);
+      CHECK("a full process table: pid 511 is used, the next spawn is EAGAIN, all wake and exit", full && maxpid == 511 && allok);
     }
     char *ls[] = {"ktest", "child-longsleep", 0};
     pid = spawn("/bin/ktest", ls, 0, 0);

@@ -170,6 +170,8 @@ async function main() {
       else if (document.pointerLockElement === canvas) document.exitPointerLock();
     },
     kernel, initrd,
+    // PROTOTYPE: ?sfi=mask (or trap, wmask, add; +dyn, +sp) runs programs in regions of one memory (boot/sfi.mjs)
+    sfi: params.get('sfi') ? { mode: params.get('sfi').replace(/ /g, '+'), ...Object.fromEntries([...params].filter(([k]) => k.startsWith('sfi_')).map(([k, v]) => [k.slice(4), v])) } : null,
     // ucos.admin (may this session become root?) is not for the address bar: it comes from
     // the server that serves the page, as <meta name="ucos-admin" content="1">, or from the
     // platform on this origin saying that an administrator is signed in. Default: no.

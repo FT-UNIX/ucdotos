@@ -5,7 +5,7 @@
 
 #define OS_NAME "UC.OS" /* UNIX CLUB dot OS */
 #define OS_RELEASE "0.1.0"
-#define NPROC 64 /* wait queues are a 64-bit mask of pids, so keep <= 64 */
+#define NPROC 512 /* PROTOTYPE (hybrid): was 64. Wait queues are now NPROC/64 words of 64 bits */
 #define NFD 64
 #define PATH_MAX 256
 #define NULL ((void *)0)
@@ -49,7 +49,7 @@ void kfree(void *p);
 u32 kmem_used(void);
 
 /* wait queues: a set of pids to wake when something changes */
-typedef u64 waitq;
+typedef struct { u64 w[NPROC / 64]; } waitq;
 void wq_add(waitq *q);  /* add the current process */
 void wq_wake(waitq *q); /* wake everyone and clear */
 

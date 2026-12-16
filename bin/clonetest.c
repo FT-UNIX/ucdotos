@@ -116,10 +116,10 @@ int main(int argc, char **argv) {
   }
   if (!strcmp(m, "fill")) { /* clone until the process table is full, then clean up */
     mode = M_FILL;
-    static long pids[64];
+    static long pids[512]; /* PROTOTYPE (hybrid): the table has 512 entries */
     int n = 0;
     long r;
-    while ((r = pclone()) > 0 && n < 64) pids[n++] = r;
+    while ((r = pclone()) > 0 && n < 512) pids[n++] = r;
     printf("fill %d then %s\n", n, r == -EAGAIN ? "EAGAIN" : "other");
     for (int i = 0; i < n; i++) kill(pids[i], SIGKILL);
     int reaped = 0;

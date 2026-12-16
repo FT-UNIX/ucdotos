@@ -99,7 +99,7 @@ struct remote {
   struct inode *ino;  /* the file being filled; holds a reference while fetching */
   struct sha256 h;
   waitq wq;
-  u64 waiting, failed; /* pids waiting for the current fetch / owed the error of the last one */
+  u64 waiting[NPROC / 64], failed[NPROC / 64]; /* pids waiting for the current fetch / owed the error of the last one */
 };
 static struct remote rt[NREMOTE];
 /* An import comes from the host, not from a process: `cur` is whichever process ran last.
@@ -137,12 +137,13 @@ static void finish(struct remote *r, int ok) {
     if (i->owned) kfree(i->data);
     i->data = r->buf; i->size = i->cap = r->size; i->owned = 1;
     i->priv = NULL; /* an ordinary file from now on */
-    r->failed = 0;
+    for (int w = 0; w < NPROC / 64; w++) r->failed[w] = 0;
   } else {
     kfree(r->buf);
-    r->failed |= r->waiting;
+    for (int w = 0; w < NPROC / 64; w++) r->failed[w] |= r->waiting[w];
   }
-  r->buf = NULL; r->ino = NULL; r->waiting = 0; r->state = R_IDLE;
+  r->buf = NULL; r->ino = NULL; for (int w = 0; w < NPROC / 64; w++) r->waiting[w] = 0;
+  r->state = R_IDLE;
   if (r->kind == K_IMPORT) r->kind = 0; /* the slot is free again */
   inode_put(i);
   wq_wake(&r->wq);
@@ -152,8 +153,8 @@ static void finish(struct remote *r, int ok) {
 long remote_open(struct inode *i, int flags) {
   struct remote *r = remote_of(i);
   if (!r) return 0;
-  u64 bit = 1ull << cur->pid;
-  if (r->failed & bit) { r->failed &= ~bit; return -EIO; }
+  u64 bit = 1ull << (cur->pid & 63); int wi = cur->pid >> 6;
+  if (r->failed[wi] & bit) { r->failed[wi] &= ~bit; return -EIO; }
   if (r->state == R_IDLE) {
     if ((flags & O_TRUNC) && (flags & O_ACCMODE) != O_RDONLY) { i->priv = NULL; i->size = 0; return 0; } /* its old contents do not matter */
     if (!(r->buf = kmalloc(r->size ? r->size : 1))) return -ENOMEM;
@@ -163,7 +164,7 @@ long remote_open(struct inode *i, int flags) {
     kprintf("[remote] fetching %s (%u bytes)\n", r->str, r->size);
     host_fetch(r - rt, r->str, strlen(r->str), r->buf, r->size, r->gz);
   }
-  r->waiting |= bit;
+  r->waiting[wi] |= bit;
   if (flags & O_NONBLOCK) return -EAGAIN;
   wq_add(&r->wq);
   return block(-1);

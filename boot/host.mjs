@@ -7,6 +7,7 @@
 // the kernel's wasm export directly.
 import { audio } from './audio.mjs';
 import { hostnet } from './hostnet.mjs';
+import { rewrite, regionShim, maskFor, growThunk, zeroScan, zeroSkipCopy } from './sfi.mjs';
 
 const EXIT = Symbol('exit');
 const P_RUN = 1;
@@ -115,7 +116,265 @@ export function checkSupport() {
 // remote(url): how remote files are fetched (kernel/remote.c); a Promise of a fetch Response.
 // The page passes fetch relative to its own folder; the Node tools read the build directory.
 // onClipboard(text): the clipboard (clipd) has text for the computer's clipboard.
-export async function boot({ kernel, initrd, cmdline = '', screen = null, log = () => {}, onIdle = () => {}, onFrame = () => {}, onPointerLock = () => {}, onClipboard = () => {}, debug = false, extend = null, store = null, storeFlags = 0, sound = {}, net = {}, remote = (url) => fetch(url) }) {
+export async function boot({ kernel, initrd, cmdline = '', screen = null, log = () => {}, onIdle = () => {}, onFrame = () => {}, onPointerLock = () => {}, onClipboard = () => {}, debug = false, extend = null, store = null, storeFlags = 0, sound = {}, net = {}, remote = (url) => fetch(url), sfi = undefined }) {
+  // PROTOTYPE (boot/sfi.mjs): programs rewritten at load to live in regions of one shared memory.
+  // sfi: 'mask', 'trap', 'wmask' or 'add', with '+dyn' and '+sp' added; unset = a memory per process.
+  // Under Node the switches come from the environment when the caller gives none.
+  const env = (globalThis.process && globalThis.process.env) || {};
+  // PROTOTYPE (hybrid), more switches. Node: UCOS_SFI_NAME; page: ?sfi_name=
+  //   GROW=1      regions come in size classes (powers of two from MINCLASS, default 1 MiB) and a
+  //               region that memory.grow outgrows is made larger, in place or by moving it. Needs +dyn.
+  //   POOL=bytes  several shared memories of about this size instead of one; an empty one is dropped
+  //               (SPARE, default 1, empty ones are kept). INPLACE=0: never grow in place, always move.
+  //   POLICY=ownfirst K=n   a memory of its own while fewer than n are alive, regions beyond
+  //   POLICY=regions        regions, except: OWN=name,name (programs that get a memory of their own)
+  //                         and PROMOTE=bytes (a program whose last run reached this size starts in
+  //                         its own memory; pmigrate of a process of this size moves it to its own)
+  //   ZERO=reach|full|scan|stack|pages|none   how a freed region is zeroed (see zeroRegion)
+  //   COMPACT=1   after each release, move regions down inside their pool; in a +dual mode also
+  //               move the processes of other pools into the first pool ("home") when it has
+  //               room, so that the other pools empty and are dropped
+  //   mode +dual  every program imports two memories, its pool and the home pool, and each
+  //               access is written for both; a running process can then be moved to the home pool
+  //   mode +opt   trap modes: leave out checks the rewriter can show to be covered (boot/sfi.mjs)
+  //   SAMPLE=ms,file   Node only: append Pss and counters to file every ms
+  const sfiArg = sfi === undefined ? Object.fromEntries(Object.entries(env).filter(([k]) => k.startsWith('UCOS_SFI')).map(([k, v]) => [k === 'UCOS_SFI' ? 'mode' : k.slice(9).toLowerCase(), v])) : (typeof sfi === 'string' ? { mode: sfi } : (sfi || {}));
+  let SFI = null;
+  const MiB = 2 ** 20;
+  if (sfiArg.mode) {
+    const parts = String(sfiArg.mode).split('+');
+    SFI = { mode: parts[0], dyn: parts.includes('dyn'), sp: parts.includes('sp'), opt: parts.includes('opt'), dual: parts.includes('dual'), size: Number(sfiArg.region || 16 * MiB), guard: 65536,
+            zero: sfiArg.zero || 'reach', max: Number(sfiArg.max || 2 ** 31),
+            grow: !!Number(sfiArg.grow || 0), minClass: Number(sfiArg.minclass || MiB), pool: Number(sfiArg.pool || 0), spare: Number(sfiArg.spare === undefined ? 1 : sfiArg.spare),
+            inplace: sfiArg.inplace !== '0', policy: sfiArg.policy || 'regions', K: Number(sfiArg.k || 0),
+            ownNames: new Set(String(sfiArg.own || '').split(',').filter(Boolean)), promote: Number(sfiArg.promote || 0), compact: !!Number(sfiArg.compact || 0) };
+    if (SFI.zero === 'used') SFI.zero = 'pages';   // the earlier prototype's name
+    if (SFI.grow && !SFI.dyn) throw new Error('sfi: GROW needs a +dyn mode (a constant mode has the region size in its code)');
+    SFI.host = SFI.grow;
+  }
+  const sfiStats = { mode: sfiArg.mode || 'own', memories: 0, memoryBytes: 0, regions: 0, released: 0, live: 0, liveMax: 0, sharedBytes: 0, fallback: 0, fallbackWhy: [],
+                     rewriteMs: 0, rewritten: 0, bytesIn: 0, bytesOut: 0, zeroMs: 0, zeroBytes: 0, zeroFilled: 0,
+                     pools: 0, poolsDropped: 0, poolsMax: 0, grows: 0, growInPlace: 0, moves: 0, moveMs: 0, moveBytes: 0, moveMaxMs: 0, growFail: 0, compactMoves: 0,
+                     ownStarts: 0, regionStarts: 0, liveOwnMax: 0, promoted: 0, evacuated: 0, evacBytes: 0, evacMs: 0 };
+  const sfiInfo = new WeakMap();   // rewritten module -> what rewrite() returned
+  const pools = [];                // the shared memories: { id, mem, free: [{ b, n }] by address, top, live }
+  const lastPeak = new Map();      // program (ptr:len) -> pages its last run reached
+  const byId = new Map();          // __sfi_id -> the process, for the grow call
+  let home = null;                 // +dual: the pool every program imports as its second memory
+  let skipCopyModule = null;
+  let regionShimModule = null, thunkModule = null, scanModule = null, poolSeq = 0, idSeq = 0, liveOwn = 0, compactQueued = false;
+  const view = (p) => (p.u8 !== undefined && p.u8.buffer === p.mem.buffer ? p.u8 : (p.u8 = new Uint8Array(p.mem.buffer)));
+  function poolNew() {
+    const p = { id: poolSeq++, mem: new WebAssembly.Memory({ initial: 1, maximum: SFI.max / 65536 }), free: [], top: 65536, live: 0, u8: undefined, scan: null };
+    pools.push(p); sfiStats.memories++; sfiStats.pools++;
+    if (pools.length > sfiStats.poolsMax) sfiStats.poolsMax = pools.length;
+    return p;
+  }
+  // n bytes of pool p: the first free extent that holds them (lowest address), else at the top
+  // if that stays at or below cap. -1: no room. Free bytes are always zero.
+  function take(p, n, cap) {
+    for (let i = 0; i < p.free.length; i++) {
+      const f = p.free[i];
+      if (f.n >= n) { const b = f.b; if (f.n === n) p.free.splice(i, 1); else { f.b += n; f.n -= n; } return b; }
+    }
+    if (p.top + n > cap) return -1;
+    const have = p.mem.buffer.byteLength;
+    try { if (p.top + n > have) p.mem.grow((p.top + n - have) / 65536); } catch { return -1; }
+    const b = p.top; p.top += n;
+    return b;
+  }
+  function give(p, b, n) {
+    let i = 0;
+    while (i < p.free.length && p.free[i].b < b) i++;
+    p.free.splice(i, 0, { b, n });
+    if (i + 1 < p.free.length && b + n === p.free[i + 1].b) { p.free[i].n += p.free[i + 1].n; p.free.splice(i + 1, 1); }
+    if (i > 0 && p.free[i - 1].b + p.free[i - 1].n === b) { p.free[i - 1].n += p.free[i].n; p.free.splice(i, 1); i--; }
+    if (p.free[i].b + p.free[i].n === p.top) { p.top = p.free[i].b; p.free.splice(i, 1); }
+  }
+  // The size of the region for a program of so many pages: one size for all, or a class.
+  const sizeFor = (pages) => (!SFI.grow ? SFI.size : Math.max(SFI.minClass, pages <= 1 ? 65536 : (1 << (32 - Math.clz32(pages * 65536 - 1))) >>> 0));
+  // A region is size + guard bytes. Pools are tried in the order they were made, so the later
+  // ones empty first. A pool takes new regions up to its soft size (POOL); an empty pool takes
+  // one region of any size.
+  function regionAlloc(size) {
+    const n = size + SFI.guard, soft = SFI.pool || SFI.max;
+    let p, b = -1;
+    for (p of pools) {
+      b = take(p, n, Math.min(SFI.max, Math.max(soft, p.mem.buffer.byteLength, p.live === 0 ? p.top + n : 0)));
+      if (b >= 0) break;
+    }
+    if (b < 0) {
+      p = poolNew();
+      b = take(p, n, Math.min(SFI.max, Math.max(soft, p.top + n)));
+      if (b < 0) { pools.pop(); sfiStats.poolsDropped++; throw new Error('no room left in the shared memory'); }
+    }
+    p.live++;
+    sfiStats.regions++; sfiStats.live++;
+    if (sfiStats.live > sfiStats.liveMax) sfiStats.liveMax = sfiStats.live;
+    if (p.top > sfiStats.sharedBytes) sfiStats.sharedBytes = p.top;
+    return { p, b };
+  }
+  // How far from its base a program could have written: what must be zero before the next tenant.
+  function reach(P) {
+    const e = P.inst.exports;
+    if (SFI.mode === 'add' || (SFI.dyn && SFI.mode === 'trap')) return e.__sfi_pages.value * 65536;
+    if (SFI.dyn && SFI.mode === 'mask') return Math.min((e.__sfi_lim.value >>> 0) + 1, P.rsize) + SFI.guard;
+    return P.rsize + SFI.guard;
+  }
+  // Zero what a tenant leaves. reach: one fill up to reach(P). full: one fill of the whole
+  // region and guard. scan: look at each 4 KiB page up to reach(P), fill the ones that are not
+  // zero. stack: scan the stack (below the first stack pointer), fill the rest up to reach(P).
+  // pages: fill the program's pages only (not safe in a constant mode). none: nothing (not safe).
+  function zeroRegion(P) {
+    const p = P.pool, b = P.region, t = performance.now();
+    let n = SFI.zero === 'none' ? 0 : SFI.zero === 'full' ? P.rsize + SFI.guard : SFI.zero === 'pages' ? P.inst.exports.__sfi_pages.value * 65536 : reach(P), filled = n;
+    if (n && (SFI.zero === 'scan' || SFI.zero === 'stack')) {
+      if (!scanModule) scanModule = new WebAssembly.Module(zeroScan());
+      if (!p.scan) p.scan = new WebAssembly.Instance(scanModule, { m: { mem: p.mem } }).exports.z;
+      const sp = SFI.zero === 'scan' ? n : Math.min(n, ((sfiInfo.get(P.mod).spTop || 0) + 4095) & ~4095);
+      filled = p.scan(b, b + sp) * 4096 + (n - sp);
+      if (n > sp) view(p).fill(0, b + sp, b + n);
+    } else if (n) view(p).fill(0, b, b + n);
+    sfiStats.zeroMs += performance.now() - t; sfiStats.zeroBytes += n; sfiStats.zeroFilled += filled;
+  }
+  // Give a region back, zeroed: when its process is gone (reaped, or replaced by exec or
+  // migrate) AND its stack has ended. Until then the old instance may still run a few
+  // instructions on its way out. The last region of a pool: the pool is dropped instead (no
+  // zeroing), unless it is to be kept as a spare.
+  function release(P) {
+    if (P.gone || P.running || !P.dead) return;
+    P.gone = true;
+    if (P.region === undefined) {
+      if (P.own) { liveOwn--; if (P.key && P.inst && P.inst.exports.memory) lastPeak.set(P.key, P.inst.exports.memory.buffer.byteLength / 65536); }
+      return;
+    }
+    const p = P.pool;
+    if (P.key && P.inst.exports.__sfi_pages.value) lastPeak.set(P.key, P.inst.exports.__sfi_pages.value);
+    if (P.sid !== undefined) byId.delete(P.sid);
+    freeRegion(P);
+    P.region = undefined;
+    sfiStats.released++; sfiStats.live--;
+    if (SFI.compact && !compactQueued) { compactQueued = true; queueMicrotask(compact); }
+  }
+  // The place of P's region goes back to its pool, zeroed; or the whole pool is dropped.
+  function freeRegion(P) {
+    const p = P.pool;
+    if (p !== home && p.live === 1 && pools.filter((q) => q.live === 0).length >= SFI.spare) {
+      pools.splice(pools.indexOf(p), 1); sfiStats.poolsDropped++;
+    } else { zeroRegion(P); give(p, P.region, P.rsize + SFI.guard); }
+    p.live--;
+  }
+  // +dual: move a process from its pool to the home pool, which it imported as its second
+  // memory when it was made. Copy, set the base, flip __sfi_sel, give the kernel a shim on the
+  // home pool. As for a move inside a pool, no address of the old place is held anywhere.
+  function evacuate(P) {
+    const e = P.inst.exports;
+    if (!home || P.pool === home || e.__sfi_sel.value) return false;
+    const n = P.rsize + SFI.guard, nb = take(home, n, Math.max(SFI.pool || SFI.max, home.mem.buffer.byteLength));
+    if (nb < 0) return false;
+    const bytes = e.__sfi_pages.value * 65536, t = performance.now();
+    skipCopy(P.pool, home)(P.region, nb, bytes);
+    e.__sfi_base.value = nb; e.__sfi_sel.value = 1;
+    freeRegion(P);
+    home.live++;
+    P.pool = home; P.region = nb;
+    attach(P);
+    sfiStats.evacuated++; sfiStats.evacBytes += bytes; sfiStats.evacMs += performance.now() - t;
+    return true;
+  }
+  // c(src, dst, bytes) from pool a to pool b that skips pages of zeros (boot/sfi.mjs).
+  function skipCopy(a, b) {
+    if (!skipCopyModule) skipCopyModule = new WebAssembly.Module(zeroSkipCopy());
+    if (a === b) return a.copy || (a.copy = new WebAssembly.Instance(skipCopyModule, { s: { mem: a.mem }, d: { mem: a.mem } }).exports.c);
+    return new WebAssembly.Instance(skipCopyModule, { s: { mem: a.mem }, d: { mem: b.mem } }).exports.c;
+  }
+  // Move a region inside its pool: copy the program's pages, point its base at the copy, zero
+  // and free the old place. The program's code holds no address of the shared memory (it adds
+  // __sfi_base just before each access), the kernel reaches it only through the shim, which
+  // reads the same global, and the host's own uses read P.region.
+  function moveTo(P, nb, size) {
+    const p = P.pool, e = P.inst.exports, bytes = e.__sfi_pages.value * 65536, t = performance.now();
+    skipCopy(p, p)(P.region, nb, bytes);   // the new place is zero: only pages that hold something are written
+    e.__sfi_base.value = nb;
+    zeroRegion(P);
+    give(p, P.region, P.rsize + SFI.guard);
+    P.region = nb; P.rsize = size;
+    e.__sfi_max.value = size / 65536;
+    const ms = performance.now() - t;
+    sfiStats.moves++; sfiStats.moveBytes += bytes; sfiStats.moveMs += ms;
+    if (ms > sfiStats.moveMaxMs) sfiStats.moveMaxMs = ms;
+    if (sfiArg.movelog) sfiStats.moveLog = (sfiStats.moveLog || []).concat([[bytes, size, +ms.toFixed(3)]]);
+  }
+  // memory.grow went past the region (called from the program, through its __sfi_tab).
+  // 1: the region now holds `pages` pages. 0: it cannot.
+  function growRegion(id, pages) {
+    const P = byId.get(id);
+    pages >>>= 0;
+    if (!P || P.region === undefined || pages * 65536 + SFI.guard + 65536 > SFI.max) { sfiStats.growFail++; return 0; }
+    const p = P.pool, size = sizeFor(pages), extra = size - P.rsize, end = P.region + P.rsize + SFI.guard;
+    sfiStats.grows++;
+    if (SFI.inplace) {            // room right after the region: the top of the pool, or a free extent
+      if (end === p.top) {
+        const have = p.mem.buffer.byteLength;
+        if (p.top + extra <= SFI.max) {
+          try { if (p.top + extra > have) p.mem.grow((p.top + extra - have) / 65536); p.top += extra; P.rsize = size; P.inst.exports.__sfi_max.value = size / 65536; sfiStats.growInPlace++; return 1; } catch { /* try a move */ }
+        }
+      } else {
+        const f = p.free.find((x) => x.b === end);
+        if (f && f.n >= extra) {
+          if (f.n === extra) p.free.splice(p.free.indexOf(f), 1); else { f.b += extra; f.n -= extra; }
+          P.rsize = size; P.inst.exports.__sfi_max.value = size / 65536; sfiStats.growInPlace++;
+          return 1;
+        }
+      }
+    }
+    const nb = take(p, size + SFI.guard, SFI.max);
+    if (nb < 0) { sfiStats.growFail++; return 0; }
+    moveTo(P, nb, size);
+    if (p.top > sfiStats.sharedBytes) sfiStats.sharedBytes = p.top;
+    return 1;
+  }
+  // Move regions down inside their pool, highest first, while a lower free extent holds them.
+  function compact() {
+    compactQueued = false;
+    const list = [...procs.values()].filter((P) => P.region !== undefined && !P.dead && P.inst).sort((a, b) => b.region - a.region);
+    for (const P of list) {
+      const n = P.rsize + SFI.guard, f = P.pool.free.find((x) => x.n >= n);
+      if (!f || f.b > P.region) continue;
+      const nb = take(P.pool, n, 0);
+      moveTo(P, nb, P.rsize); sfiStats.compactMoves++;
+    }
+    if (!home) return;
+    // +dual: empty the other pools into the home pool, the one with the fewest processes first
+    for (const p of pools.filter((q) => q !== home && q.live > 0).sort((a, b) => a.live - b.live))
+      for (const P of list) if (P.pool === p && P.region !== undefined) evacuate(P);
+  }
+  // Where a new program goes: 'own' (a memory of its own, unchanged code) or 'region'.
+  function place(key, name) {
+    if (!SFI) return 'own';
+    if (SFI.policy === 'ownfirst') return liveOwn < SFI.K ? 'own' : 'region';
+    if (SFI.ownNames.has(name)) return 'own';
+    if (SFI.promote && (lastPeak.get(key) || 0) * 65536 >= SFI.promote) return 'own';
+    return 'region';
+  }
+  // The names of the programs of the image, by where their bytes are in it (the kernel runs
+  // them in place, so spawn's pointer says which file it is).
+  let tarNames = null, initrdAt = 0;
+  function nameAt(ptr) {
+    if (!tarNames) {
+      tarNames = new Map();
+      const td = new TextDecoder();
+      for (let o = 0; o + 512 <= initrd.length;) {
+        const str = (a, n) => { let e = a; while (e < a + n && initrd[e]) e++; return td.decode(initrd.subarray(a, e)); };
+        const nm = str(o, 100);
+        if (!nm) break;
+        const size = parseInt(str(o + 124, 12).trim() || '0', 8);
+        tarNames.set(o + 512, nm.split('/').pop());
+        o += 512 + Math.ceil(size / 512) * 512;
+      }
+    }
+    return tarNames.get(ptr - initrdAt) || '';
+  }
   const dec = new TextDecoder();
   let clipParts = null, clipLast = null; // pieces of the text on its way out, and the last whole one
   // What the device reports, for sysinfo. Browsers that do not say get a 4 GiB default.
@@ -170,6 +429,7 @@ export async function boot({ kernel, initrd, cmdline = '', screen = null, log = 
   function stop(P) {              // let a parked stack unwind
     P.dead = true;
     if (P.wake) { const w = P.wake; P.wake = null; w(); }
+    release(P);
   }
   const host = {
     log(p, n) { log(dec.decode(mem().slice(p, p + n), { stream: true })); },
@@ -252,18 +512,29 @@ export async function boot({ kernel, initrd, cmdline = '', screen = null, log = 
       if (!PP || !PP.inst || typeof PP.inst.exports.__fork_child !== 'function') return -8;
       const P = { pid: cpid, dead: false, wake: null, timer: 0, slot: undefined };
       try {
-        instantiate(P, PP.mod, new WebAssembly.Instance(trampModule, { k: { sys: k.syscall_pid }, p: { pid: cpid } }));
+        P.key = PP.key; P.name = PP.name;
+        if (PP.own) { P.own = true; liveOwn++; }
+        instantiate(P, PP.mod, new WebAssembly.Instance(trampModule, { k: { sys: k.syscall_pid }, p: { pid: cpid } }), PP.region !== undefined ? PP.inst.exports.__sfi_pages.value : 0);
+        if (P.region !== undefined) {
+          // Addresses are relative to the region, so the child's copy may sit anywhere, in any pool.
+          const bytes = PP.inst.exports.__sfi_pages.value * 65536;
+          // Only pages that hold something are copied (the child's region is zero already).
+          skipCopy(PP.pool, P.pool)(PP.region, P.region, bytes);
+          P.inst.exports.__sfi_lim.value = PP.inst.exports.__sfi_lim.value;
+        } else {
         const src = PP.inst.exports.memory, dst = P.inst.exports.memory;
         const grow = (src.buffer.byteLength - dst.buffer.byteLength) / 65536;
         if (grow > 0) dst.grow(grow);
         const bytes = src.buffer.byteLength;
         if (bytes <= 0xfffff000) new WebAssembly.Instance(zcopyModule, { s: { mem: src }, d: { mem: dst } }).exports.c(bytes);
         else new Uint8Array(dst.buffer).set(new Uint8Array(src.buffer)); // a full 4 GiB memory: c() takes a 32-bit size
+        }
         for (const name of mutableGlobals(PP)) P.inst.exports[name].value = PP.inst.exports[name].value;
         attach(P);
       } catch (e) {
         if (debug) log(`[host] clone of pid ${ppid} failed: ${e && e.message}\n`);
         freeSlot(P);
+        P.dead = true; release(P);
         return -12;
       }
       procs.set(cpid, P);
@@ -280,22 +551,43 @@ export async function boot({ kernel, initrd, cmdline = '', screen = null, log = 
   host.migrate = (pid, ptr, n) => {
     const PP = procs.get(pid);
     if (!PP || !PP.inst || typeof PP.inst.exports.__migrate_resume !== 'function') return -8;
-    const src = PP.inst.exports.memory, bytes = src.buffer.byteLength;
-    const r = new Uint32Array(src.buffer, ptr, n * 2).slice();
+    const inRegion = PP.region !== undefined;
+    const src = PP.inst.exports.memory, bytes = inRegion ? PP.inst.exports.__sfi_pages.value * 65536 : src.buffer.byteLength;
+    if (inRegion && (ptr + n * 8 > bytes || (ptr & 3))) return -14;
+    const r = new Uint32Array(inRegion ? PP.pool.mem.buffer : src.buffer, (inRegion ? PP.region : 0) + ptr, n * 2).slice();
     for (let i = 0; i < n; i++) if (r[2 * i] + r[2 * i + 1] > bytes) return -14;
-    const P = { pid, dead: false, wake: null, timer: 0, slot: undefined };
+    const P = { pid, dead: false, wake: null, timer: 0, slot: undefined, key: PP.key, name: PP.name };
+    // Promotion: a process in a region that asks to migrate and has reached PROMOTE bytes goes
+    // on in a memory of its own, in the program's unchanged code (same function indices, same
+    // globals, same addresses: only the instance is new, as for any migrate).
+    const promote = inRegion && SFI.promote && bytes >= SFI.promote && sfiInfo.get(PP.mod).orig;
     try {
-      instantiate(P, PP.mod, new WebAssembly.Instance(trampModule, { k: { sys: k.syscall_pid }, p: { pid } }));
+      let mod = PP.mod;
+      if (promote) { const info = sfiInfo.get(PP.mod); mod = info.ownMod || (info.ownMod = new WebAssembly.Module(info.orig)); P.own = true; liveOwn++; }
+      else if (PP.own) { P.own = true; liveOwn++; }
+      instantiate(P, mod, new WebAssembly.Instance(trampModule, { k: { sys: k.syscall_pid }, p: { pid } }), inRegion ? bytes / 65536 : 0);
+      if (inRegion && !promote) {
+        const u8 = view(P.pool), s8 = view(PP.pool);
+        for (let i = 0; i < n; i++) if (r[2 * i + 1]) {
+          if (P.pool === PP.pool) u8.copyWithin(P.region + r[2 * i], PP.region + r[2 * i], PP.region + r[2 * i] + r[2 * i + 1]);
+          else u8.set(s8.subarray(PP.region + r[2 * i], PP.region + r[2 * i] + r[2 * i + 1]), P.region + r[2 * i]);
+        }
+        P.inst.exports.__sfi_pages.value = bytes / 65536;
+        P.inst.exports.__sfi_lim.value = PP.inst.exports.__sfi_lim.value;
+      } else {
       const dst = P.inst.exports.memory;
       const grow = (bytes - dst.buffer.byteLength) / 65536;
       if (grow > 0) dst.grow(grow);
-      const s8 = new Uint8Array(src.buffer), d8 = new Uint8Array(dst.buffer);
+      const s8 = inRegion ? view(PP.pool).subarray(PP.region, PP.region + bytes) : new Uint8Array(src.buffer), d8 = new Uint8Array(dst.buffer);
       for (let i = 0; i < n; i++) if (r[2 * i + 1]) d8.set(s8.subarray(r[2 * i], r[2 * i] + r[2 * i + 1]), r[2 * i]);
+      if (promote) sfiStats.promoted++;
+      }
       for (const name of mutableGlobals(PP)) P.inst.exports[name].value = PP.inst.exports[name].value;
       P.slot = PP.slot;
       attach(P);
     } catch (e) {
       if (debug) log(`[host] migrate of pid ${pid} failed: ${e && e.message}\n`);
+      P.dead = true; release(P);
       return -12;
     }
     PP.slot = undefined;
@@ -306,12 +598,33 @@ export async function boot({ kernel, initrd, cmdline = '', screen = null, log = 
   };
   function load(P, ptr, len, cacheable) {
     const key = ptr + ':' + len;
-    let compiled = cacheable ? modules.get(key) : undefined;
-    if (!compiled) {
-      compiled = WebAssembly.compile(mem().slice(ptr, ptr + len));
-      if (cacheable) modules.set(key, compiled);
+    P.name = nameAt(ptr);
+    if (cacheable) P.key = key;
+    const want = place(key, P.name);
+    if (want === 'own') { P.own = true; liveOwn++; sfiStats.ownStarts++; if (liveOwn > sfiStats.liveOwnMax) sfiStats.liveOwnMax = liveOwn; } else sfiStats.regionStarts++;
+    let ent = cacheable ? modules.get(key) : undefined;
+    if (!ent) { ent = {}; if (cacheable) modules.set(key, ent); }
+    if (!ent[want]) {
+      const bytes = mem().slice(ptr, ptr + len);
+      ent[want] = want === 'own' ? WebAssembly.compile(bytes) : (async () => {
+        try {
+          const t = performance.now();
+          const r = rewrite(bytes, SFI);
+          sfiStats.rewriteMs += performance.now() - t; sfiStats.rewritten++; sfiStats.bytesIn += bytes.length; sfiStats.bytesOut += r.bytes.length;
+          if (!SFI.grow && r.pages * 65536 > SFI.size) throw new Error(`the program starts with ${r.pages} pages, more than a region`);
+          const mod = await WebAssembly.compile(r.bytes);
+          if (SFI.promote) r.orig = bytes;   // kept for a later promotion
+          sfiInfo.set(mod, r);
+          return mod;
+        } catch (e) {            // not rewritten: it runs in a memory of its own, as before
+          sfiStats.fallback++;
+          if (sfiStats.fallbackWhy.length < 20) sfiStats.fallbackWhy.push(e.message);
+          if (debug) log(`[host] pid ${P.pid}: own memory: ${e.message}\n`);
+          return WebAssembly.compile(bytes);
+        }
+      })();
     }
-    compiled.then((mod) => start(P, mod), (e) => { if (debug) log(`[host] pid ${P.pid}: ${e.message}\n`); if (!P.dead) k.proc_crashed(P.pid, 4); });
+    ent[want].then((mod) => start(P, mod), (e) => { if (debug) log(`[host] pid ${P.pid}: ${e.message}\n`); if (!P.dead) k.proc_crashed(P.pid, 4); });
   }
   // The names of the exported globals that can be written (the stack pointer, at least, when
   // the program is linked with --export=__stack_pointer), found once per module.
@@ -321,7 +634,7 @@ export async function boot({ kernel, initrd, cmdline = '', screen = null, log = 
     if (!names) {
       names = [];
       for (const [name, v] of Object.entries(P.inst.exports)) {
-        if (!(v instanceof WebAssembly.Global)) continue;
+        if (!(v instanceof WebAssembly.Global) || name.startsWith('__sfi_')) continue;
         try { v.value = v.value; names.push(name); } catch { /* immutable */ }
       }
       globalNames.set(P.mod, names);
@@ -354,13 +667,45 @@ export async function boot({ kernel, initrd, cmdline = '', screen = null, log = 
     });
   }
   // The program instance (synchronous: clone needs it within the parent's system call).
-  function instantiate(P, mod, tramp) {
+  // pages: for a copy of a running process (clone, migrate), how many pages it has now.
+  function instantiate(P, mod, tramp, pages = 0) {
     P.mod = mod;
-    P.inst = new WebAssembly.Instance(mod, { host: { syscall: tramp.exports.c, block: makeBlock(P) } });
+    const info = sfiInfo.get(mod);
+    if (!info) {
+      if (!P.own) { P.own = true; liveOwn++; }   // the rewriter refused it
+      P.inst = new WebAssembly.Instance(mod, { host: { syscall: tramp.exports.c, block: makeBlock(P) } });
+      sfiStats.memories++; sfiStats.memoryBytes += P.inst.exports.memory.buffer.byteLength;
+      return;
+    }
+    if (P.own) { P.own = false; liveOwn--; }
+    const size = sizeFor(Math.max(pages, info.pages));
+    if (Math.max(pages, info.pages) * 65536 > size) throw new Error('the process does not fit a region');
+    const { p, b } = regionAlloc(size);
+    P.region = b; P.pool = p; P.rsize = size;
+    if (SFI.dual && !home) home = p;
+    try {
+      P.inst = new WebAssembly.Instance(mod, { host: { syscall: tramp.exports.c, block: makeBlock(P) }, sfi: { mem: p.mem, mem2: (home || p).mem } });
+    } catch (e) { P.inst = { exports: { __sfi_pages: { value: 0 }, __sfi_lim: { value: 0 } } }; P.dead = true; release(P); throw e; }
+    const e = P.inst.exports, u8 = view(p);
+    e.__sfi_base.value = b;
+    e.__sfi_pages.value = Math.max(pages, info.pages);
+    e.__sfi_max.value = size / 65536;
+    e.__sfi_lim.value = !SFI.dyn ? 0 : SFI.mode === 'trap' ? e.__sfi_pages.value * 65536 : maskFor(e.__sfi_pages.value) | 0;
+    if (SFI.host) {
+      P.sid = ++idSeq; byId.set(P.sid, P);
+      e.__sfi_id.value = P.sid;
+      if (!thunkModule) { thunkModule = new WebAssembly.Module(growThunk()); thunkModule.g = new WebAssembly.Instance(thunkModule, { h: { g: growRegion } }).exports.g; }
+      e.__sfi_tab.set(0, thunkModule.g);
+    }
+    for (const d of info.data) u8.set(d.bytes, b + d.off);
   }
   // The copy shim, in the kernel's table (an exec reuses the slots of the program it replaces).
   function attach(P) {
-    const shim = new WebAssembly.Instance(shimModule, { k: { mem: k.memory }, p: { mem: P.inst.exports.memory } });
+    let shim;
+    if (P.region !== undefined) {
+      if (!regionShimModule) regionShimModule = new WebAssembly.Module(regionShim());
+      shim = new WebAssembly.Instance(regionShimModule, { k: { mem: k.memory }, p: { mem: P.pool.mem, base: P.inst.exports.__sfi_base, pages: P.inst.exports.__sfi_pages } });
+    } else shim = new WebAssembly.Instance(shimModule, { k: { mem: k.memory }, p: { mem: P.inst.exports.memory } });
     const slot = P.slot !== undefined ? P.slot : freeSlots.length ? freeSlots.pop() : table.grow(3);
     P.slot = slot;
     table.set(slot, shim.exports.i);
@@ -385,8 +730,9 @@ export async function boot({ kernel, initrd, cmdline = '', screen = null, log = 
   }
   // Run the program from an entry point (_start, or __fork_child in a cloned process).
   async function run(P, entry) {
-    if (P.dead) return;
+    if (P.dead) { release(P); return; }
     const pid = P.pid;
+    P.running = true;
     k.set_current(pid);
     P.t0 = performance.now();
     k.proc_resumed(pid, P.t0);
@@ -400,6 +746,8 @@ export async function boot({ kernel, initrd, cmdline = '', screen = null, log = 
         if (!P.dead) k.proc_crashed(pid, 11);
       }
     }
+    P.running = false;
+    release(P);
   }
 
   // ---- remote files and imports (kernel/remote.c) ----
@@ -466,13 +814,54 @@ export async function boot({ kernel, initrd, cmdline = '', screen = null, log = 
   table = k.__indirect_function_table;
   const put = (bytes) => { const p = k.boot_alloc(bytes.length); mem().set(bytes, p); return p; };
   const initrdPtr = put(initrd);
+  initrdAt = initrdPtr;
   const cmdPtr = put(new TextEncoder().encode(cmdline + '\0'));
   if (screen) k.fb_resize(screen.width, screen.height);
   if (store) store.preboot(k, put, storeFlags); // the stored layer goes over the image inside kmain, before init starts
   const rc = k.kmain(initrdPtr, initrd.length, cmdPtr);
   if (store) store.started();
+  // What is alive right now: processes, their own memories and bytes, regions and the bytes their programs see.
+  function liveStats() {
+    let own = 0, ownBytes = 0, reg = 0, regBytes = 0, regSizes = 0;
+    for (const P of procs.values()) {
+      if (!P.inst) continue;
+      if (P.region !== undefined) { reg++; regBytes += P.inst.exports.__sfi_pages.value * 65536; regSizes += P.rsize; }
+      else { own++; ownBytes += P.inst.exports.memory.buffer.byteLength; }
+    }
+    let poolBytes = 0, poolTop = 0, freeBytes = 0;
+    for (const p of pools) { poolBytes += p.mem.buffer.byteLength; poolTop += p.top; for (const f of p.free) freeBytes += f.n; }
+    sfiStats.now = { procs: procs.size, ownMemories: own, ownBytes, regions: reg, regionBytes: regBytes, regionSizes: regSizes, sharedBytes: poolBytes,
+                     pools: pools.length, poolsEmpty: pools.filter((p) => p.live === 0).length, poolTop, freeInside: freeBytes, perPool: pools.map((p) => [p.id, p.live, p.mem.buffer.byteLength, p.top]),
+                     alive: procs.size <= 16 ? [...procs.values()].map((P) => [P.pid, P.name, P.dead ? 'dead' : '', P.running ? 'running' : '', P.inst ? 'inst' : 'noinst', P.wake ? 'parked' : '']) : procs.size };
+    return sfiStats;
+  }
+  const pmod = globalThis.process;
+  if (sfiArg.sample && pmod && pmod.getBuiltinModule) {   // Node: Pss of this process and the counters, every so often
+    const [ms, file] = String(sfiArg.sample).split(','), nfs = pmod.getBuiltinModule('node:fs');
+    const sample = (tag) => {
+      const roll = nfs.readFileSync('/proc/self/smaps_rollup', 'utf8'), g = (n) => Number((roll.match(new RegExp('^' + n + ':\\s+(\\d+)', 'm')) || [0, 0])[1]);
+      const n = liveStats().now;
+      nfs.appendFileSync(file, JSON.stringify({ t: Math.round(performance.now()), tag, pssKiB: g('Pss'), rssKiB: g('Rss'), procs: n.procs, own: n.ownMemories, regions: n.regions, pools: n.pools, poolsEmpty: n.poolsEmpty, sharedBytes: n.sharedBytes, poolTop: n.poolTop, regionBytes: n.regionBytes, ownBytes: n.ownBytes, memories: sfiStats.memories, dropped: sfiStats.poolsDropped, starts: sfiStats.ownStarts + sfiStats.regionStarts, poolsMade: sfiStats.pools, moves: sfiStats.moves, evacuated: sfiStats.evacuated, zeroMs: Math.round(sfiStats.zeroMs) }) + '\n');
+    };
+    const iv = setInterval(() => sample(''), Number(ms)); if (iv.unref) iv.unref();
+    sfiStats.sample = sample;
+  }
+  if (sfiArg.stats && globalThis.process) globalThis.process.on('SIGTERM', () => globalThis.process.exit(0));   // a run ended by its driver still prints its counters
+  // Node only, any UCOS_SFI* switch set: Node sometimes never finishes exiting after process.exit
+  // (main thread in a futex wait, one V8 worker left, no CPU; seen in 2 to 4 runs of 12 of
+  // libctest in region modes, 0 of 12 in the unchanged path). Everything is printed by then. A
+  // detached shell kills the process 5 s after the exit handlers ran, so a test run ends.
+  if (Object.keys(sfiArg).length && pmod && pmod.getBuiltinModule) pmod.on('exit', () => {
+    // Only the same process: its start time (field 22 of /proc/PID/stat) must still match.
+    try {
+      const st = (f) => f.slice(f.lastIndexOf(')') + 2).split(' ')[19];
+      const t0 = st(pmod.getBuiltinModule('node:fs').readFileSync('/proc/self/stat', 'utf8')), pid = pmod.pid;
+      pmod.getBuiltinModule('node:child_process').spawn('sh', ['-c', `sleep 5; f=$(cat /proc/${pid}/stat 2>/dev/null) || exit 0; set -- \${f##*) }; [ "\${20}" = "${t0}" ] && kill -9 ${pid} 2>/dev/null`], { detached: true, stdio: 'ignore' }).unref();
+    } catch { /* nothing to do */ }
+  });
+  if (sfiArg.stats && globalThis.process) globalThis.process.on('exit', () => { liveStats(); sfiStats.wallMs = Math.round(performance.now() * 10) / 10; sfiStats.maxRssKiB = globalThis.process.resourceUsage().maxRSS; globalThis.process.stderr.write('SFISTATS ' + JSON.stringify(sfiStats) + '\n'); });
   return {
-    k, rc, procs,
+    k, rc, procs, sfiStats, liveStats, compact, pools, evacuate,
     memory: k.memory,
     // Screen: the kernel owns the pixels; the host only shows them.
     frame() { return { addr: k.fb_addr(), width: k.fb_width(), height: k.fb_height() }; },
