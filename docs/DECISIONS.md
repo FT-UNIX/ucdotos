@@ -65,12 +65,14 @@ Notes that go with these:
 | Source files carry SPDX tags and **no copyright holder line**. | Whose name goes there is the owners' call. | Add a line to the headers and README. |
 | `.gitignore` excludes build output and `bin/doom/wads/`. | Game data licence is undecided. | Edit `.gitignore`. |
 | The club's source documents (guidelines, PDF, PowerPoint, `unix-club-logo/`) are **not in git**. | They contain phone numbers and e-mail addresses. | An owner can add redacted versions. |
+| Linux programs: riscv64 as the first guest architecture; the engine is called `lx`; the guest root is `/debian` if it exists, else `/`; guests see `uname` Linux 6.12.0-lx riscv64; the guest user id is the host's unless `LX_UID` is set; memory protection is recorded, not enforced; `fork` in a guest is emulated until the kernel has a clone call. | Listed with reasons in `docs/LINUX-BINARIES.md` section 1. | The same section says where each one lives. |
 | OS identity strings: `uname` reports `UC.OS`, release `0.1.0`, machine `wasm32`, host name `42lisboa`, user `user`. | Needed something. | `kernel/kernel.h`, `kernel/syscall.c`, `bin/init.c`. |
 
 ## 3. Open: an owner needs to choose
 
 | Topic | Options | Blocks |
 |---|---|---|
+| **Guest architecture for Linux programs** | amd64, arm64 or riscv64 (now: riscv64, chosen by an agent as the measurement vehicle). Debian 13 riscv64 programs run; Ubuntu 26.04 riscv64 programs need vector instructions; the package counts, instruction census and costs per architecture are in `docs/LINUX-BINARIES.md` section 2. Also open there: guest root layout, guest user id (dpkg wants 0), threads model | Which Debian and Ubuntu programs can run |
 | **Doom game data** | Shareware `doom1.wad` (4.2 MB; free to distribute unmodified, proprietary content) or `freedoom1.wad` (28.8 MB, BSD). Both are in `bin/doom/wads/` on the build machine, neither is in git or in the image. | Doom being playable in the hosted build |
 | **Doom A/D keys** | turn (now) or strafe | |
 | **Hosting** for dux.ensui.dev and the colleagues' subdomains | Any static host works (`make dist`). Each domain could be an independent copy, redirect to one canonical domain, or show a different machine. No special headers are needed today. | Going live |

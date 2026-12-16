@@ -21,6 +21,7 @@ in Chromium to a tiling desktop.
 | Doom | runs full-screen and in a window, 35 fps, saves and loads | needs a WAD: none is in the image |
 | Club content | the intro deck as files in `~/unix_club`, `man unix-club`, commented dotfiles | |
 | Licence | GPL-2.0-or-later: `LICENSE`, `README.md`, SPDX tags | |
+| Linux programs (`lx`, `bin/lx/`) | runs Linux riscv64 (RV64GC) programs as an ordinary UC.OS program: decoder, interpreter, IEEE 754 soft-float, ELF loader (static, static-PIE, dynamic through the guest's own `ld.so`), Linux system call layer on this kernel, signals raised by the guest, green threads. Started explicitly: `lx PROGRAM ARGS`. Seen inside UC.OS under Node on 2026-11-26: Debian's bash 5.2.37 runs a loop piped into Debian's `sort`; Debian's `ls` lists the guest root; Debian's `dpkg --version` prints 1.22.22 (riscv64); busybox `uname` and `sha256sum` give correct output. Reported by its author: interactive bash in the terminal, busybox `vi`; natively also `apt-get --version`, `python3.13 -c`, and a guest root's own `dpkg` installing 7 packages with their maintainer scripts. Speed: 250 to 380 million guest instructions per second on integer code and 45 million on floating point under Node, 7 to 56 times slower than native; Chromium 2.5 to 3.5 times slower than Node (all on a loaded machine; `docs/LINUX-BINARIES.md` section 5) | native: `sh bin/lx/tests/run.sh` with `LX_SCRATCH`, 23 of 23 (includes Debian's `apt-get --version`, `perl -e`, `python3 -c` and python threading); in UC.OS with the small Debian root from `mkimage-debian.sh`: busybox script 37 of 37, dynamic programs 10 of 10. Both repeated on `main` with the engine on 2026-11-26. The author's only: interactive bash 6 of 6, busybox vi 3 of 3, Chromium, the guest root's own dpkg installing packages |
 
 Committed: one commit on `main` (the first), pushed by an owner. Everything after it is uncommitted in the working tree: time slicing, `intr`, the process CPU clock, new `sysinfo` meaning, the browser test driver, the `crt0` argument fix, round 2 of the shell and the apps, and the context files.
 
@@ -52,6 +53,7 @@ Committed: one commit on `main` (the first), pushed by an owner. Everything afte
 | Safari is untested | JSPI support there rests on other projects' reports. |
 | Firefox is untested | Only Chromium and Node were run. |
 | Test scripts for vi, htop, fetch are not in the repo | They were written in a scratch directory. |
+| Linux programs: limits of `lx` | riscv64 only. Ubuntu 26.04's riscv64 programs do not run: they need the RVA23 profile (vector instructions), the engine stops at the first one. Debian 13's riscv64 programs (RV64GC) run. `fork` inside a guest is emulated (the child runs until it calls exec or exits, then the parent resumes) because the kernel has no clone call yet. No asynchronous signals reach guests (Ctrl-C, SIGCHLD, SIGWINCH from the kernel). Test images copy symbolic links as files (no symbolic links in the kernel). Guest threads are green threads inside the engine. ELF files are not started automatically: run `lx PROGRAM`. In Chromium one pipeline of the dynamic-programs script gives empty output (9 of 10), not explained. |
 | Stray build directories | `build-*` directories in the working tree are git-ignored and can be deleted by an owner. |
 
 ## 3. Not built
@@ -64,7 +66,7 @@ Committed: one commit on `main` (the first), pushed by an owner. Everything afte
 - Persistence, networking, sound.
 - `/proc` contents, users and permissions, time zones, a clipboard.
 - The minishell port (waiting for the repo from an owner).
-- Running Linux programs: no libc port for recompiling them, no binary emulation.
+- Linux programs for amd64 or arm64, Ubuntu's riscv64 programs (vector instructions), and automatic start of ELF files (see the `lx` rows above).
 - A compressed image for hosting (the 7.3 MB initrd gzips to roughly half; not wired in).
 
 ## 4. Waiting for an owner
