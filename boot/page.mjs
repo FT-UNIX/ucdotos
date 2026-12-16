@@ -145,10 +145,24 @@ async function main() {
   // Sound: one AudioContext at the device's own rate (the kernel reports it to programs),
   // so samples are resampled once, by the program. Browsers keep it silent until the
   // first click or key press on the page, so it is resumed then.
+  // PROTOTYPE (memory study, lead A). ?audio=boot (default, today's behaviour): the context is
+  // made here. ?audio=open or ?audio=write: it is made at the first open of, or the first write
+  // to, /dev/dsp (boot/audio.mjs). ?audioidle=SECONDS: in those two modes, close it after that
+  // long with no stream open. A context made after the first click or key press starts by itself.
+  const audioMode = ['open', 'write'].includes(params.get('audio')) ? params.get('audio') : 'boot';
   let audioCtx = null;
-  try { audioCtx = new AudioContext({ latencyHint: 'interactive' }); } catch { /* no Web Audio: the host plays silently, in real time */ }
+  const makeContext = (rate) => {
+    try { audioCtx = new AudioContext(rate ? { latencyHint: 'interactive', sampleRate: rate } : { latencyHint: 'interactive' }); } catch { audioCtx = null; /* no Web Audio: the host plays silently, in real time */ }
+    return audioCtx;
+  };
+  if (audioMode === 'boot') makeContext(0);
+  window.ucosAudioCtx = () => audioCtx; // for the measurements
   if (audioCtx) {
     const unlock = () => { audioCtx.resume(); removeEventListener('pointerdown', unlock, true); removeEventListener('keydown', unlock, true); };
+    addEventListener('pointerdown', unlock, true);
+    addEventListener('keydown', unlock, true);
+  } else if (audioMode !== 'boot') {
+    const unlock = () => { if (audioCtx && audioCtx.state === 'suspended') audioCtx.resume(); };
     addEventListener('pointerdown', unlock, true);
     addEventListener('keydown', unlock, true);
   }
@@ -164,7 +178,9 @@ async function main() {
   document.addEventListener('pointerlockchange', () => { if (document.pointerLockElement === canvas) lockRefused = false; });
   const lockPointer = () => { try { const p = canvas.requestPointerLock(); if (p && p.catch) p.catch(() => {}); } catch { /* no Pointer Lock */ } };
   const sys = await boot({
-    sound: { context: audioCtx, expose: (s) => { window.ucosAudio = s; } },
+    sound: audioMode === 'boot' ? { context: audioCtx, expose: (s) => { window.ucosAudio = s; } }
+      : { lazy: audioMode, makeContext, idleClose: Number(params.get('audioidle')) || 0, onContext: (c) => { audioCtx = c; }, expose: (s) => { window.ucosAudio = s; } },
+    moduleCache: Number(params.get('modcache')) || 0, // PROTOTYPE (lead C): bound of the cache of compiled programs, 0 = none
     onPointerLock: (on) => {
       wantLock = on;
       if (on) lockPointer();
@@ -326,6 +342,29 @@ async function main() {
   const releaseAll = () => { for (const code of held) { sys.input(K.EV_KEY, code, 0); } if (held.size) syn(); held.clear(); };
   addEventListener('blur', releaseAll);
   document.addEventListener('visibilitychange', () => { if (document.hidden) { releaseAll(); if (store) store.flush(); } });
+  // PROTOTYPE (memory study, lead B). ?hidden=LIST: what the page lets go of while the tab is
+  // hidden, a comma separated list of
+  //   modules  the cache of compiled programs (boot/host.mjs)
+  //   canvas   the canvas's pixels: its size goes to 0x0, and back with one whole frame
+  // window.ucosHidden: what was done and how long the first frame after coming back took.
+  const dropList = (params.get('hidden') || '').split(',').filter(Boolean);
+  const hid = window.ucosHidden = { drops: 0, returns: 0, modules: 0, restoreMs: [], frameMs: [] };
+  const dropNow = window.ucosDrop = () => {
+    hid.drops++;
+    if (dropList.includes('modules')) { hid.modules += sys.modules.size; sys.modules.drop(); }
+    if (dropList.includes('canvas')) { canvas.width = 0; canvas.height = 0; }
+  };
+  const comeBack = window.ucosReturn = () => {
+    hid.returns++;
+    if (!dropList.includes('canvas') || canvas.width) return;
+    const t0 = performance.now();
+    const f = sys.frame();
+    canvas.width = f.width; canvas.height = f.height;
+    if (f.addr) ctx.putImageData(new ImageData(new Uint8ClampedArray(sys.memory.buffer, f.addr, f.width * f.height * 4), f.width, f.height), 0, 0);
+    hid.restoreMs.push(performance.now() - t0);
+    requestAnimationFrame(() => { hid.frameMs.push(performance.now() - t0); });
+  };
+  if (dropList.length) document.addEventListener('visibilitychange', () => { if (document.hidden) dropNow(); else comeBack(); });
   addEventListener('pagehide', () => { if (store) store.flush(); }); // best effort: the tab may be gone before it finishes
 
   // ---- pointer ----

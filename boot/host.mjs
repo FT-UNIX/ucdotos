@@ -116,7 +116,7 @@ export function checkSupport() {
 // The page passes fetch relative to its own folder; the Node tools read the build directory.
 // onClipboard(text): the clipboard (clipd) has text for the computer's clipboard.
 // onSelection(text): text selected in UC.OS, for the computer's primary selection.
-export async function boot({ kernel, initrd, cmdline = '', screen = null, log = () => {}, onIdle = () => {}, onFrame = () => {}, onPointerLock = () => {}, onClipboard = () => {}, onSelection = () => {}, debug = false, extend = null, store = null, storeFlags = 0, sound = {}, net = {}, remote = (url) => fetch(url) }) {
+export async function boot({ kernel, initrd, cmdline = '', screen = null, log = () => {}, onIdle = () => {}, onFrame = () => {}, onPointerLock = () => {}, onClipboard = () => {}, onSelection = () => {}, debug = false, extend = null, moduleCache = 0, store = null, storeFlags = 0, sound = {}, net = {}, remote = (url) => fetch(url) }) {
   const dec = new TextDecoder();
   let clipParts = null, clipLast = null, selLast = null; // pieces of the text on its way out, the last whole one, the last selection
   // What the device reports, for sysinfo. Browsers that do not say get a 4 GiB default.
@@ -154,6 +154,12 @@ export async function boot({ kernel, initrd, cmdline = '', screen = null, log = 
   const zcopyModule = await WebAssembly.compile(ZCOPY);
   const procs = new Map();        // pid -> { pid, dead, wake, timer, slot }
   const modules = new Map();      // cache of compiled programs
+  // PROTOTYPE (memory study, leads B and C). moduleCache: at most this many compiled programs
+  // are kept, the least recently started goes first (0: no bound, today's behaviour).
+  // modStats.starts: one [bytes of the program, 1 if it was in the cache, ms from the kernel's
+  // spawn or exec call to the first instruction of the program, ms from that call to the
+  // program's end or -1] per start, newest last.
+  const modStats = { compiles: 0, hits: 0, evictions: 0, drops: 0, starts: [] };
   const freeSlots = [];
   // A slot given back is emptied first: a shim left in the table keeps the dead process's
   // memory reachable, and the engine cannot collect it until another process takes the slot.
@@ -225,6 +231,7 @@ export async function boot({ kernel, initrd, cmdline = '', screen = null, log = 
       const P = procs.get(pid);
       if (!P) return;
       procs.delete(pid);
+      if (P.st) P.st[3] = performance.now() - P.spawnAt; // PROTOTYPE: ms from the spawn call to the end of the program
       stop(P);
       freeSlot(P);
       if (procs.size === 0) queueMicrotask(() => { if (procs.size === 0) onIdle(); });
@@ -308,9 +315,17 @@ export async function boot({ kernel, initrd, cmdline = '', screen = null, log = 
   function load(P, ptr, len, cacheable) {
     const key = ptr + ':' + len;
     let compiled = cacheable ? modules.get(key) : undefined;
-    if (!compiled) {
+    P.st = [len, compiled ? 1 : 0, 0, -1]; P.spawnAt = performance.now();
+    if (compiled) {
+      modStats.hits++;
+      if (moduleCache) { modules.delete(key); modules.set(key, compiled); } // newest last
+    } else {
+      modStats.compiles++;
       compiled = WebAssembly.compile(mem().slice(ptr, ptr + len));
-      if (cacheable) modules.set(key, compiled);
+      if (cacheable) {
+        modules.set(key, compiled);
+        if (moduleCache) while (modules.size > moduleCache) { modules.delete(modules.keys().next().value); modStats.evictions++; }
+      }
     }
     compiled.then((mod) => start(P, mod), (e) => { if (debug) log(`[host] pid ${P.pid}: ${e.message}\n`); if (!P.dead) k.proc_crashed(P.pid, 4); });
   }
@@ -382,6 +397,7 @@ export async function boot({ kernel, initrd, cmdline = '', screen = null, log = 
       if (!P.dead) k.proc_crashed(pid, 4);
       return;
     }
+    if (P.st) { P.st[2] = performance.now() - P.spawnAt; if (modStats.starts.length >= 4096) modStats.starts.shift(); modStats.starts.push(P.st); }
     await run(P, '_start');
   }
   // Run the program from an entry point (_start, or __fork_child in a cloned process).
@@ -474,6 +490,8 @@ export async function boot({ kernel, initrd, cmdline = '', screen = null, log = 
   if (store) store.started();
   return {
     k, rc, procs,
+    // PROTOTYPE: the cache of compiled programs, seen and emptied from outside
+    modules: { get size() { return modules.size; }, stats: modStats, drop() { modStats.drops += modules.size; modules.clear(); } },
     memory: k.memory,
     // Screen: the kernel owns the pixels; the host only shows them.
     frame() { return { addr: k.fb_addr(), width: k.fb_width(), height: k.fb_height() }; },

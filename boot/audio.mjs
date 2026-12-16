@@ -12,9 +12,56 @@ const isNode = typeof process !== 'undefined' && !!(process.versions && process.
 const fs = isNode ? await import('node:fs') : null;
 
 export function audio(getK, opts = {}) {
+  if (opts.lazy) return lazy(getK, opts);
   const ctx = opts.context || null;
   const rate = ctx ? ctx.sampleRate : 48000;
   return ctx ? worklet(getK, ctx, opts) : standIn(getK, rate, opts);
+}
+
+// PROTOTYPE (memory study, lead A). The AudioContext is made on first use, not at boot:
+//   opts.lazy = 'open'   at the first open of /dev/dsp (the rate a program then asks for is the device's own)
+//   opts.lazy = 'write'  at the first write. The rate is promised before the context exists, so
+//                        it is fixed at 48000 and the context is made at that rate (the browser
+//                        resamples if the device runs at another).
+//   opts.makeContext(rate)  returns a new AudioContext (rate 0: the device's own), or null
+//   opts.idleClose = seconds with no stream open after which the context is closed (0: never)
+// Until the context exists, opens, volumes and resets are remembered and replayed.
+function lazy(getK, opts) {
+  let dev = null, ctx = null, idleTimer = 0;
+  const open = new Map();   // id -> [l, r] or null: the streams open now
+  const stats = { lazy: opts.lazy, made: 0, closed: 0, writeAt: 0, firsts: [] };
+  if (opts.expose) opts.expose(stats);
+  const need = () => {
+    if (dev) return dev;
+    const t0 = performance.now();
+    ctx = opts.makeContext(opts.lazy === 'write' ? 48000 : 0);
+    stats.made++;
+    stats.ctxMs = performance.now() - t0;
+    const o = { ...opts, expose: (s) => { stats.dev = s; if (s.first) stats.firsts.push(s.first); } };
+    dev = ctx ? worklet(getK, ctx, o) : standIn(getK, 48000, o);
+    for (const [id, v] of open) { dev.audio_open(id); if (v) dev.audio_volume(id, v[0], v[1]); }
+    return dev;
+  };
+  const idle = () => {
+    clearTimeout(idleTimer);
+    if (!opts.idleClose || open.size || !dev) return;
+    idleTimer = setTimeout(() => {
+      if (open.size || !dev) return;
+      const c = ctx;
+      dev = null; ctx = null;
+      stats.closed++;
+      stats.closeAt = Date.now();
+      if (c) c.close().then(() => { stats.closeDoneAt = Date.now(); if (opts.onContext) opts.onContext(null); });
+    }, opts.idleClose * 1000);
+  };
+  return {
+    audio_rate: () => (opts.lazy === 'write' ? (dev ? dev.audio_rate() : 48000) : need().audio_rate()),
+    audio_open: (id) => { clearTimeout(idleTimer); open.set(id, null); if (opts.lazy === 'open') need(); if (dev) dev.audio_open(id); },
+    audio_write: (id, ptr, len) => { if (!dev) stats.writeAt = Date.now(); need().audio_write(id, ptr, len); },
+    audio_close: (id) => { open.delete(id); if (dev) dev.audio_close(id); idle(); },
+    audio_volume: (id, l, r) => { if (open.has(id)) open.set(id, [l, r]); if (dev) dev.audio_volume(id, l, r); },
+    audio_reset: (id) => { if (dev) dev.audio_reset(id); },
+  };
 }
 
 function worklet(getK, ctx, opts) {
@@ -24,6 +71,8 @@ function worklet(getK, ctx, opts) {
   // played stays 0 while the context is suspended (no click or key press yet) or the
   // mixer did not load.
   const stats = { rate: ctx.sampleRate, context: ctx.state, mixer: 'loading', writes: 0, played: 0, underruns: 0 };
+  // PROTOTYPE: times of the first sound (Date.now(), the one clock the audio thread shares)
+  const first = stats.first = { ctxAt: Date.now(), writeAt: 0, mixerAt: 0, heardAt: 0, heardSeenAt: 0, playedAt: 0, stateAtWrite: '' };
   ctx.addEventListener('statechange', () => { stats.context = ctx.state; });
   if (opts.expose) opts.expose(stats);
   const say = (m) => { console.warn('[audio] ' + m); if (opts.log) opts.log(`[audio] ${m}\n`); };
@@ -37,6 +86,8 @@ function worklet(getK, ctx, opts) {
     node = new AudioWorkletNode(ctx, 'ucos-mixer', { numberOfInputs: 0, numberOfOutputs: 1, outputChannelCount: [2] });
     node.connect(ctx.destination);
     node.port.onmessage = (e) => {
+      if (e.data.first) { if (!first.heardAt) { first.heardAt = e.data.first; first.heardSeenAt = Date.now(); } return; }
+      if (!first.playedAt && e.data.played.length) first.playedAt = Date.now();
       const k = getK();
       for (const [id, frames] of e.data.played) { k.audio_played(id, frames); stats.played += frames; }
       for (const id of e.data.under) { k.audio_underrun(id); stats.underruns++; }
@@ -45,6 +96,7 @@ function worklet(getK, ctx, opts) {
     for (const [m, t] of pending) node.port.postMessage(m, t || []);
     pending.length = 0;
     stats.mixer = 'ready';
+    first.mixerAt = Date.now();
   }).catch((e) => {
     // No mixer: play silently in real time instead, so programs that wait for their sound
     // to play (audiod, play) do not wait forever.
@@ -61,6 +113,7 @@ function worklet(getK, ctx, opts) {
     audio_open: via('audio_open', (id) => send({ t: 'open', id })),
     audio_write: via('audio_write', (id, ptr, len) => {
       stats.writes++;
+      if (!first.writeAt) { first.writeAt = Date.now(); first.stateAtWrite = ctx.state; }
       const d = new Int16Array(getK().memory.buffer.slice(ptr, ptr + len)); // the one copy out of kernel memory
       send({ t: 'w', id, d }, [d.buffer]);
     }),

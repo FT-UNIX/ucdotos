@@ -42,6 +42,7 @@ class Mixer extends AudioWorkletProcessor {
         if (s.off >= c.length) { s.q.shift(); s.off = 0; }
       }
       if (i) this.played.set(id, (this.played.get(id) || 0) + i);
+      if (i && !this.heard) { this.heard = true; this.port.postMessage({ first: Date.now() }); } // PROTOTYPE: the first frames mixed
       if (!s.q.length) {
         if (s.closing) { this.streams.delete(id); continue; }
         if (s.fed && !s.dry && i < n) { s.dry = true; s.dryAt = currentTime; }

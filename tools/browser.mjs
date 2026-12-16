@@ -35,7 +35,7 @@ const root = new URL('..', import.meta.url).pathname;
 const args = process.argv.slice(2);
 const opt = (n, d) => { const a = args.find((x) => x.startsWith(`--${n}=`)); return a ? a.slice(n.length + 3) : d; };
 const build = opt('build', 'build');
-const dist = path.join(root, build, 'dist');
+const dist = opt('dist', path.join(root, build, 'dist')); // PROTOTYPE: --dist=FOLDER
 const outDir = opt('out', path.join(root, build, 'shots'));
 let [W, H] = opt('size', '1280x720').split('x').map(Number);
 const at = opt('at', null);
@@ -58,7 +58,7 @@ const url = `${at ? at.replace(/\/+$/, '') : 'http://127.0.0.1:' + server.addres
 const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'ucos-chromium-'));
 const chrome = spawn(opt('chromium', process.env.CHROMIUM || 'chromium'), [
   '--headless=new', '--remote-debugging-port=0', `--user-data-dir=${profile}`, '--no-first-run', '--disable-gpu',
-  '--hide-scrollbars', `--window-size=${W},${H}`, 'about:blank',
+  '--hide-scrollbars', `--window-size=${W},${H}`, ...args.filter((a) => a.startsWith('--chrome-arg=')).map((a) => a.slice(13)), 'about:blank', // PROTOTYPE: --chrome-arg=
 ], { stdio: ['ignore', 'ignore', 'pipe'] });
 const wsUrl = await new Promise((resolve, reject) => {
   let err = '';
@@ -106,7 +106,7 @@ const { targetId } = await send('Target.createTarget', { url: 'about:blank' });
 sessionId = (await send('Target.attachToTarget', { targetId, flatten: true })).sessionId;
 await send('Page.enable');
 await send('Runtime.enable');
-await send('Network.enable');
+if (!args.includes('--no-network')) await send('Network.enable'); // PROTOTYPE: the Network domain keeps a 7 MB buffer in the page
 await send('Emulation.setDeviceMetricsOverride', { width: W, height: H, deviceScaleFactor: 1, mobile: false });
 await send('Page.navigate', { url });
 
@@ -116,6 +116,7 @@ const named = { Enter: '\r', Tab: '\t', Space: ' ' };
 let mouseX = 0, mouseY = 0;
 const t = {
   sleep, send,
+  profile, chromePid: chrome.pid, url, targetId, browser: (method, params) => sendTo(null, method, params), // PROTOTYPE: for the memory measurements
   get log() { return logText; },
   get requests() { return requests; },
   on(method, f) { if (!listeners.has(method)) listeners.set(method, []); listeners.get(method).push(f); },

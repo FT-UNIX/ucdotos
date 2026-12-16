@@ -30,7 +30,8 @@ const sys = await boot({
   remote: nodeRemote(root + opt('build', 'build'), (s) => process.stdout.write(s), { rate: Number(opt('remote-rate', 0)), off: args.includes('--remote-off') }), // remote files: read from the build directory
   store, storeFlags: Number(opt('store-flags', 0)),
   onIdle: () => store ? store.flush().then(() => process.exit(0)) : process.exit(0),
-  sound: { capture: opt('audio-capture', null) },
+  // PROTOTYPE: UCOS_AUDIO_LAZY=open|write runs the lazy sound device of boot/audio.mjs over the stand-in
+  sound: { capture: opt('audio-capture', null), ...(process.env.UCOS_AUDIO_LAZY ? { lazy: process.env.UCOS_AUDIO_LAZY, makeContext: () => null } : {}) },
   net: opt('net-test', null) ? { test: opt('net-test', null) }
     : opt('platform', null) ? { platform: { base: opt('platform', null), cookie: opt('platform-cookie', ''), signedIn: true, asBrowser: true,
                                             member: args.includes('--platform-member'), proxyFirst: args.includes('--platform-proxy-first'),
