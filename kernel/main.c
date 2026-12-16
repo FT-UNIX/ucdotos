@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "kernel.h"
-
 void remote_init(void);
+
 struct file *dev_open(struct inode *i, int flags) {
   if (i->dev == DEV_PTMX) return pty_open_master(i, flags);
   if (i->dev >= DEV_PTS0) return pty_open_slave(i, flags);
@@ -16,9 +16,17 @@ EXPORT(boot_alloc) void *boot_alloc(u32 len) { return kmalloc(len); }
 EXPORT(proc_state) int proc_state(int pid) { return procs[pid].state; }
 
 /* Entry point. The boot loader has copied the initrd (a tar archive) into our memory. */
+char kernel_cmdline[256]; /* /proc/cmdline */
 EXPORT(kmain) int kmain(u8 *initrd, u32 initrd_len, const char *cmdline) {
   const char *init = "/bin/init";
   static char init_buf[PATH_MAX];
+  if (cmdline) strlcpy(kernel_cmdline, cmdline, sizeof kernel_cmdline);
+  /* ucos.admin=1: the page says this session's user may become root (su, sudo, set-user-ID
+   * programs). Who is entitled is decided outside the kernel; the default is no. */
+  for (const char *c = cmdline; c && *c; c++) {
+    if (!strncmp(c, " -- ", 4)) break; /* init's own arguments follow */
+    if (!strncmp(c, "ucos.admin=", 11) && (c == cmdline || c[-1] == ' ')) vfs_admin = c[11] == '1';
+  }
   for (const char *c = cmdline; c && *c; c++) /* kernel command line: init=/path */
     if (!strncmp(c, "init=", 5) && (c == cmdline || c[-1] == ' ')) {
       u32 n = 0;
@@ -33,7 +41,8 @@ EXPORT(kmain) int kmain(u8 *initrd, u32 initrd_len, const char *cmdline) {
   fb_init();
   audio_init();
   int files = vfs_load_tar(initrd, initrd_len);
-  remote_init(); /* remote.c: files from /etc/remote-files, fetched on first open */
+  remote_init(); /* remote.c: files from /etc/remote-files, fetched on first open; before the store, which may hold the user's own file of that name */
+  store_apply(); /* file system: lay the persistent store over the image (kernel/store.c) */
   kprintf("[kernel] %s %s (wasm32), initrd %u KiB, %d files, up in %.2f ms\n", OS_NAME, OS_RELEASE,
           initrd_len >> 10, files, host_now() - t0);
   /* argv for init: its own name, then any words after " -- " on the command line */
