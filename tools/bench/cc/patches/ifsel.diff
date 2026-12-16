@@ -1,0 +1,42 @@
+cc: `if (c) v = e;` as a select            NEEDS select.diff applied first
+What: `if (c) v = e;` and `if (c) v = e1; else v = e2;`, with v in a wasm local and the values cheap and safe (same rule as
+select.diff), become `v = c ? e : v`, a select.
+Times: Node v26.13.1, 2026-11-26, load 1.9 to 2.9, best of 18 to 27 calls alternating with the unchanged cc inside one process (tools/bench/cc), given as time relative to the unchanged cc. Sizes: ten programs linked with ld (sh vi cc ld sed find diff grep ls sort), 625,049 bytes with the unchanged cc.
+Measured (select + this): no kernel differs from select alone beyond the noise (the kernels have one such statement).
+In real code: sh built with all the diffs has 139 selects. Size 624,331 bytes (-0.11%).
+Suites with this change alone: compiler suite 39 of 39 (bin/cc/tests/run.sh, with the three new tests), fuzz.sh and fuzznv.sh seeds 1 to 20 with 0 differences, and with ktest, libctest, sh, cat, echo, ls, wc, grep, sort built by it: ktest 109 checks 0 failed, libctest 290 checks 0 failed, sh-tests 238 passed 0 failed.
+
+--- a/bin/cc/gen.c
++++ b/bin/cc/gen.c
+@@ -1349,6 +1349,17 @@
+ static int uses_continue(Node *s);
+ static int simple_cond(Node *n);
+ 
++/* the assignment of `v = e;` (alone, or alone in braces) when v lives in a wasm local
++ * and e is cheap and safe to evaluate whether or not it is wanted */
++static Node *sel_assign(Node *s) {
++  while (s && s->kind == N_BLOCK && s->body && !s->body->next) s = s->body;
++  if (!s || s->kind != N_EXPR || s->lhs->kind != N_ASSIGN) return NULL;
++  Node *a = s->lhs;
++  int b = SPEC_BUDGET;
++  if (!is_reg(a->lhs) || is_memclass(a->ty) || (a->lhs->ty->qual & Q_VOLATILE)) return NULL;
++  return spec_ok(a->rhs, &b) ? a : NULL;
++}
++
+ static void gen_stmt(Node *s) {
+   if (!s) return;
+   tick();
+@@ -1389,6 +1400,13 @@
+       else gen_stmt(s->els);
+       return;
+     }
++    Node *sa = sel_assign(s->then), *sb = s->els ? sel_assign(s->els) : NULL;
++    if (sa && (s->els ? sb && sb->lhs->var == sa->lhs->var : 1)) {
++      /* if (c) v = e;  and  if (c) v = e1; else v = e2;  become v = c ? e : v, a select */
++      gen_select(s->cond, sa->rhs, sb ? sb->rhs : NULL, sa->lhs->var->local);
++      lset(sa->lhs->var->local);
++      return;
++    }
+     gen_cond(s->cond);
+     if_(0);
+     gen_stmt(s->then);

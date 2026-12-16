@@ -1,0 +1,613 @@
+cc: every + inline + copy4 (applies without conflict on top of every.diff; this is the whole thing against main)
+Times: Node v26.13.1, 2026-11-26, load 1.9 to 2.9, best of 18 to 27 calls alternating with the unchanged cc inside one process (tools/bench/cc), given as time relative to the unchanged cc. Sizes: ten programs linked with ld (sh vi cc ld sed find diff grep ls sort), 625,049 bytes with the unchanged cc.
+Measured: geometric mean 0.90 (clang -O2: 0.77); in Chromium 0.92. Chromium numbers: 3 runs of the program, 27 calls, load 2.87 to 2.99 at the start of each (it rose to 11.45 during the first). Size 629,181 bytes (+0.66%).
+Suites with this change alone: compiler suite 39 of 39 (bin/cc/tests/run.sh, with the three new tests), fuzz.sh and fuzznv.sh seeds 1 to 20 with 0 differences, and with ktest, libctest, sh, cat, echo, ls, wc, grep, sort built by it: ktest 109 checks 0 failed, libctest 290 checks 0 failed, sh-tests 238 passed 0 failed.
+
+--- a/bin/cc/gen.c
++++ b/bin/cc/gen.c
+@@ -51,15 +51,42 @@
+ }
+ static int widx(int w) { return w == WI32 ? 0 : w == WI64 ? 1 : w == WF32 ? 2 : 3; }
+ 
+-static void op(int b) { buf_byte(code, b); }
++/* ---- loads that are not repeated ----
++ * A value loaded through a pointer held in a wasm local (*p, p->f, p[constant]) is kept
++ * in a new local, and a later load of the same address and type reads that local, as
++ * long as nothing can have changed the memory or the pointer in between. The rules are
++ * kept blunt on purpose: any store, call or bulk memory instruction forgets everything;
++ * an assignment to p forgets what was loaded through p; what was loaded inside a block,
++ * an if arm or a loop is forgotten when it ends; a loop header forgets everything (the
++ * back edge arrives there); functions with goto are left alone. Pass 1 notes which
++ * loads were used again, so pass 2 keeps only those. */
++enum { LC_MAX = 8 };
++static struct { int base, tmp, depth, site; u32 off; u8 kind; } lc[LC_MAX];
++static int lc_n, lc_site, lc_on;
++static Buf lc_used;
++static void lc_drop(int i) { lc[i] = lc[--lc_n]; }
++static void lc_kill_base(int local) { for (int i = lc_n - 1; i >= 0; i--) if (lc[i].base == local) lc_drop(i); }
++static void lc_leave(int d) { for (int i = lc_n - 1; i >= 0; i--) if (lc[i].depth >= d) lc_drop(i); }
++
++static void op(int b) {
++  if (lc_n && ((b >= 0x36 && b <= 0x3e) || b == 0x10 || b == 0x11)) lc_n = 0; /* a store or a call */
++  buf_byte(code, b);
++}
+ static void uleb(u64 v) { buf_uleb(code, v); }
+ static void i32c(int32_t v) { op(0x41); buf_sleb(code, v); }
+ static void i64c(i64 v) { op(0x42); buf_sleb(code, v); }
+ static void f32c(float f) { u32 b; memcpy(&b, &f, 4); op(0x43); buf_u32(code, b); }
+ static void f64c(double d) { u64 b; memcpy(&b, &d, 8); op(0x44); buf_u32(code, (u32)b); buf_u32(code, (u32)(b >> 32)); }
+-static void lget(int i) { op(0x20); uleb(i); }
+-static void lset(int i) { op(0x21); uleb(i); }
+-static void ltee(int i) { op(0x22); uleb(i); }
++/* `local.set i` directly followed by `local.get i` is written as `local.tee i`: the
++ * same thing, two bytes shorter. tee_end is where the last local.set ended, -1 when
++ * the code buffer changed since. */
++static int tee_end = -1, tee_pos, tee_idx;
++static void lget(int i) {
++  if (code->len == tee_end && i == tee_idx) { code->p[tee_pos] = 0x22; tee_end = -1; return; }
++  op(0x20); uleb(i);
++}
++static void lset(int i) { lc_kill_base(i); tee_pos = code->len; op(0x21); uleb(i); tee_end = code->len; tee_idx = i; }
++static void ltee(int i) { lc_kill_base(i); op(0x22); uleb(i); }
+ static void drop(void) { op(0x1a); }
+ 
+ static void reloc(int type, Sym *s, i64 addend) {
+@@ -83,8 +110,8 @@
+   buf_uleb5(code, 0);
+   has_calls = 1;
+ }
+-static void mem_copy(void) { op(0xfc); uleb(10); op(0); op(0); }
+-static void mem_fill(void) { op(0xfc); uleb(11); op(0); }
++static void mem_copy(void) { lc_n = 0; op(0xfc); uleb(10); op(0); op(0); }
++static void mem_fill(void) { lc_n = 0; op(0xfc); uleb(11); op(0); }
+ 
+ static int new_local(int w) {
+   buf_byte(&ltypes, w);
+@@ -104,10 +131,10 @@
+ }
+ 
+ static void block(int bt) { op(0x02); op(bt ? bt : 0x40); depth++; }
+-static void loop(int bt) { op(0x03); op(bt ? bt : 0x40); depth++; }
++static void loop(int bt) { lc_n = 0; op(0x03); op(bt ? bt : 0x40); depth++; }
+ static void if_(int bt) { op(0x04); op(bt ? bt : 0x40); depth++; }
+-static void else_(void) { op(0x05); }
+-static void end(void) { op(0x0b); depth--; }
++static void else_(void) { lc_leave(depth); op(0x05); }
++static void end(void) { lc_leave(depth); op(0x0b); depth--; }
+ static void br(int blk) { op(0x0c); uleb(depth - blk); }
+ static void br_if(int blk) { op(0x0d); uleb(depth - blk); }
+ 
+@@ -347,6 +374,46 @@
+   if (off) { i32c((int32_t)off); op(0x6a); }
+ }
+ 
++/* The wasm local and constant offset that n's address is made of, or -1 when the
++ * address is anything else. Mirrors gen_addr_off. */
++static int lc_addr(Node *n, u32 *off) {
++  if (n->ty->qual & Q_VOLATILE) return -1;
++  if (n->kind == N_MEMBER && !n->mem->bitwidth && (n->lhs->kind == N_DEREF || n->lhs->kind == N_MEMBER || n->lhs->kind == N_VAR)) {
++    int l = lc_addr(n->lhs, off);
++    if (l >= 0) *off += n->mem->offset;
++    return l;
++  }
++  if (n->kind == N_VAR) { *off = 0; return n->var->is_local && n->var->in_mem == 2 ? n->var->local : -1; }
++  if (n->kind != N_DEREF) return -1;
++  Node *p = n->lhs;
++  *off = 0;
++  if (p->kind == N_ADD && p->rhs->kind == N_NUM && p->rhs->ival >= 0 && p->rhs->ival < 0x40000000) { *off = (u32)p->rhs->ival; p = p->lhs; }
++  while (p->kind == N_CAST && is_ptr(p->ty) && is_ptr(p->lhs->ty)) p = p->lhs;
++  return is_reg(p) ? p->var->local : -1;
++}
++/* Load n as type t. */
++static void gen_load(Node *n, Type *t) {
++  u32 off;
++  int base = lc_on ? lc_addr(n, &off) : -1;
++  if (base < 0) { gen_addr_off(n, &off); load(t, off); return; }
++  int site = lc_site++;
++  if (pass == 1) buf_byte(&lc_used, 0);
++  for (int i = 0; i < lc_n; i++)
++    if (lc[i].base == base && lc[i].off == off && lc[i].kind == t->kind) {
++      if (pass == 1) lc_used.p[lc[i].site] = 1;
++      lget(lc[i].tmp);
++      return;
++    }
++  lget(base);
++  load(t, off);
++  if (pass == 2 && (site >= lc_used.len || !lc_used.p[site])) return;
++  if (lc_n == LC_MAX) lc_drop(0);
++  int tmp = new_local(wt(t));
++  ltee(tmp);
++  lc[lc_n].base = base; lc[lc_n].off = off; lc[lc_n].kind = t->kind; lc[lc_n].tmp = tmp; lc[lc_n].depth = depth; lc[lc_n].site = site;
++  lc_n++;
++}
++
+ static int bit_unsigned(Member *m) { return m->ty->is_unsigned || m->ty->kind == TY_BOOL; }
+ 
+ /* container value on the stack -> field value as an int of the member's type */
+@@ -395,9 +462,12 @@
+ }
+ 
+ /* stack: dst, src. Small copies become loads and stores: memory.copy is a call into
+- * the engine's runtime in V8, slow for a few bytes. */
++ * the engine's runtime in V8, slow for a few bytes. unit is the widest load to use: a
++ * struct of ints copied 8 bytes at a time reads two fields that were just stored
++ * separately, which a processor cannot forward from its store buffer. */
++static int copy_unit = 8;
+ static void gen_copy(int size) {
+-  if (size > 32 || size <= 0) {
++  if (size > 64 || size <= 0) {
+     i32c(size);
+     mem_copy();
+     return;
+@@ -407,7 +477,7 @@
+   lset(d);
+   int off = 0;
+   while (off < size) {
+-    int n = size - off >= 8 ? 8 : size - off >= 4 ? 4 : size - off >= 2 ? 2 : 1;
++    int n = size - off >= 8 && copy_unit >= 8 ? 8 : size - off >= 4 ? 4 : size - off >= 2 ? 2 : 1;
+     lget(d);
+     lget(s);
+     switch (n) {
+@@ -422,6 +492,23 @@
+   tmp_put(WI32, d);
+ }
+ 
++/* stack: dst. Fill size bytes with the byte c using plain stores, for the same reason. */
++enum { FILL_MAX = 64 };
++static void gen_fill(int size, int c) {
++  int d = tmp_get(WI32);
++  u64 pat = (u64)(c & 255) * 0x0101010101010101ull;
++  lset(d);
++  for (int off = 0; off < size;) {
++    int n = size - off >= 8 ? 8 : size - off >= 4 ? 4 : size - off >= 2 ? 2 : 1;
++    lget(d);
++    if (n == 8) { i64c((i64)pat); op(0x37); }
++    else { i32c((int32_t)(u32)(n == 4 ? pat : n == 2 ? pat & 0xffff : pat & 0xff)); op(n == 4 ? 0x36 : n == 2 ? 0x3b : 0x3a); }
++    memarg(0, off);
++    off += n;
++  }
++  tmp_put(WI32, d);
++}
++
+ static void gen_assign(Node *n, int want) {
+   Node *l = n->lhs;
+   Type *ty = n->ty;
+@@ -430,7 +517,9 @@
+     gen_addr(l);
+     if (want) ltee(t);
+     gen_expr(n->rhs);
++    copy_unit = ty->align < 8 ? 4 : 8;
+     gen_copy(ty->size);
++    copy_unit = 8;
+     if (want) lget(t);
+     tmp_put(WI32, t);
+     return;
+@@ -706,6 +795,83 @@
+   if (!is_bool_valued(n) || wt(n->ty) != WI32) { i32c(0); op(0x47); }
+ }
+ 
++/* ---- expressions that may be evaluated when C would not evaluate them ----
++ * spec_ok: n has no side effect, cannot trap and is small. That is: constants,
++ * variables that are not volatile (wasm locals, and named objects in the frame or in
++ * static data, whose address is always valid), fields of those, addresses of those,
++ * and arithmetic on all of it. Refused: integer divide and remainder (they trap on
++ * zero), a load through a pointer (it may be out of bounds), calls, assignments,
++ * long double (helper calls). *budget counts the nodes down. */
++enum { SPEC_BUDGET = 8 };
++static int named_object(Node *n) {
++  for (;; n = n->lhs) {
++    if (n->ty->qual & Q_VOLATILE) return 0;
++    if (n->kind != N_MEMBER || n->mem->bitwidth) break;
++  }
++  return n->kind == N_VAR && !n->var->is_tls && !(n->var->is_local && n->var->in_mem == 2);
++}
++static int spec_ok(Node *n, int *budget) {
++  Type *t = n->ty;
++  if (--*budget < 0 || t->kind == TY_LDOUBLE || t->kind == TY_VOID || is_aggr(t)) return 0;
++  switch (n->kind) {
++  case N_NUM: case N_FNUM: return 1;
++  case N_VAR: case N_MEMBER: return t->kind != TY_FUNC && t->kind != TY_ARRAY && named_object(n);
++  case N_ADDR: return n->lhs->kind == N_VAR && !n->lhs->var->is_tls;
++  case N_CAST: case N_NEG: case N_BNOT: case N_NOT: return spec_ok(n->lhs, budget);
++  case N_DIV: case N_MOD:
++    if (!is_flonum(n->lhs->ty)) return 0;
++    /* fall through */
++  case N_ADD: case N_SUB: case N_MUL: case N_SHL: case N_SHR: case N_BAND: case N_BOR: case N_BXOR:
++  case N_EQ: case N_NE: case N_LT: case N_LE: case N_LAND: case N_LOR:
++    return spec_ok(n->lhs, budget) && spec_ok(n->rhs, budget);
++  case N_COND: return spec_ok(n->cond, budget) && spec_ok(n->then, budget) && spec_ok(n->els, budget);
++  }
++  return 0;
++}
++/* then, else, condition, select. The condition is evaluated first when it could change
++ * what the arms read (C evaluates it first); otherwise in place, which is shorter. */
++static void gen_select(Node *cond, Node *a, Node *b, int b_local) {
++  int big = 64, c = -1;
++  if (!spec_ok(cond, &big)) { c = tmp_get(WI32); gen_cond(cond); lset(c); }
++  gen_expr(a);
++  if (b) gen_expr(b); else lget(b_local);
++  if (c >= 0) { lget(c); tmp_put(WI32, c); } else gen_cond(cond);
++  op(0x1b);
++}
++
++/* ---- conditions as control flow ----
++ * gen_jump branches to block blk when n is true (when = 1) or false (when = 0) and
++ * falls through otherwise. && || and ! become branches: no 0 or 1 is made and then
++ * tested again. A small && or || whose sides are all safe to evaluate stays one
++ * value (and, or) and one branch. has_logic says whether a condition has && || at the top. */
++static int has_logic(Node *n) {
++  while (n->kind == N_NOT || (n->kind == N_CAST && n->ty->kind == TY_BOOL)) n = n->lhs;
++  return n->kind == N_LAND || n->kind == N_LOR;
++}
++static void gen_jump(Node *n, int blk, int when) {
++  while (n->kind == N_NOT || (n->kind == N_CAST && n->ty->kind == TY_BOOL)) {
++    if (n->kind == N_NOT) when = !when;
++    n = n->lhs;
++  }
++  int budget = 2 * SPEC_BUDGET;
++  if ((n->kind == N_LAND || n->kind == N_LOR) && !spec_ok(n, &budget)) {
++    if ((n->kind == N_LAND) != when) {
++      /* a false side of && or a true side of || decides alone */
++      gen_jump(n->lhs, blk, when);
++      gen_jump(n->rhs, blk, when);
++    } else {
++      /* both sides are needed: the left one can only skip the right one */
++      block(0);
++      int skip = depth;
++      gen_jump(n->lhs, skip, !when);
++      gen_jump(n->rhs, blk, when);
++      end();
++    }
++    return;
++  }
++  if (when) gen_cond(n); else gen_cond_not(n);
++  br_if(blk);
++}
+ 
+ /* Arguments in the order the wasm signature wants them. */
+ static void gen_arg(Node *a, Type *t) {
+@@ -724,8 +890,69 @@
+   gen_expr(a);
+ }
+ 
++/* ---- small functions expanded where they are called ----
++ * Only the simplest kind: a static function whose whole body is `return E;`, with
++ * scalar parameters whose address is not taken, not variadic, not marked noinline.
++ * The arguments go into fresh wasm locals, the callee's parameters are pointed at those
++ * locals while E is generated here, and put back after. A function that is expanded
++ * at every call is never referenced, so it is not emitted at all. */
++enum { INLINE_NODES = 48, INLINE_PARAMS = 8, INLINE_DEPTH = 3 };
++static int inline_depth;
++static int expr_size(Node *n, int max) {
++  if (!n) return 0;
++  if (n->kind == N_STMTEXPR || n->kind == N_INITVAR || n->kind == N_VLASIZE || n->kind == N_VAARG) return max + 1;
++  if (n->kind == N_BUILTIN && (n->bid <= BI_ALLOCA || n->bid == BI_FRAME_ADDRESS) && n->bid != BI_UNREACHABLE && n->bid != BI_TRAP) return max + 1;
++  int s = 1 + expr_size(n->lhs, max);
++  if (s <= max) s += expr_size(n->rhs, max);
++  if (s <= max) s += expr_size(n->cond, max);
++  if (s <= max) s += expr_size(n->then, max);
++  if (s <= max) s += expr_size(n->els, max);
++  for (int i = 0; i < n->nargs && s <= max; i++) s += expr_size(n->args[i], max);
++  return s;
++}
++/* the E of `return E;` when the call n to f can be expanded in place, else NULL */
++static Node *inline_expr(Var *f, Node *n) {
++  Type *ft = f->ty, *rt = ft->base;
++  if (!f->is_def || !f->is_static || f->no_inline || f == fn || inline_depth >= INLINE_DEPTH) return NULL;
++  if (!ft->proto || !n->fty->proto || ft->variadic || n->nargs != ft->nparams || ft->nparams > INLINE_PARAMS || !same_type(n->fty, ft)) return NULL;
++  if (f->has_goto || f->has_vla || f->uses_va || f->locals.len != f->params.len) return NULL;
++  if (rt->kind == TY_VOID || is_memclass(rt)) return NULL;
++  for (int i = 0; i < f->params.len; i++) {
++    Var *p = f->params.p[i];
++    if (p->addr_taken || is_memclass(p->ty) || p->align > p->ty->align || (p->ty->qual & Q_VOLATILE)) return NULL;
++  }
++  Node *s = f->body;
++  while (s && s->kind == N_BLOCK && s->body && !s->body->next) s = s->body;
++  if (!s || s->kind != N_RETURN || !s->lhs) return NULL;
++  return expr_size(s->lhs, INLINE_NODES) <= INLINE_NODES ? s->lhs : NULL;
++}
++static void gen_inline(Var *f, Node *n, Node *e, int want) {
++  int np = f->params.len, tmp[INLINE_PARAMS], mem[INLINE_PARAMS], loc[INLINE_PARAMS];
++  for (int i = 0; i < np; i++) {
++    tmp[i] = new_local(wt(((Var *)f->params.p[i])->ty));
++    gen_expr(n->args[i]);
++    lset(tmp[i]);
++  }
++  for (int i = 0; i < np; i++) {
++    Var *p = f->params.p[i];
++    mem[i] = p->in_mem; loc[i] = p->local;
++    p->in_mem = 0; p->local = tmp[i];
++  }
++  inline_depth++;
++  if (want) gen_expr(e); else gen_void(e);
++  inline_depth--;
++  for (int i = 0; i < np; i++) {
++    Var *p = f->params.p[i];
++    p->in_mem = mem[i]; p->local = loc[i];
++  }
++}
++
+ static void gen_call(Node *n, int want) {
+   Type *fty = n->fty, *ret = fty->base;
++  if (n->lhs->kind == N_VAR && n->lhs->ty->kind == TY_FUNC) {
++    Node *e = inline_expr(n->lhs->var, n);
++    if (e) { gen_inline(n->lhs->var, n, e, want); return; }
++  }
+   if (n->lhs->kind == N_VAR && n->lhs->ty->kind == TY_FUNC && !n->lhs->var->is_def && !n->lhs->var->is_static &&
+       fty->proto && fty->nparams == 3 && n->nargs == 3 && is_ptr(ret)) {
+     const char *nm = n->lhs->var->name->name;
+@@ -734,6 +961,12 @@
+       int t = tmp_get(WI32);
+       gen_expr(n->args[0]);
+       if (want) ltee(t);
++      if (k == 3 && n->args[1]->kind == N_NUM && n->args[2]->kind == N_NUM && n->args[2]->ival <= FILL_MAX && n->args[2]->ival > 0) {
++        gen_fill((int)n->args[2]->ival, (int)n->args[1]->ival);
++        if (want) lget(t);
++        tmp_put(WI32, t);
++        return;
++      }
+       gen_expr(n->args[1]);
+       if (k != 3 && n->args[2]->kind == N_NUM && n->args[2]->ival <= 32 && n->args[2]->ival > 0) gen_copy((int)n->args[2]->ival);
+       else { gen_expr(n->args[2]); if (k == 3) mem_fill(); else mem_copy(); }
+@@ -1046,9 +1279,7 @@
+     if (is_reg(n)) { lget(n->var->local); break; }
+     if (n->kind == N_MEMBER && n->mem->bitwidth) { gen_bf_load(n); break; }
+     if (is_memclass(n->ty)) { gen_addr(n); break; }
+-    u32 off;
+-    gen_addr_off(n, &off);
+-    load(n->ty, off);
++    gen_load(n, n->ty);
+     break;
+   }
+   case N_INITVAR:
+@@ -1062,9 +1293,7 @@
+     if (is_integer(n->ty) && is_integer(n->lhs->ty) && n->lhs->ty->size < 4 && n->ty->size == n->lhs->ty->size &&
+         n->ty->kind != TY_BOOL && n->lhs->ty->kind != TY_BOOL &&
+         (n->lhs->kind == N_DEREF || (n->lhs->kind == N_VAR && !is_reg(n->lhs)) || (n->lhs->kind == N_MEMBER && !n->lhs->mem->bitwidth))) {
+-      u32 off;
+-      gen_addr_off(n->lhs, &off);
+-      load(n->ty, off);
++      gen_load(n->lhs, n->ty);
+       break;
+     }
+     gen_expr(n->lhs);
+@@ -1077,8 +1306,22 @@
+   case N_COMMA: gen_void(n->lhs); gen_expr(n->rhs); break;
+   case N_CALL: gen_call(n, 1); break;
+   case N_COND: {
+-    gen_cond(n->cond);
+     int w = is_memclass(n->ty) ? WI32 : wt(n->ty);
++    int b1 = SPEC_BUDGET, b2 = SPEC_BUDGET;
++    if (w && spec_ok(n->then, &b1) && spec_ok(n->els, &b2)) { gen_select(n->cond, n->then, n->els, 0); break; }
++    if (has_logic(n->cond)) {
++      block(w);
++      int out = depth;
++      block(0);
++      gen_jump(n->cond, depth, 0);
++      if (w) gen_expr(n->then); else gen_void(n->then);
++      br(out);
++      end();
++      if (w) gen_expr(n->els); else gen_void(n->els);
++      end();
++      break;
++    }
++    gen_cond(n->cond);
+     if_(w);
+     if (w) gen_expr(n->then); else gen_void(n->then);
+     else_();
+@@ -1086,7 +1329,17 @@
+     end();
+     break;
+   }
+-  case N_LAND: case N_LOR:
++  case N_LAND: case N_LOR: {
++    int b = SPEC_BUDGET;
++    if (spec_ok(n->rhs, &b)) {
++      /* the right side is cheap and safe to evaluate in any case: and, or, no branch */
++      if (n->kind == N_LAND) { gen_bool(n->lhs); gen_bool(n->rhs); op(0x71); break; }
++      gen_cond(n->lhs);
++      gen_cond(n->rhs);
++      op(0x72);
++      if ((wt(n->lhs->ty) == WI32 && !is_bool_valued(n->lhs)) || (wt(n->rhs->ty) == WI32 && !is_bool_valued(n->rhs))) { i32c(0); op(0x47); }
++      break;
++    }
+     gen_cond(n->lhs);
+     if (n->kind == N_LOR) op(0x45);
+     if_(WI32);
+@@ -1094,6 +1347,7 @@
+     else { gen_bool(n->rhs); else_(); i32c(1); }
+     end();
+     break;
++  }
+   case N_NOT:
+     gen_cond(n->lhs);
+     op(0x45);
+@@ -1165,6 +1419,18 @@
+   case N_NUM: case N_FNUM: return;
+   case N_VAR: if (!(n->ty->qual & Q_VOLATILE)) return; break;
+   case N_COND:
++    if (has_logic(n->cond)) {
++      block(0);
++      int out = depth;
++      block(0);
++      gen_jump(n->cond, depth, 0);
++      gen_void(n->then);
++      br(out);
++      end();
++      gen_void(n->els);
++      end();
++      return;
++    }
+     gen_cond(n->cond);
+     if_(0);
+     gen_void(n->then);
+@@ -1173,6 +1439,13 @@
+     end();
+     return;
+   case N_LAND: case N_LOR:
++    if (has_logic(n->lhs)) {
++      block(0);
++      gen_jump(n->lhs, depth, n->kind == N_LOR);
++      gen_void(n->rhs);
++      end();
++      return;
++    }
+     gen_cond(n->lhs);
+     if (n->kind == N_LOR) op(0x45);
+     if_(0);
+@@ -1274,9 +1547,8 @@
+   if (!init_is_full(in)) {
+     var_base(v);
+     if (var_off(v)) { i32c(var_off(v)); op(0x6a); }
+-    i32c(0);
+-    i32c(v->ty->size);
+-    mem_fill();
++    if (v->ty->size <= FILL_MAX) gen_fill(v->ty->size, 0);
++    else { i32c(0); i32c(v->ty->size); mem_fill(); }
+   }
+   init_leaves(v, in, 0);
+ }
+@@ -1303,6 +1575,17 @@
+ static int uses_continue(Node *s);
+ static int simple_cond(Node *n);
+ 
++/* the assignment of `v = e;` (alone, or alone in braces) when v lives in a wasm local
++ * and e is cheap and safe to evaluate whether or not it is wanted */
++static Node *sel_assign(Node *s) {
++  while (s && s->kind == N_BLOCK && s->body && !s->body->next) s = s->body;
++  if (!s || s->kind != N_EXPR || s->lhs->kind != N_ASSIGN) return NULL;
++  Node *a = s->lhs;
++  int b = SPEC_BUDGET;
++  if (!is_reg(a->lhs) || is_memclass(a->ty) || (a->lhs->ty->qual & Q_VOLATILE)) return NULL;
++  return spec_ok(a->rhs, &b) ? a : NULL;
++}
++
+ static void gen_stmt(Node *s) {
+   if (!s) return;
+   tick();
+@@ -1343,6 +1626,30 @@
+       else gen_stmt(s->els);
+       return;
+     }
++    Node *sa = sel_assign(s->then), *sb = s->els ? sel_assign(s->els) : NULL;
++    if (sa && (s->els ? sb && sb->lhs->var == sa->lhs->var : 1)) {
++      /* if (c) v = e;  and  if (c) v = e1; else v = e2;  become v = c ? e : v, a select */
++      gen_select(s->cond, sa->rhs, sb ? sb->rhs : NULL, sa->lhs->var->local);
++      lset(sa->lhs->var->local);
++      return;
++    }
++    if (has_logic(s->cond)) {
++      block(0);
++      int out = depth;
++      if (s->els) {
++        block(0);
++        gen_jump(s->cond, depth, 0);
++        gen_stmt(s->then);
++        br(out);
++        end();
++        gen_stmt(s->els);
++      } else {
++        gen_jump(s->cond, out, 0);
++        gen_stmt(s->then);
++      }
++      end();
++      return;
++    }
+     gen_cond(s->cond);
+     if_(0);
+     gen_stmt(s->then);
+@@ -1376,10 +1683,7 @@
+     }
+     loop(0);
+     cont_blk = depth; cont_st = -1;
+-    if (!forever) {
+-      gen_cond_not(s->cond);
+-      br_if(brk_blk);
+-    }
++    if (!forever) gen_jump(s->cond, brk_blk, 0);
+     gen_stmt(s->body);
+     br(cont_blk);
+     end();
+@@ -1399,7 +1703,7 @@
+     end();
+     scratch = 0;
+     if (s->cond->kind == N_NUM) { if (s->cond->ival) br(top); }
+-    else { gen_cond(s->cond); br_if(top); }
++    else gen_jump(s->cond, top, 1);
+     end();
+     end();
+     brk_blk = sb; brk_st = ss; cont_blk = cb; cont_st = cs;
+@@ -1418,10 +1722,7 @@
+     loop(0);
+     int top = depth;
+     scratch = 0;
+-    if (has_cond && !rotate) {
+-      gen_cond_not(s->cond);
+-      br_if(brk_blk);
+-    }
++    if (has_cond && !rotate) gen_jump(s->cond, brk_blk, 0);
+     if (has_cont) block(0);
+     cont_blk = depth; cont_st = -1;
+     gen_stmt(s->body);
+@@ -1829,6 +2130,7 @@
+   r.cap = 0;
+   code = &b;
+   relocs = &r;
++  tee_end = -1;
+   depth = 0;
+   ltypes.len = 0;
+   for (int i = 0; i < 4; i++) freetmp[i].len = 0;
+@@ -1839,6 +2141,8 @@
+   expr_depth = 0;
+   cur_state = -1;
+   brk_blk = brk_st = cont_blk = cont_st = -1;
++  lc_n = lc_site = 0;
++  if (pass == 1) lc_used.len = 0;
+   assign_frame();
+   /* wasm parameters */
+   Type *fty = f->ty;
+@@ -1871,6 +2175,7 @@
+   }
+   /* body */
+   int flat = mark(f->body);
++  lc_on = !flat;
+   if (flat) {
+     st_local = new_local(WI32);
+     nstates = pass == 2 ? p1_nstates : 1;
+@@ -1932,6 +2237,7 @@
+   Vec prorel = {0};
+   code = &pro;
+   relocs = &prorel;
++  tee_end = -1;
+   if (p1_need_fp) {
+     gget_sp();
+     if (f->has_vla) { ltee(sp_local); }
+@@ -2005,6 +2311,7 @@
+   buf_uleb(&out, 0);
+   code = &out;
+   relocs = &s->relocs;
++  tee_end = -1;
+   call_sym(sym_func(orig));
+   buf_byte(&out, 0x0b);
+   s->code = out;
+--- a/bin/cc/parse.c
++++ b/bin/cc/parse.c
+@@ -2606,6 +2606,7 @@
+   if (a->weak) v->weak = 1;
+   if (a->noreturn || ds->noreturn) v->noreturn = 1;
+   if (a->used) v->used_attr = 1;
++  if (a->noinline) v->no_inline = 1;
+   if (a->imp_mod) v->import_module = a->imp_mod;
+   if (a->imp_name) v->import_name = a->imp_name;
+   if (a->exp_name) v->export_name = a->exp_name;
+--- a/bin/cc/cc.h
++++ b/bin/cc/cc.h
+@@ -236,7 +236,7 @@
+   Type *ty;
+   Tok *tok;
+   int is_local, is_param, is_static, is_extern, is_def, is_tentative, is_inline, is_func;
+-  int addr_taken, referenced, emitted, noreturn, weak, is_tls, used_attr, has_extern_decl;
++  int addr_taken, referenced, emitted, noreturn, weak, is_tls, used_attr, has_extern_decl, no_inline;
+   int align;
+   /* code generation */
+   int in_mem, local, frame_off, param_idx;

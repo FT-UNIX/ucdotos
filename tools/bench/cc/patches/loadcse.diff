@@ -1,0 +1,161 @@
+cc: a value loaded through a pointer in a local is not loaded again     MEASURED: NO GAIN, kept for the record
+Against bin/cc at main 980c1d3. Independent of the other diffs.
+What: *p, p->f, p[constant] with p in a wasm local are kept in a new local and reused until a store, a call, an assignment to p,
+the end of the block or a loop header. Pass 1 notes which loads are reused.
+Times: Node v26.13.1, 2026-11-26, load 1.9 to 2.9, best of 18 to 27 calls alternating with the unchanged cc inside one process (tools/bench/cc), given as time relative to the unchanged cc. Sizes: ten programs linked with ld (sh vi cc ld sed find diff grep ls sort), 625,049 bytes with the unchanged cc.
+Measured: no kernel faster beyond the noise (0.97 to 1.07), also not the tokenizer, where the same byte is read up to 8 times.
+The same rewrite done by hand in the source (-DPROOF) gave 0.95 on token. sh: 100 loads fewer of 2,380. Size 624,257 bytes (-0.13%).
+Suites with this change alone: compiler suite 39 of 39 (bin/cc/tests/run.sh, with the three new tests), fuzz.sh and fuzznv.sh seeds 1 to 20 with 0 differences, and with ktest, libctest, sh, cat, echo, ls, wc, grep, sort built by it: ktest 109 checks 0 failed, libctest 290 checks 0 failed, sh-tests 238 passed 0 failed.
+
+--- a/bin/cc/gen.c
++++ b/bin/cc/gen.c
+@@ -51,15 +51,35 @@
+ }
+ static int widx(int w) { return w == WI32 ? 0 : w == WI64 ? 1 : w == WF32 ? 2 : 3; }
+ 
+-static void op(int b) { buf_byte(code, b); }
++/* ---- loads that are not repeated ----
++ * A value loaded through a pointer held in a wasm local (*p, p->f, p[constant]) is kept
++ * in a new local, and a later load of the same address and type reads that local, as
++ * long as nothing can have changed the memory or the pointer in between. The rules are
++ * kept blunt on purpose: any store, call or bulk memory instruction forgets everything;
++ * an assignment to p forgets what was loaded through p; what was loaded inside a block,
++ * an if arm or a loop is forgotten when it ends; a loop header forgets everything (the
++ * back edge arrives there); functions with goto are left alone. Pass 1 notes which
++ * loads were used again, so pass 2 keeps only those. */
++enum { LC_MAX = 8 };
++static struct { int base, tmp, depth, site; u32 off; u8 kind; } lc[LC_MAX];
++static int lc_n, lc_site, lc_on;
++static Buf lc_used;
++static void lc_drop(int i) { lc[i] = lc[--lc_n]; }
++static void lc_kill_base(int local) { for (int i = lc_n - 1; i >= 0; i--) if (lc[i].base == local) lc_drop(i); }
++static void lc_leave(int d) { for (int i = lc_n - 1; i >= 0; i--) if (lc[i].depth >= d) lc_drop(i); }
++
++static void op(int b) {
++  if (lc_n && ((b >= 0x36 && b <= 0x3e) || b == 0x10 || b == 0x11)) lc_n = 0; /* a store or a call */
++  buf_byte(code, b);
++}
+ static void uleb(u64 v) { buf_uleb(code, v); }
+ static void i32c(int32_t v) { op(0x41); buf_sleb(code, v); }
+ static void i64c(i64 v) { op(0x42); buf_sleb(code, v); }
+ static void f32c(float f) { u32 b; memcpy(&b, &f, 4); op(0x43); buf_u32(code, b); }
+ static void f64c(double d) { u64 b; memcpy(&b, &d, 8); op(0x44); buf_u32(code, (u32)b); buf_u32(code, (u32)(b >> 32)); }
+ static void lget(int i) { op(0x20); uleb(i); }
+-static void lset(int i) { op(0x21); uleb(i); }
+-static void ltee(int i) { op(0x22); uleb(i); }
++static void lset(int i) { lc_kill_base(i); op(0x21); uleb(i); }
++static void ltee(int i) { lc_kill_base(i); op(0x22); uleb(i); }
+ static void drop(void) { op(0x1a); }
+ 
+ static void reloc(int type, Sym *s, i64 addend) {
+@@ -83,8 +103,8 @@
+   buf_uleb5(code, 0);
+   has_calls = 1;
+ }
+-static void mem_copy(void) { op(0xfc); uleb(10); op(0); op(0); }
+-static void mem_fill(void) { op(0xfc); uleb(11); op(0); }
++static void mem_copy(void) { lc_n = 0; op(0xfc); uleb(10); op(0); op(0); }
++static void mem_fill(void) { lc_n = 0; op(0xfc); uleb(11); op(0); }
+ 
+ static int new_local(int w) {
+   buf_byte(&ltypes, w);
+@@ -104,10 +124,10 @@
+ }
+ 
+ static void block(int bt) { op(0x02); op(bt ? bt : 0x40); depth++; }
+-static void loop(int bt) { op(0x03); op(bt ? bt : 0x40); depth++; }
++static void loop(int bt) { lc_n = 0; op(0x03); op(bt ? bt : 0x40); depth++; }
+ static void if_(int bt) { op(0x04); op(bt ? bt : 0x40); depth++; }
+-static void else_(void) { op(0x05); }
+-static void end(void) { op(0x0b); depth--; }
++static void else_(void) { lc_leave(depth); op(0x05); }
++static void end(void) { lc_leave(depth); op(0x0b); depth--; }
+ static void br(int blk) { op(0x0c); uleb(depth - blk); }
+ static void br_if(int blk) { op(0x0d); uleb(depth - blk); }
+ 
+@@ -347,6 +367,46 @@
+   if (off) { i32c((int32_t)off); op(0x6a); }
+ }
+ 
++/* The wasm local and constant offset that n's address is made of, or -1 when the
++ * address is anything else. Mirrors gen_addr_off. */
++static int lc_addr(Node *n, u32 *off) {
++  if (n->ty->qual & Q_VOLATILE) return -1;
++  if (n->kind == N_MEMBER && !n->mem->bitwidth && (n->lhs->kind == N_DEREF || n->lhs->kind == N_MEMBER || n->lhs->kind == N_VAR)) {
++    int l = lc_addr(n->lhs, off);
++    if (l >= 0) *off += n->mem->offset;
++    return l;
++  }
++  if (n->kind == N_VAR) { *off = 0; return n->var->is_local && n->var->in_mem == 2 ? n->var->local : -1; }
++  if (n->kind != N_DEREF) return -1;
++  Node *p = n->lhs;
++  *off = 0;
++  if (p->kind == N_ADD && p->rhs->kind == N_NUM && p->rhs->ival >= 0 && p->rhs->ival < 0x40000000) { *off = (u32)p->rhs->ival; p = p->lhs; }
++  while (p->kind == N_CAST && is_ptr(p->ty) && is_ptr(p->lhs->ty)) p = p->lhs;
++  return is_reg(p) ? p->var->local : -1;
++}
++/* Load n as type t. */
++static void gen_load(Node *n, Type *t) {
++  u32 off;
++  int base = lc_on ? lc_addr(n, &off) : -1;
++  if (base < 0) { gen_addr_off(n, &off); load(t, off); return; }
++  int site = lc_site++;
++  if (pass == 1) buf_byte(&lc_used, 0);
++  for (int i = 0; i < lc_n; i++)
++    if (lc[i].base == base && lc[i].off == off && lc[i].kind == t->kind) {
++      if (pass == 1) lc_used.p[lc[i].site] = 1;
++      lget(lc[i].tmp);
++      return;
++    }
++  lget(base);
++  load(t, off);
++  if (pass == 2 && (site >= lc_used.len || !lc_used.p[site])) return;
++  if (lc_n == LC_MAX) lc_drop(0);
++  int tmp = new_local(wt(t));
++  ltee(tmp);
++  lc[lc_n].base = base; lc[lc_n].off = off; lc[lc_n].kind = t->kind; lc[lc_n].tmp = tmp; lc[lc_n].depth = depth; lc[lc_n].site = site;
++  lc_n++;
++}
++
+ static int bit_unsigned(Member *m) { return m->ty->is_unsigned || m->ty->kind == TY_BOOL; }
+ 
+ /* container value on the stack -> field value as an int of the member's type */
+@@ -1046,9 +1106,7 @@
+     if (is_reg(n)) { lget(n->var->local); break; }
+     if (n->kind == N_MEMBER && n->mem->bitwidth) { gen_bf_load(n); break; }
+     if (is_memclass(n->ty)) { gen_addr(n); break; }
+-    u32 off;
+-    gen_addr_off(n, &off);
+-    load(n->ty, off);
++    gen_load(n, n->ty);
+     break;
+   }
+   case N_INITVAR:
+@@ -1062,9 +1120,7 @@
+     if (is_integer(n->ty) && is_integer(n->lhs->ty) && n->lhs->ty->size < 4 && n->ty->size == n->lhs->ty->size &&
+         n->ty->kind != TY_BOOL && n->lhs->ty->kind != TY_BOOL &&
+         (n->lhs->kind == N_DEREF || (n->lhs->kind == N_VAR && !is_reg(n->lhs)) || (n->lhs->kind == N_MEMBER && !n->lhs->mem->bitwidth))) {
+-      u32 off;
+-      gen_addr_off(n->lhs, &off);
+-      load(n->ty, off);
++      gen_load(n->lhs, n->ty);
+       break;
+     }
+     gen_expr(n->lhs);
+@@ -1839,6 +1895,8 @@
+   expr_depth = 0;
+   cur_state = -1;
+   brk_blk = brk_st = cont_blk = cont_st = -1;
++  lc_n = lc_site = 0;
++  if (pass == 1) lc_used.len = 0;
+   assign_frame();
+   /* wasm parameters */
+   Type *fty = f->ty;
+@@ -1871,6 +1929,7 @@
+   }
+   /* body */
+   int flat = mark(f->body);
++  lc_on = !flat;
+   if (flat) {
+     st_local = new_local(WI32);
+     nstates = pass == 2 ? p1_nstates : 1;

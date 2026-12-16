@@ -1,0 +1,62 @@
+cc: constant fills up to 64 bytes as stores
+Against bin/cc at main 980c1d3. Independent of the other diffs.
+What: `T v = {0}` and partial initialisers of up to 64 bytes, and memset(p, constant, constant <= 64), become i64 and i32
+stores. Today they are memory.fill, which is a call into the engine. clang -O2 writes stores for these (checked at 24 and 48 bytes).
+152 constant fills or copies of 32 bytes or less in 26 objects of the tree.
+Times: Node v26.13.1, 2026-11-26, load 1.9 to 2.9, best of 18 to 27 calls alternating with the unchanged cc inside one process (tools/bench/cc), given as time relative to the unchanged cc. Sizes: ten programs linked with ld (sh vi cc ld sed find diff grep ls sort), 625,049 bytes with the unchanged cc.
+Measured: optimised code: no change beyond the noise (records 0.97 to 1.02). First (cold) call of records under Node, worst of three: 9.0 ms to 7.3 ms.
+In Chromium the first call of records took 19 to 37 ms with the unchanged cc and 4.6 to 6.4 ms with every.diff (three runs; this
+diff and copy64 together, not measured apart; clang -O2: 3.4 to 4.5 ms). Size 626,815 bytes (+0.28%).
+Suites with this change alone: compiler suite 39 of 39 (bin/cc/tests/run.sh, with the three new tests), fuzz.sh and fuzznv.sh seeds 1 to 20 with 0 differences, and with ktest, libctest, sh, cat, echo, ls, wc, grep, sort built by it: ktest 109 checks 0 failed, libctest 290 checks 0 failed, sh-tests 238 passed 0 failed.
+
+--- a/bin/cc/gen.c
++++ b/bin/cc/gen.c
+@@ -422,6 +422,23 @@
+   tmp_put(WI32, d);
+ }
+ 
++/* stack: dst. Fill size bytes with the byte c using plain stores, for the same reason. */
++enum { FILL_MAX = 64 };
++static void gen_fill(int size, int c) {
++  int d = tmp_get(WI32);
++  u64 pat = (u64)(c & 255) * 0x0101010101010101ull;
++  lset(d);
++  for (int off = 0; off < size;) {
++    int n = size - off >= 8 ? 8 : size - off >= 4 ? 4 : size - off >= 2 ? 2 : 1;
++    lget(d);
++    if (n == 8) { i64c((i64)pat); op(0x37); }
++    else { i32c((int32_t)(u32)(n == 4 ? pat : n == 2 ? pat & 0xffff : pat & 0xff)); op(n == 4 ? 0x36 : n == 2 ? 0x3b : 0x3a); }
++    memarg(0, off);
++    off += n;
++  }
++  tmp_put(WI32, d);
++}
++
+ static void gen_assign(Node *n, int want) {
+   Node *l = n->lhs;
+   Type *ty = n->ty;
+@@ -734,6 +751,12 @@
+       int t = tmp_get(WI32);
+       gen_expr(n->args[0]);
+       if (want) ltee(t);
++      if (k == 3 && n->args[1]->kind == N_NUM && n->args[2]->kind == N_NUM && n->args[2]->ival <= FILL_MAX && n->args[2]->ival > 0) {
++        gen_fill((int)n->args[2]->ival, (int)n->args[1]->ival);
++        if (want) lget(t);
++        tmp_put(WI32, t);
++        return;
++      }
+       gen_expr(n->args[1]);
+       if (k != 3 && n->args[2]->kind == N_NUM && n->args[2]->ival <= 32 && n->args[2]->ival > 0) gen_copy((int)n->args[2]->ival);
+       else { gen_expr(n->args[2]); if (k == 3) mem_fill(); else mem_copy(); }
+@@ -1274,9 +1297,8 @@
+   if (!init_is_full(in)) {
+     var_base(v);
+     if (var_off(v)) { i32c(var_off(v)); op(0x6a); }
+-    i32c(0);
+-    i32c(v->ty->size);
+-    mem_fill();
++    if (v->ty->size <= FILL_MAX) gen_fill(v->ty->size, 0);
++    else { i32c(0); i32c(v->ty->size); mem_fill(); }
+   }
+   init_leaves(v, in, 0);
+ }

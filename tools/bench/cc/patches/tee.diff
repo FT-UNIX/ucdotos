@@ -1,0 +1,51 @@
+cc: local.set N; local.get N written as local.tee N (size only)
+Against bin/cc at main 980c1d3. Independent of the other diffs.
+What: a peephole in lget/lset. 1,535 such pairs in 26 objects of the tree (347,345 bytes of code): 2 bytes each.
+Times: Node v26.13.1, 2026-11-26, load 1.9 to 2.9, best of 18 to 27 calls alternating with the unchanged cc inside one process (tools/bench/cc), given as time relative to the unchanged cc. Sizes: ten programs linked with ld (sh vi cc ld sed find diff grep ls sort), 625,049 bytes with the unchanged cc.
+Measured: no time change beyond the noise (0.96 to 1.05). Size 621,949 bytes (-0.50%).
+Suites with this change alone: compiler suite 39 of 39 (bin/cc/tests/run.sh, with the three new tests), fuzz.sh and fuzznv.sh seeds 1 to 20 with 0 differences, and with ktest, libctest, sh, cat, echo, ls, wc, grep, sort built by it: ktest 109 checks 0 failed, libctest 290 checks 0 failed, sh-tests 238 passed 0 failed.
+
+--- a/bin/cc/gen.c
++++ b/bin/cc/gen.c
+@@ -57,8 +57,15 @@
+ static void i64c(i64 v) { op(0x42); buf_sleb(code, v); }
+ static void f32c(float f) { u32 b; memcpy(&b, &f, 4); op(0x43); buf_u32(code, b); }
+ static void f64c(double d) { u64 b; memcpy(&b, &d, 8); op(0x44); buf_u32(code, (u32)b); buf_u32(code, (u32)(b >> 32)); }
+-static void lget(int i) { op(0x20); uleb(i); }
+-static void lset(int i) { op(0x21); uleb(i); }
++/* `local.set i` directly followed by `local.get i` is written as `local.tee i`: the
++ * same thing, two bytes shorter. tee_end is where the last local.set ended, -1 when
++ * the code buffer changed since. */
++static int tee_end = -1, tee_pos, tee_idx;
++static void lget(int i) {
++  if (code->len == tee_end && i == tee_idx) { code->p[tee_pos] = 0x22; tee_end = -1; return; }
++  op(0x20); uleb(i);
++}
++static void lset(int i) { tee_pos = code->len; op(0x21); uleb(i); tee_end = code->len; tee_idx = i; }
+ static void ltee(int i) { op(0x22); uleb(i); }
+ static void drop(void) { op(0x1a); }
+ 
+@@ -1829,6 +1836,7 @@
+   r.cap = 0;
+   code = &b;
+   relocs = &r;
++  tee_end = -1;
+   depth = 0;
+   ltypes.len = 0;
+   for (int i = 0; i < 4; i++) freetmp[i].len = 0;
+@@ -1932,6 +1940,7 @@
+   Vec prorel = {0};
+   code = &pro;
+   relocs = &prorel;
++  tee_end = -1;
+   if (p1_need_fp) {
+     gget_sp();
+     if (f->has_vla) { ltee(sp_local); }
+@@ -2005,6 +2014,7 @@
+   buf_uleb(&out, 0);
+   code = &out;
+   relocs = &s->relocs;
++  tee_end = -1;
+   call_sym(sym_func(orig));
+   buf_byte(&out, 0x0b);
+   s->code = out;

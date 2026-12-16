@@ -1,0 +1,19 @@
+cc: struct copies up to 64 bytes as loads and stores (was 32)
+Against bin/cc at main 980c1d3. Independent of the other diffs. One number in gen_copy.
+Times: Node v26.13.1, 2026-11-26, load 1.9 to 2.9, best of 18 to 27 calls alternating with the unchanged cc inside one process (tools/bench/cc), given as time relative to the unchanged cc. Sizes: ten programs linked with ld (sh vi cc ld sed find diff grep ls sort), 625,049 bytes with the unchanged cc.
+Measured: records 0.95 (a 48 byte struct copy per item). First (cold) call: see smallfill.diff. In ev2.diff, which has this,
+copy4 and smallfill, records is 1.00 against 0.79 to 0.81 with copy4 alone: there the 48 byte copy is 12 pairs of 4 byte loads
+and stores. The three were not measured apart inside ev2. Size 625,970 bytes (+0.15%).
+Suites with this change alone: compiler suite 39 of 39 (bin/cc/tests/run.sh, with the three new tests), fuzz.sh and fuzznv.sh seeds 1 to 20 with 0 differences, and with ktest, libctest, sh, cat, echo, ls, wc, grep, sort built by it: ktest 109 checks 0 failed, libctest 290 checks 0 failed, sh-tests 238 passed 0 failed.
+
+--- a/bin/cc/gen.c
++++ b/bin/cc/gen.c
+@@ -397,7 +397,7 @@
+ /* stack: dst, src. Small copies become loads and stores: memory.copy is a call into
+  * the engine's runtime in V8, slow for a few bytes. */
+ static void gen_copy(int size) {
+-  if (size > 32 || size <= 0) {
++  if (size > 64 || size <= 0) {
+     i32c(size);
+     mem_copy();
+     return;

@@ -1,0 +1,54 @@
+cc: `c ? pointer : NULL` has the pointer's type (a bug fix, not a speed change)
+Against bin/cc at main 980c1d3. Independent of the other diffs. parse.c, 3 changed lines, plus a test.
+What: `(void *)0` is folded into a number of type `void *` when it is parsed, and is_null_const() did not recognise that
+as a null pointer constant, so `c ? ptr : NULL` got the type `void *`. C11 6.5.15p6: the type of the other operand. bin/awk.c
+(lines 444 and 522) needs it: the unchanged cc stops with "member reference base type 'void'". is_null_const() now accepts the
+folded form, and conditional() handles a null constant on either side.
+Tested: bin/awk.c compiles and links with the fix and runs a small program under bin/cc/tests/run.mjs (not in the OS, and the
+core tools tests for awk were not run). The new test bin/cc/tests/c/condnull.c, in this diff, gives clang's output with the fix
+and does not compile without it. Compiler suite 39 of 39, fuzz.sh and fuzznv.sh seeds 1 to 20 with 0 differences, and with ktest,
+libctest, sh, cat, echo, ls, wc, grep, sort built by it: ktest 109 checks 0 failed, libctest 290 checks 0 failed, sh-tests 238 passed.
+Not tested: whether other code now takes a different path where is_null_const() is asked (assignments and comparisons of
+pointers with `(void *)0`); the suites above pass.
+
+--- a/bin/cc/parse.c
++++ b/bin/cc/parse.c
+@@ -185,7 +185,8 @@
+ }
+ static int is_null_const(Node *n) {
+   while (n->kind == N_CAST && (is_integer(n->ty) || (is_ptr(n->ty) && n->ty->base->kind == TY_VOID))) n = n->lhs;
+-  return n->kind == N_NUM && n->ival == 0 && is_integer(n->ty);
++  /* `(void *)0` has been folded into a number of type void * by the time it gets here */
++  return n->kind == N_NUM && n->ival == 0 && (is_integer(n->ty) || (is_ptr(n->ty) && n->ty->base->kind == TY_VOID));
+ }
+ 
+ static Node *cast(Node *n, Type *ty);
+@@ -1843,6 +1844,7 @@
+   } else if (is_ptr(a->ty) && is_ptr(b->ty)) {
+     ty = a->ty->base->kind == TY_VOID ? a->ty : b->ty->base->kind == TY_VOID ? b->ty : a->ty;
+     if (is_null_const(a) && !is_null_const(b)) ty = b->ty;
++    else if (is_null_const(b) && !is_null_const(a)) ty = a->ty;
+     b = cast(b, ty);
+     a = cast(a, ty);
+   } else if (is_ptr(a->ty) && is_integer(b->ty)) {
+--- /dev/null
++++ b/bin/cc/tests/c/condnull.c
+@@ -0,0 +1,18 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++/* c ? pointer : NULL and c ? NULL : pointer both have the pointer's type (C11 6.5.15p6),
++ * so a member can be reached through the result. */
++#include <stdio.h>
++#include <stddef.h>
++struct item { int id; const char *name; };
++static struct item items[2] = {{7, "seven"}, {9, "nine"}};
++static int cur = -1;
++#define CUR (cur >= 0 ? &items[cur] : NULL)
++#define RUC (cur < 0 ? NULL : &items[cur])
++int main(void) {
++  for (cur = -1; cur < 2; cur++) {
++    if (CUR) printf("%d %s\n", CUR->id, CUR->name);
++    if (RUC) printf("%d %s\n", RUC->id, RUC->name);
++    printf("%d %d\n", (int)sizeof *(cur ? &items[0] : NULL), (int)sizeof *(cur ? NULL : &items[0]));
++  }
++  return 0;
++}

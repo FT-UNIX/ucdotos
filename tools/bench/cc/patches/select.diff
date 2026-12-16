@@ -1,0 +1,77 @@
+cc: ?: as a select when both arms are cheap and safe to evaluate
+Against bin/cc at main 980c1d3. Independent of the other diffs (ifsel and andor need this one).
+What: `c ? a : b` becomes `a b c select` when a and b have no side effect, cannot trap and are at most 8 nodes each
+(constants, non-volatile variables and fields of named objects, addresses of variables, arithmetic without integer
+divide; no load through a pointer, no call). The condition is evaluated first into a local when it could change what the arms read.
+Times: Node v26.13.1, 2026-11-26, load 1.9 to 2.9, best of 18 to 27 calls alternating with the unchanged cc inside one process (tools/bench/cc), given as time relative to the unchanged cc. Sizes: ten programs linked with ld (sh vi cc ld sed find diff grep ls sort), 625,049 bytes with the unchanged cc.
+Measured: blend 0.54 to 0.57 (9.3 ms to 5.0 ms; clang -O2 4.9 ms). calls 1.16 (SLOWER: 8.9 ms to 10.3 ms; seen in every run; cause not
+found, the code is the expected select). Others 0.97 to 1.06. In Chromium: blend 0.57, calls 1.20, others 0.97 to 1.02.
+Chromium numbers: 3 runs of the program, 27 calls, load 2.87 to 2.99 at the start of each (it rose to 11.45 during the first). Size 624,196 bytes (-0.14%).
+Suites with this change alone: compiler suite 39 of 39 (bin/cc/tests/run.sh, with the three new tests), fuzz.sh and fuzznv.sh seeds 1 to 20 with 0 differences, and with ktest, libctest, sh, cat, echo, ls, wc, grep, sort built by it: ktest 109 checks 0 failed, libctest 290 checks 0 failed, sh-tests 238 passed 0 failed.
+Not tested: Firefox, Safari. Assumed: a budget of 8 nodes per arm (SPEC_BUDGET).
+
+--- a/bin/cc/gen.c
++++ b/bin/cc/gen.c
+@@ -707,6 +707,50 @@
+ }
+ 
+ 
++/* ---- expressions that may be evaluated when C would not evaluate them ----
++ * spec_ok: n has no side effect, cannot trap and is small. That is: constants,
++ * variables that are not volatile (wasm locals, and named objects in the frame or in
++ * static data, whose address is always valid), fields of those, addresses of those,
++ * and arithmetic on all of it. Refused: integer divide and remainder (they trap on
++ * zero), a load through a pointer (it may be out of bounds), calls, assignments,
++ * long double (helper calls). *budget counts the nodes down. */
++enum { SPEC_BUDGET = 8 };
++static int named_object(Node *n) {
++  for (;; n = n->lhs) {
++    if (n->ty->qual & Q_VOLATILE) return 0;
++    if (n->kind != N_MEMBER || n->mem->bitwidth) break;
++  }
++  return n->kind == N_VAR && !n->var->is_tls && !(n->var->is_local && n->var->in_mem == 2);
++}
++static int spec_ok(Node *n, int *budget) {
++  Type *t = n->ty;
++  if (--*budget < 0 || t->kind == TY_LDOUBLE || t->kind == TY_VOID || is_aggr(t)) return 0;
++  switch (n->kind) {
++  case N_NUM: case N_FNUM: return 1;
++  case N_VAR: case N_MEMBER: return t->kind != TY_FUNC && t->kind != TY_ARRAY && named_object(n);
++  case N_ADDR: return n->lhs->kind == N_VAR && !n->lhs->var->is_tls;
++  case N_CAST: case N_NEG: case N_BNOT: case N_NOT: return spec_ok(n->lhs, budget);
++  case N_DIV: case N_MOD:
++    if (!is_flonum(n->lhs->ty)) return 0;
++    /* fall through */
++  case N_ADD: case N_SUB: case N_MUL: case N_SHL: case N_SHR: case N_BAND: case N_BOR: case N_BXOR:
++  case N_EQ: case N_NE: case N_LT: case N_LE: case N_LAND: case N_LOR:
++    return spec_ok(n->lhs, budget) && spec_ok(n->rhs, budget);
++  case N_COND: return spec_ok(n->cond, budget) && spec_ok(n->then, budget) && spec_ok(n->els, budget);
++  }
++  return 0;
++}
++/* then, else, condition, select. The condition is evaluated first when it could change
++ * what the arms read (C evaluates it first); otherwise in place, which is shorter. */
++static void gen_select(Node *cond, Node *a, Node *b, int b_local) {
++  int big = 64, c = -1;
++  if (!spec_ok(cond, &big)) { c = tmp_get(WI32); gen_cond(cond); lset(c); }
++  gen_expr(a);
++  if (b) gen_expr(b); else lget(b_local);
++  if (c >= 0) { lget(c); tmp_put(WI32, c); } else gen_cond(cond);
++  op(0x1b);
++}
++
+ /* Arguments in the order the wasm signature wants them. */
+ static void gen_arg(Node *a, Type *t) {
+   if (t->kind == TY_LDOUBLE) { push_ld_halves(a); return; }
+@@ -1077,8 +1121,10 @@
+   case N_COMMA: gen_void(n->lhs); gen_expr(n->rhs); break;
+   case N_CALL: gen_call(n, 1); break;
+   case N_COND: {
+-    gen_cond(n->cond);
+     int w = is_memclass(n->ty) ? WI32 : wt(n->ty);
++    int b1 = SPEC_BUDGET, b2 = SPEC_BUDGET;
++    if (w && spec_ok(n->then, &b1) && spec_ok(n->els, &b2)) { gen_select(n->cond, n->then, n->els, 0); break; }
++    gen_cond(n->cond);
+     if_(w);
+     if (w) gen_expr(n->then); else gen_void(n->then);
+     else_();

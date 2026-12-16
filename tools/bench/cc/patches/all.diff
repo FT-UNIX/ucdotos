@@ -1,0 +1,259 @@
+cc: select + ifsel + andor + jump together (they overlap in two places; this is the merge)
+What: the four diffs in one. In gen_jump a small && or || whose sides are all safe stays one value and one branch.
+Times: Node v26.13.1, 2026-11-26, load 1.9 to 2.9, best of 18 to 27 calls alternating with the unchanged cc inside one process (tools/bench/cc), given as time relative to the unchanged cc. Sizes: ten programs linked with ld (sh vi cc ld sed find diff grep ls sort), 625,049 bytes with the unchanged cc.
+Measured: geometric mean of 15 kernels 0.92 to 0.94; blend 0.55, aos 0.75 to 0.83, int64 0.78 to 0.80, token 0.93 to 1.01,
+calls 1.12 to 1.15 (slower, from select). Size 617,889 bytes (-1.15%).
+Suites with this change alone: compiler suite 39 of 39 (bin/cc/tests/run.sh, with the three new tests), fuzz.sh and fuzznv.sh seeds 1 to 20 with 0 differences, and with ktest, libctest, sh, cat, echo, ls, wc, grep, sort built by it: ktest 109 checks 0 failed, libctest 290 checks 0 failed, sh-tests 238 passed 0 failed.
+
+--- a/bin/cc/gen.c
++++ b/bin/cc/gen.c
+@@ -706,6 +706,83 @@
+   if (!is_bool_valued(n) || wt(n->ty) != WI32) { i32c(0); op(0x47); }
+ }
+ 
++/* ---- expressions that may be evaluated when C would not evaluate them ----
++ * spec_ok: n has no side effect, cannot trap and is small. That is: constants,
++ * variables that are not volatile (wasm locals, and named objects in the frame or in
++ * static data, whose address is always valid), fields of those, addresses of those,
++ * and arithmetic on all of it. Refused: integer divide and remainder (they trap on
++ * zero), a load through a pointer (it may be out of bounds), calls, assignments,
++ * long double (helper calls). *budget counts the nodes down. */
++enum { SPEC_BUDGET = 8 };
++static int named_object(Node *n) {
++  for (;; n = n->lhs) {
++    if (n->ty->qual & Q_VOLATILE) return 0;
++    if (n->kind != N_MEMBER || n->mem->bitwidth) break;
++  }
++  return n->kind == N_VAR && !n->var->is_tls && !(n->var->is_local && n->var->in_mem == 2);
++}
++static int spec_ok(Node *n, int *budget) {
++  Type *t = n->ty;
++  if (--*budget < 0 || t->kind == TY_LDOUBLE || t->kind == TY_VOID || is_aggr(t)) return 0;
++  switch (n->kind) {
++  case N_NUM: case N_FNUM: return 1;
++  case N_VAR: case N_MEMBER: return t->kind != TY_FUNC && t->kind != TY_ARRAY && named_object(n);
++  case N_ADDR: return n->lhs->kind == N_VAR && !n->lhs->var->is_tls;
++  case N_CAST: case N_NEG: case N_BNOT: case N_NOT: return spec_ok(n->lhs, budget);
++  case N_DIV: case N_MOD:
++    if (!is_flonum(n->lhs->ty)) return 0;
++    /* fall through */
++  case N_ADD: case N_SUB: case N_MUL: case N_SHL: case N_SHR: case N_BAND: case N_BOR: case N_BXOR:
++  case N_EQ: case N_NE: case N_LT: case N_LE: case N_LAND: case N_LOR:
++    return spec_ok(n->lhs, budget) && spec_ok(n->rhs, budget);
++  case N_COND: return spec_ok(n->cond, budget) && spec_ok(n->then, budget) && spec_ok(n->els, budget);
++  }
++  return 0;
++}
++/* then, else, condition, select. The condition is evaluated first when it could change
++ * what the arms read (C evaluates it first); otherwise in place, which is shorter. */
++static void gen_select(Node *cond, Node *a, Node *b, int b_local) {
++  int big = 64, c = -1;
++  if (!spec_ok(cond, &big)) { c = tmp_get(WI32); gen_cond(cond); lset(c); }
++  gen_expr(a);
++  if (b) gen_expr(b); else lget(b_local);
++  if (c >= 0) { lget(c); tmp_put(WI32, c); } else gen_cond(cond);
++  op(0x1b);
++}
++
++/* ---- conditions as control flow ----
++ * gen_jump branches to block blk when n is true (when = 1) or false (when = 0) and
++ * falls through otherwise. && || and ! become branches: no 0 or 1 is made and then
++ * tested again. A small && or || whose sides are all safe to evaluate stays one
++ * value (and, or) and one branch. has_logic says whether a condition has && || at the top. */
++static int has_logic(Node *n) {
++  while (n->kind == N_NOT || (n->kind == N_CAST && n->ty->kind == TY_BOOL)) n = n->lhs;
++  return n->kind == N_LAND || n->kind == N_LOR;
++}
++static void gen_jump(Node *n, int blk, int when) {
++  while (n->kind == N_NOT || (n->kind == N_CAST && n->ty->kind == TY_BOOL)) {
++    if (n->kind == N_NOT) when = !when;
++    n = n->lhs;
++  }
++  int budget = 2 * SPEC_BUDGET;
++  if ((n->kind == N_LAND || n->kind == N_LOR) && !spec_ok(n, &budget)) {
++    if ((n->kind == N_LAND) != when) {
++      /* a false side of && or a true side of || decides alone */
++      gen_jump(n->lhs, blk, when);
++      gen_jump(n->rhs, blk, when);
++    } else {
++      /* both sides are needed: the left one can only skip the right one */
++      block(0);
++      int skip = depth;
++      gen_jump(n->lhs, skip, !when);
++      gen_jump(n->rhs, blk, when);
++      end();
++    }
++    return;
++  }
++  if (when) gen_cond(n); else gen_cond_not(n);
++  br_if(blk);
++}
+ 
+ /* Arguments in the order the wasm signature wants them. */
+ static void gen_arg(Node *a, Type *t) {
+@@ -1077,8 +1154,22 @@
+   case N_COMMA: gen_void(n->lhs); gen_expr(n->rhs); break;
+   case N_CALL: gen_call(n, 1); break;
+   case N_COND: {
+-    gen_cond(n->cond);
+     int w = is_memclass(n->ty) ? WI32 : wt(n->ty);
++    int b1 = SPEC_BUDGET, b2 = SPEC_BUDGET;
++    if (w && spec_ok(n->then, &b1) && spec_ok(n->els, &b2)) { gen_select(n->cond, n->then, n->els, 0); break; }
++    if (has_logic(n->cond)) {
++      block(w);
++      int out = depth;
++      block(0);
++      gen_jump(n->cond, depth, 0);
++      if (w) gen_expr(n->then); else gen_void(n->then);
++      br(out);
++      end();
++      if (w) gen_expr(n->els); else gen_void(n->els);
++      end();
++      break;
++    }
++    gen_cond(n->cond);
+     if_(w);
+     if (w) gen_expr(n->then); else gen_void(n->then);
+     else_();
+@@ -1086,7 +1177,17 @@
+     end();
+     break;
+   }
+-  case N_LAND: case N_LOR:
++  case N_LAND: case N_LOR: {
++    int b = SPEC_BUDGET;
++    if (spec_ok(n->rhs, &b)) {
++      /* the right side is cheap and safe to evaluate in any case: and, or, no branch */
++      if (n->kind == N_LAND) { gen_bool(n->lhs); gen_bool(n->rhs); op(0x71); break; }
++      gen_cond(n->lhs);
++      gen_cond(n->rhs);
++      op(0x72);
++      if ((wt(n->lhs->ty) == WI32 && !is_bool_valued(n->lhs)) || (wt(n->rhs->ty) == WI32 && !is_bool_valued(n->rhs))) { i32c(0); op(0x47); }
++      break;
++    }
+     gen_cond(n->lhs);
+     if (n->kind == N_LOR) op(0x45);
+     if_(WI32);
+@@ -1094,6 +1195,7 @@
+     else { gen_bool(n->rhs); else_(); i32c(1); }
+     end();
+     break;
++  }
+   case N_NOT:
+     gen_cond(n->lhs);
+     op(0x45);
+@@ -1165,6 +1267,18 @@
+   case N_NUM: case N_FNUM: return;
+   case N_VAR: if (!(n->ty->qual & Q_VOLATILE)) return; break;
+   case N_COND:
++    if (has_logic(n->cond)) {
++      block(0);
++      int out = depth;
++      block(0);
++      gen_jump(n->cond, depth, 0);
++      gen_void(n->then);
++      br(out);
++      end();
++      gen_void(n->els);
++      end();
++      return;
++    }
+     gen_cond(n->cond);
+     if_(0);
+     gen_void(n->then);
+@@ -1173,6 +1287,13 @@
+     end();
+     return;
+   case N_LAND: case N_LOR:
++    if (has_logic(n->lhs)) {
++      block(0);
++      gen_jump(n->lhs, depth, n->kind == N_LOR);
++      gen_void(n->rhs);
++      end();
++      return;
++    }
+     gen_cond(n->lhs);
+     if (n->kind == N_LOR) op(0x45);
+     if_(0);
+@@ -1303,6 +1424,17 @@
+ static int uses_continue(Node *s);
+ static int simple_cond(Node *n);
+ 
++/* the assignment of `v = e;` (alone, or alone in braces) when v lives in a wasm local
++ * and e is cheap and safe to evaluate whether or not it is wanted */
++static Node *sel_assign(Node *s) {
++  while (s && s->kind == N_BLOCK && s->body && !s->body->next) s = s->body;
++  if (!s || s->kind != N_EXPR || s->lhs->kind != N_ASSIGN) return NULL;
++  Node *a = s->lhs;
++  int b = SPEC_BUDGET;
++  if (!is_reg(a->lhs) || is_memclass(a->ty) || (a->lhs->ty->qual & Q_VOLATILE)) return NULL;
++  return spec_ok(a->rhs, &b) ? a : NULL;
++}
++
+ static void gen_stmt(Node *s) {
+   if (!s) return;
+   tick();
+@@ -1343,6 +1475,30 @@
+       else gen_stmt(s->els);
+       return;
+     }
++    Node *sa = sel_assign(s->then), *sb = s->els ? sel_assign(s->els) : NULL;
++    if (sa && (s->els ? sb && sb->lhs->var == sa->lhs->var : 1)) {
++      /* if (c) v = e;  and  if (c) v = e1; else v = e2;  become v = c ? e : v, a select */
++      gen_select(s->cond, sa->rhs, sb ? sb->rhs : NULL, sa->lhs->var->local);
++      lset(sa->lhs->var->local);
++      return;
++    }
++    if (has_logic(s->cond)) {
++      block(0);
++      int out = depth;
++      if (s->els) {
++        block(0);
++        gen_jump(s->cond, depth, 0);
++        gen_stmt(s->then);
++        br(out);
++        end();
++        gen_stmt(s->els);
++      } else {
++        gen_jump(s->cond, out, 0);
++        gen_stmt(s->then);
++      }
++      end();
++      return;
++    }
+     gen_cond(s->cond);
+     if_(0);
+     gen_stmt(s->then);
+@@ -1376,10 +1532,7 @@
+     }
+     loop(0);
+     cont_blk = depth; cont_st = -1;
+-    if (!forever) {
+-      gen_cond_not(s->cond);
+-      br_if(brk_blk);
+-    }
++    if (!forever) gen_jump(s->cond, brk_blk, 0);
+     gen_stmt(s->body);
+     br(cont_blk);
+     end();
+@@ -1399,7 +1552,7 @@
+     end();
+     scratch = 0;
+     if (s->cond->kind == N_NUM) { if (s->cond->ival) br(top); }
+-    else { gen_cond(s->cond); br_if(top); }
++    else gen_jump(s->cond, top, 1);
+     end();
+     end();
+     brk_blk = sb; brk_st = ss; cont_blk = cb; cont_st = cs;
+@@ -1418,10 +1571,7 @@
+     loop(0);
+     int top = depth;
+     scratch = 0;
+-    if (has_cond && !rotate) {
+-      gen_cond_not(s->cond);
+-      br_if(brk_blk);
+-    }
++    if (has_cond && !rotate) gen_jump(s->cond, brk_blk, 0);
+     if (has_cont) block(0);
+     cont_blk = depth; cont_st = -1;
+     gen_stmt(s->body);

@@ -1,0 +1,165 @@
+cc: && || ! in conditions as branches
+Against bin/cc at main 980c1d3. Independent of the other diffs.
+What: when the condition of an if, a while, do or for loop, a ?: or the left side of a `a && f();` statement has && or || at
+the top (through ! and casts to bool), it is generated as branches (gen_jump) and no 0 or 1 is built and tested again.
+Before: `a; if (result i32) b' else i32.const 0 end; if ... end`. After: `block a; i32.eqz; br_if 0; b; i32.eqz; br_if 0; ... end`.
+In 26 objects of the tree 2,049 of 2,520 && and || were of the first shape.
+Times: Node v26.13.1, 2026-11-26, load 1.9 to 2.9, best of 18 to 27 calls alternating with the unchanged cc inside one process (tools/bench/cc), given as time relative to the unchanged cc. Sizes: ten programs linked with ld (sh vi cc ld sed find diff grep ls sort), 625,049 bytes with the unchanged cc.
+Measured: aos 0.77 to 0.78 (9.2 ms to 7.2 ms), token 0.94 to 0.95, int64 0.95 to 0.96, others 0.96 to 1.01. In Chromium: no kernel differs by more than 7%
+(aos 0.99: there the unchanged cc is already at 1.05 of clang -O2). Chromium numbers: 3 runs of the program, 27 calls, load 2.87 to 2.99 at the start of each (it rose to 11.45 during the first). Size 619,481 bytes (-0.89%).
+Suites with this change alone: compiler suite 39 of 39 (bin/cc/tests/run.sh, with the three new tests), fuzz.sh and fuzznv.sh seeds 1 to 20 with 0 differences, and with ktest, libctest, sh, cat, echo, ls, wc, grep, sort built by it: ktest 109 checks 0 failed, libctest 290 checks 0 failed, sh-tests 238 passed 0 failed.
+Not changed: functions with goto (flatten) keep the old shape. Loops whose condition has && or || are still not rotated.
+
+--- a/bin/cc/gen.c
++++ b/bin/cc/gen.c
+@@ -706,6 +706,38 @@
+   if (!is_bool_valued(n) || wt(n->ty) != WI32) { i32c(0); op(0x47); }
+ }
+ 
++/* ---- conditions as control flow ----
++ * gen_jump branches to block blk when n is true (when = 1) or false (when = 0) and
++ * falls through otherwise. && || and ! become branches: no 0 or 1 is made and then
++ * tested again. has_logic says whether a condition has any of them at the top. */
++static int has_logic(Node *n) {
++  while (n->kind == N_NOT || (n->kind == N_CAST && n->ty->kind == TY_BOOL)) n = n->lhs;
++  return n->kind == N_LAND || n->kind == N_LOR;
++}
++static void gen_jump(Node *n, int blk, int when) {
++  while (n->kind == N_NOT || (n->kind == N_CAST && n->ty->kind == TY_BOOL)) {
++    if (n->kind == N_NOT) when = !when;
++    n = n->lhs;
++  }
++  if (n->kind == N_LAND || n->kind == N_LOR) {
++    if ((n->kind == N_LAND) != when) {
++      /* a false side of && or a true side of || decides alone */
++      gen_jump(n->lhs, blk, when);
++      gen_jump(n->rhs, blk, when);
++    } else {
++      /* both sides are needed: the left one can only skip the right one */
++      block(0);
++      int skip = depth;
++      gen_jump(n->lhs, skip, !when);
++      gen_jump(n->rhs, blk, when);
++      end();
++    }
++    return;
++  }
++  if (when) gen_cond(n); else gen_cond_not(n);
++  br_if(blk);
++}
++
+ 
+ /* Arguments in the order the wasm signature wants them. */
+ static void gen_arg(Node *a, Type *t) {
+@@ -1077,8 +1109,20 @@
+   case N_COMMA: gen_void(n->lhs); gen_expr(n->rhs); break;
+   case N_CALL: gen_call(n, 1); break;
+   case N_COND: {
+-    gen_cond(n->cond);
+     int w = is_memclass(n->ty) ? WI32 : wt(n->ty);
++    if (has_logic(n->cond)) {
++      block(w);
++      int out = depth;
++      block(0);
++      gen_jump(n->cond, depth, 0);
++      if (w) gen_expr(n->then); else gen_void(n->then);
++      br(out);
++      end();
++      if (w) gen_expr(n->els); else gen_void(n->els);
++      end();
++      break;
++    }
++    gen_cond(n->cond);
+     if_(w);
+     if (w) gen_expr(n->then); else gen_void(n->then);
+     else_();
+@@ -1165,6 +1209,18 @@
+   case N_NUM: case N_FNUM: return;
+   case N_VAR: if (!(n->ty->qual & Q_VOLATILE)) return; break;
+   case N_COND:
++    if (has_logic(n->cond)) {
++      block(0);
++      int out = depth;
++      block(0);
++      gen_jump(n->cond, depth, 0);
++      gen_void(n->then);
++      br(out);
++      end();
++      gen_void(n->els);
++      end();
++      return;
++    }
+     gen_cond(n->cond);
+     if_(0);
+     gen_void(n->then);
+@@ -1173,6 +1229,13 @@
+     end();
+     return;
+   case N_LAND: case N_LOR:
++    if (has_logic(n->lhs)) {
++      block(0);
++      gen_jump(n->lhs, depth, n->kind == N_LOR);
++      gen_void(n->rhs);
++      end();
++      return;
++    }
+     gen_cond(n->lhs);
+     if (n->kind == N_LOR) op(0x45);
+     if_(0);
+@@ -1343,6 +1406,23 @@
+       else gen_stmt(s->els);
+       return;
+     }
++    if (has_logic(s->cond)) {
++      block(0);
++      int out = depth;
++      if (s->els) {
++        block(0);
++        gen_jump(s->cond, depth, 0);
++        gen_stmt(s->then);
++        br(out);
++        end();
++        gen_stmt(s->els);
++      } else {
++        gen_jump(s->cond, out, 0);
++        gen_stmt(s->then);
++      }
++      end();
++      return;
++    }
+     gen_cond(s->cond);
+     if_(0);
+     gen_stmt(s->then);
+@@ -1376,10 +1456,7 @@
+     }
+     loop(0);
+     cont_blk = depth; cont_st = -1;
+-    if (!forever) {
+-      gen_cond_not(s->cond);
+-      br_if(brk_blk);
+-    }
++    if (!forever) gen_jump(s->cond, brk_blk, 0);
+     gen_stmt(s->body);
+     br(cont_blk);
+     end();
+@@ -1399,7 +1476,7 @@
+     end();
+     scratch = 0;
+     if (s->cond->kind == N_NUM) { if (s->cond->ival) br(top); }
+-    else { gen_cond(s->cond); br_if(top); }
++    else gen_jump(s->cond, top, 1);
+     end();
+     end();
+     brk_blk = sb; brk_st = ss; cont_blk = cb; cont_st = cs;
+@@ -1418,10 +1495,7 @@
+     loop(0);
+     int top = depth;
+     scratch = 0;
+-    if (has_cond && !rotate) {
+-      gen_cond_not(s->cond);
+-      br_if(brk_blk);
+-    }
++    if (has_cond && !rotate) gen_jump(s->cond, brk_blk, 0);
+     if (has_cont) block(0);
+     cont_blk = depth; cont_st = -1;
+     gen_stmt(s->body);

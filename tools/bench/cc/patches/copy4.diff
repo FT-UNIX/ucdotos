@@ -1,0 +1,42 @@
+cc: structs aligned to 4 bytes copied 4 bytes at a time
+Against bin/cc at main 980c1d3. Independent of the other diffs.
+What: a struct assignment whose type has an alignment below 8 uses 4 byte loads and stores, not 8. A struct of ints that was just
+filled field by field and is then copied 8 bytes at a time makes each load span two earlier stores.
+Times: Node v26.13.1, 2026-11-26, load 1.9 to 2.9, best of 18 to 27 calls alternating with the unchanged cc inside one process (tools/bench/cc), given as time relative to the unchanged cc. Sizes: ten programs linked with ld (sh vi cc ld sed find diff grep ls sort), 625,049 bytes with the unchanged cc.
+Measured: records 0.79 to 0.81 (3.4 ms to 2.7 ms; clang -O2 1.75 ms), in Chromium 0.77. Chromium numbers: 3 runs of the program, 27 calls, load 2.87 to 2.99 at the start of each (it rose to 11.45 during the first). Others 0.95 to 1.03. Size 625,783 bytes (+0.12%).
+Suites with this change alone: compiler suite 39 of 39 (bin/cc/tests/run.sh, with the three new tests), fuzz.sh and fuzznv.sh seeds 1 to 20 with 0 differences, and with ktest, libctest, sh, cat, echo, ls, wc, grep, sort built by it: ktest 109 checks 0 failed, libctest 290 checks 0 failed, sh-tests 238 passed 0 failed.
+Assumed: the cause (store forwarding) is inferred from the code, not measured apart.
+
+--- a/bin/cc/gen.c
++++ b/bin/cc/gen.c
+@@ -395,7 +395,10 @@
+ }
+ 
+ /* stack: dst, src. Small copies become loads and stores: memory.copy is a call into
+- * the engine's runtime in V8, slow for a few bytes. */
++ * the engine's runtime in V8, slow for a few bytes. unit is the widest load to use: a
++ * struct of ints copied 8 bytes at a time reads two fields that were just stored
++ * separately, which a processor cannot forward from its store buffer. */
++static int copy_unit = 8;
+ static void gen_copy(int size) {
+   if (size > 32 || size <= 0) {
+     i32c(size);
+@@ -407,7 +410,7 @@
+   lset(d);
+   int off = 0;
+   while (off < size) {
+-    int n = size - off >= 8 ? 8 : size - off >= 4 ? 4 : size - off >= 2 ? 2 : 1;
++    int n = size - off >= 8 && copy_unit >= 8 ? 8 : size - off >= 4 ? 4 : size - off >= 2 ? 2 : 1;
+     lget(d);
+     lget(s);
+     switch (n) {
+@@ -430,7 +433,9 @@
+     gen_addr(l);
+     if (want) ltee(t);
+     gen_expr(n->rhs);
++    copy_unit = ty->align < 8 ? 4 : 8;
+     gen_copy(ty->size);
++    copy_unit = 8;
+     if (want) lget(t);
+     tmp_put(WI32, t);
+     return;

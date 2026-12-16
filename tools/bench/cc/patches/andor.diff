@@ -1,0 +1,37 @@
+cc: && and || as i32.and / i32.or when the right side is cheap and safe      NEEDS select.diff applied first
+What: `a && b` and `a || b` used as values become `a' b' i32.and` / `i32.or` when b has no side effect, cannot trap and
+is at most 8 nodes (same rule as select.diff). a is evaluated first as before.
+Times: Node v26.13.1, 2026-11-26, load 1.9 to 2.9, best of 18 to 27 calls alternating with the unchanged cc inside one process (tools/bench/cc), given as time relative to the unchanged cc. Sizes: ten programs linked with ld (sh vi cc ld sed find diff grep ls sort), 625,049 bytes with the unchanged cc.
+Measured (select + this): int64 0.78 (14.3 ms to 11.1 ms: a test on random data loses its branch). Others as select alone.
+Size 620,616 bytes (-0.71%).
+Suites with this change alone: compiler suite 39 of 39 (bin/cc/tests/run.sh, with the three new tests), fuzz.sh and fuzznv.sh seeds 1 to 20 with 0 differences, and with ktest, libctest, sh, cat, echo, ls, wc, grep, sort built by it: ktest 109 checks 0 failed, libctest 290 checks 0 failed, sh-tests 238 passed 0 failed.
+
+--- a/bin/cc/gen.c
++++ b/bin/cc/gen.c
+@@ -1132,7 +1132,17 @@
+     end();
+     break;
+   }
+-  case N_LAND: case N_LOR:
++  case N_LAND: case N_LOR: {
++    int b = SPEC_BUDGET;
++    if (spec_ok(n->rhs, &b)) {
++      /* the right side is cheap and safe to evaluate in any case: and, or, no branch */
++      if (n->kind == N_LAND) { gen_bool(n->lhs); gen_bool(n->rhs); op(0x71); break; }
++      gen_cond(n->lhs);
++      gen_cond(n->rhs);
++      op(0x72);
++      if ((wt(n->lhs->ty) == WI32 && !is_bool_valued(n->lhs)) || (wt(n->rhs->ty) == WI32 && !is_bool_valued(n->rhs))) { i32c(0); op(0x47); }
++      break;
++    }
+     gen_cond(n->lhs);
+     if (n->kind == N_LOR) op(0x45);
+     if_(WI32);
+@@ -1140,6 +1150,7 @@
+     else { gen_bool(n->rhs); else_(); i32c(1); }
+     end();
+     break;
++  }
+   case N_NOT:
+     gen_cond(n->lhs);
+     op(0x45);

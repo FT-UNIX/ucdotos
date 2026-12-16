@@ -1,0 +1,106 @@
+cc: static functions whose body is `return E;` expanded where they are called
+Against bin/cc at main 980c1d3. Independent of the other diffs. Touches cc.h and parse.c (noinline is now remembered) and gen.c.
+What: a call to a static function whose whole body is one return of an expression of at most 48 nodes, with up to 8 scalar
+parameters whose address is not taken, not variadic, not noinline, not the function being compiled, is generated as: arguments
+into fresh locals, then E. Up to 3 levels deep. A function expanded at every call is not emitted.
+Times: Node v26.13.1, 2026-11-26, load 1.9 to 2.9, best of 18 to 27 calls alternating with the unchanged cc inside one process (tools/bench/cc), given as time relative to the unchanged cc. Sizes: ten programs linked with ld (sh vi cc ld sed find diff grep ls sort), 625,049 bytes with the unchanged cc.
+Measured: token 0.61 (17.5 ms to 10.7 ms; clang -O2 7.8 ms), in Chromium 0.54 (17.0 ms to 9.2 ms). Chromium numbers: 3 runs of the program, 27 calls, load 2.87 to 2.99 at the start of each (it rose to 11.45 during the first).
+With V8's own inlining switched off (node --no-wasm-inlining, one run): calls 86.7 ms with the unchanged cc, 20.2 ms with this. Others 0.95 to 1.04
+(calls 1.02: V8 already inlines those). sh: 81 direct calls fewer of 1,975. Size 637,594 bytes (+2.01%; vi +6.6%, cc +3.0%).
+Suites with this change alone: compiler suite 39 of 39 (bin/cc/tests/run.sh, with the three new tests), fuzz.sh and fuzznv.sh seeds 1 to 20 with 0 differences, and with ktest, libctest, sh, cat, echo, ls, wc, grep, sort built by it: ktest 109 checks 0 failed, libctest 290 checks 0 failed, sh-tests 238 passed 0 failed.
+For the owners: the limits (48 nodes, static only, 3 levels) are numbers picked here; a lower node limit trades the size back.
+Traps inside an expanded function are reported in the caller. -O0 does not turn it off (cc has no levels).
+
+--- a/bin/cc/gen.c
++++ b/bin/cc/gen.c
+@@ -724,8 +724,69 @@
+   gen_expr(a);
+ }
+ 
++/* ---- small functions expanded where they are called ----
++ * Only the simplest kind: a static function whose whole body is `return E;`, with
++ * scalar parameters whose address is not taken, not variadic, not marked noinline.
++ * The arguments go into fresh wasm locals, the callee's parameters are pointed at those
++ * locals while E is generated here, and put back after. A function that is expanded
++ * at every call is never referenced, so it is not emitted at all. */
++enum { INLINE_NODES = 48, INLINE_PARAMS = 8, INLINE_DEPTH = 3 };
++static int inline_depth;
++static int expr_size(Node *n, int max) {
++  if (!n) return 0;
++  if (n->kind == N_STMTEXPR || n->kind == N_INITVAR || n->kind == N_VLASIZE || n->kind == N_VAARG) return max + 1;
++  if (n->kind == N_BUILTIN && (n->bid <= BI_ALLOCA || n->bid == BI_FRAME_ADDRESS) && n->bid != BI_UNREACHABLE && n->bid != BI_TRAP) return max + 1;
++  int s = 1 + expr_size(n->lhs, max);
++  if (s <= max) s += expr_size(n->rhs, max);
++  if (s <= max) s += expr_size(n->cond, max);
++  if (s <= max) s += expr_size(n->then, max);
++  if (s <= max) s += expr_size(n->els, max);
++  for (int i = 0; i < n->nargs && s <= max; i++) s += expr_size(n->args[i], max);
++  return s;
++}
++/* the E of `return E;` when the call n to f can be expanded in place, else NULL */
++static Node *inline_expr(Var *f, Node *n) {
++  Type *ft = f->ty, *rt = ft->base;
++  if (!f->is_def || !f->is_static || f->no_inline || f == fn || inline_depth >= INLINE_DEPTH) return NULL;
++  if (!ft->proto || !n->fty->proto || ft->variadic || n->nargs != ft->nparams || ft->nparams > INLINE_PARAMS || !same_type(n->fty, ft)) return NULL;
++  if (f->has_goto || f->has_vla || f->uses_va || f->locals.len != f->params.len) return NULL;
++  if (rt->kind == TY_VOID || is_memclass(rt)) return NULL;
++  for (int i = 0; i < f->params.len; i++) {
++    Var *p = f->params.p[i];
++    if (p->addr_taken || is_memclass(p->ty) || p->align > p->ty->align || (p->ty->qual & Q_VOLATILE)) return NULL;
++  }
++  Node *s = f->body;
++  while (s && s->kind == N_BLOCK && s->body && !s->body->next) s = s->body;
++  if (!s || s->kind != N_RETURN || !s->lhs) return NULL;
++  return expr_size(s->lhs, INLINE_NODES) <= INLINE_NODES ? s->lhs : NULL;
++}
++static void gen_inline(Var *f, Node *n, Node *e, int want) {
++  int np = f->params.len, tmp[INLINE_PARAMS], mem[INLINE_PARAMS], loc[INLINE_PARAMS];
++  for (int i = 0; i < np; i++) {
++    tmp[i] = new_local(wt(((Var *)f->params.p[i])->ty));
++    gen_expr(n->args[i]);
++    lset(tmp[i]);
++  }
++  for (int i = 0; i < np; i++) {
++    Var *p = f->params.p[i];
++    mem[i] = p->in_mem; loc[i] = p->local;
++    p->in_mem = 0; p->local = tmp[i];
++  }
++  inline_depth++;
++  if (want) gen_expr(e); else gen_void(e);
++  inline_depth--;
++  for (int i = 0; i < np; i++) {
++    Var *p = f->params.p[i];
++    p->in_mem = mem[i]; p->local = loc[i];
++  }
++}
++
+ static void gen_call(Node *n, int want) {
+   Type *fty = n->fty, *ret = fty->base;
++  if (n->lhs->kind == N_VAR && n->lhs->ty->kind == TY_FUNC) {
++    Node *e = inline_expr(n->lhs->var, n);
++    if (e) { gen_inline(n->lhs->var, n, e, want); return; }
++  }
+   if (n->lhs->kind == N_VAR && n->lhs->ty->kind == TY_FUNC && !n->lhs->var->is_def && !n->lhs->var->is_static &&
+       fty->proto && fty->nparams == 3 && n->nargs == 3 && is_ptr(ret)) {
+     const char *nm = n->lhs->var->name->name;
+--- a/bin/cc/parse.c
++++ b/bin/cc/parse.c
+@@ -2606,6 +2606,7 @@
+   if (a->weak) v->weak = 1;
+   if (a->noreturn || ds->noreturn) v->noreturn = 1;
+   if (a->used) v->used_attr = 1;
++  if (a->noinline) v->no_inline = 1;
+   if (a->imp_mod) v->import_module = a->imp_mod;
+   if (a->imp_name) v->import_name = a->imp_name;
+   if (a->exp_name) v->export_name = a->exp_name;
+--- a/bin/cc/cc.h
++++ b/bin/cc/cc.h
+@@ -236,7 +236,7 @@
+   Type *ty;
+   Tok *tok;
+   int is_local, is_param, is_static, is_extern, is_def, is_tentative, is_inline, is_func;
+-  int addr_taken, referenced, emitted, noreturn, weak, is_tls, used_attr, has_extern_decl;
++  int addr_taken, referenced, emitted, noreturn, weak, is_tls, used_attr, has_extern_decl, no_inline;
+   int align;
+   /* code generation */
+   int in_mem, local, frame_off, param_idx;
