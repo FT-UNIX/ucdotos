@@ -1,0 +1,12 @@
+161a162,170
+>   // GC nudge (variant): after a process memory of 4 MiB or more is dropped, make and drop one
+>   // untouched 256 MiB memory, which makes V8 collect soon (mem study 2.5); at most once a second.
+>   let nudgeAt = 0;
+>   const nudge = (P) => {
+>     const m = P.inst && P.inst.exports.memory;
+>     if (!m || m.buffer.byteLength < (4 << 20)) return;
+>     const now = performance.now(); if (now - nudgeAt < 1000) return; nudgeAt = now;
+>     setTimeout(() => { try { new WebAssembly.Memory({ initial: 4096 }); } catch { /* no room */ } }, 0);
+>   };
+162a172
+>     nudge(P);

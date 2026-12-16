@@ -1,0 +1,81 @@
+diff --git a/kernel/klib.c b/kernel/klib.c
+index a528571..15f2561 100644
+--- a/kernel/klib.c
++++ b/kernel/klib.c
+@@ -58,7 +58,16 @@ void *kmalloc(usize n) {
+       b->size |= 1;
+       return (u8 *)b + HDR;
+     }
++#ifdef KHEAP_TAIL
++    /* a free block that ends at the heap's end only needs the difference */
++    struct blk *last = NULL;
++    for (struct blk *b = free_list; b; b = b->next_free) last = b;
++    u32 short_by = need;
++    if (last && (u8 *)last + last->size == heap_end) short_by = need - last->size;
++    struct blk *nb = grow(short_by);
++#else
+     struct blk *nb = grow(need);
++#endif
+     if (!nb) return NULL;
+     nb->size |= 1; used += nb->size & ~1u;
+     kfree((u8 *)nb + HDR); /* insert (and merge) into the free list, then retry */
+@@ -89,4 +98,37 @@ void *krealloc(void *p, usize n) {
+   kfree(p);
+   return q;
+ }
++#ifdef KHEAP_INPLACE
++/* Grow the block at p in place to hold n bytes, using the free block right after it (and
++ * memory.grow when that block, or p itself, ends the heap). Returns 1 on success, 0 if the
++ * block cannot grow where it is (nothing changed). */
++int kextend(void *p, usize n) {
++  if (n > 0x7fffffff) return 0;
++  struct blk *b = (struct blk *)((u8 *)p - HDR);
++  u32 have = b->size & ~1u, need = (n + HDR + 15) & ~15u;
++  if (need <= have) return 1;
++  u8 *after = (u8 *)b + have;
++  struct blk **pp = &free_list, *nx = NULL;
++  for (struct blk *f = free_list; f; pp = &f->next_free, f = f->next_free)
++    if ((u8 *)f == after) { nx = f; break; } else if ((u8 *)f > after) break;
++  u32 room = have + (nx ? nx->size : 0);
++  u8 *end = (u8 *)b + room;
++  if (room < need && end != heap_end) return 0;
++  if (room < need) { /* the free space (if any) runs to the heap's end: grow the heap */
++    struct blk *g = grow(need - room);
++    if (!g) return 0;
++    room += g->size;
++  }
++  if (nx) *pp = nx->next_free; /* take the neighbour out of the free list */
++  used += room - have;
++  b->size = room | 1;
++  if (room - need >= 32) { /* give back what is left over */
++    b->size = need | 1;
++    struct blk *rest = (struct blk *)((u8 *)b + need);
++    rest->size = (room - need) | 1;
++    kfree((u8 *)rest + HDR);
++  }
++  return 1;
++}
++#endif
+ u32 kmem_used(void) { return used; }
+diff --git a/kernel/vfs.c b/kernel/vfs.c
+index 50c030b..821bd4c 100644
+--- a/kernel/vfs.c
++++ b/kernel/vfs.c
+@@ -763,9 +763,17 @@ static long reg_read(struct file *f, u32 ubuf, u32 len) {
+ }
+ static int reg_reserve(struct inode *i, u32 need) {
+   if (i->owned && need <= i->cap) return 0;
++#ifdef KHEAP_EXACT
++  { int kextend(void *, usize); u32 c = (need + 65535) & ~65535u;
++    if (c >= need && i->owned && i->data && kextend(i->data, c)) { i->cap = c; return 0; } }
++#endif
+   u64 cap = i->cap < 256 ? 256 : i->cap;
+   while (cap < need) cap *= 2;
+   if (cap > 0x7fffffff) cap = need; /* kmalloc refuses more than 2 GiB anyway */
++#ifdef KHEAP_INPLACE
++  { int kextend(void *, usize);
++    if (i->owned && i->data && kextend(i->data, cap)) { i->cap = cap; return 0; } }
++#endif
+   u8 *d = kmalloc(cap);
+   if (!d) return -ENOSPC;
+   if (i->size) memcpy(d, i->data, i->size);

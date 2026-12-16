@@ -1,0 +1,1190 @@
+diff --git a/boot/host.mjs b/boot/host.mjs
+index b3b5b79..59d57e8 100644
+--- a/boot/host.mjs
++++ b/boot/host.mjs
+@@ -100,6 +100,28 @@ const ZCOPY = new Uint8Array([
+   0x0a, ZCOPY_BODY.length + 2, 0x01, ZCOPY_BODY.length, ...ZCOPY_BODY,
+ ]);
+ 
++// ARENA prototype (measurement only). One per arena: it imports the kernel's memory "k" (0)
++// and the arena's memory "a" (1) and exports
++//   r(kdst, asrc, len)  copy arena -> kernel      w(adst, ksrc, len)  copy kernel -> arena
++//   z(adst, len)        zero a range of the arena g(pages) -> old size or -1: grow the arena
++// No range checks: only the kernel calls it, with offsets from its own chunk allocator.
++// Copies between an arena and a process use SHIM itself, with the arena in the place of "k".
++const AMOD_FN = [
++  [0x20, 0x00, 0x20, 0x01, 0x20, 0x02, 0xfc, 0x0a, 0x00, 0x01],     // r: memory.copy k <- a
++  [0x20, 0x00, 0x20, 0x01, 0x20, 0x02, 0xfc, 0x0a, 0x01, 0x00],     // w: memory.copy a <- k
++  [0x20, 0x00, 0x41, 0x00, 0x20, 0x01, 0xfc, 0x0b, 0x01],           // z: memory.fill a
++  [0x20, 0x00, 0x40, 0x01],                                         // g: memory.grow a
++].map((b) => [b.length + 2, 0x00, ...b, 0x0b]);
++const AMOD = new Uint8Array([
++  0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
++  0x01, 0x11, 0x03, 0x60, 0x03, 0x7f, 0x7f, 0x7f, 0x00, 0x60, 0x02, 0x7f, 0x7f, 0x00, 0x60, 0x01, 0x7f, 0x01, 0x7f, // types
++  0x02, 0x13, 0x02, 0x01, 0x6b, 0x03, 0x6d, 0x65, 0x6d, 0x02, 0x00, 0x00,             // import k.mem
++  0x01, 0x61, 0x03, 0x6d, 0x65, 0x6d, 0x02, 0x00, 0x00,                               // import a.mem
++  0x03, 0x05, 0x04, 0x00, 0x00, 0x01, 0x02,                                           // functions
++  0x07, 0x11, 0x04, 0x01, 0x72, 0x00, 0x00, 0x01, 0x77, 0x00, 0x01, 0x01, 0x7a, 0x00, 0x02, 0x01, 0x67, 0x00, 0x03, // exports r w z g
++  0x0a, AMOD_FN.reduce((n, f) => n + f.length, 1), 0x04, ...AMOD_FN.flat(),
++]);
++
+ export function checkSupport() {
+   const missing = [];
+   if (typeof WebAssembly !== 'object') missing.push('WebAssembly');
+@@ -115,8 +137,77 @@ export function checkSupport() {
+ // remote(url): how remote files are fetched (kernel/remote.c); a Promise of a fetch Response.
+ // The page passes fetch relative to its own folder; the Node tools read the build directory.
+ // onClipboard(text): the clipboard (clipd) has text for the computer's clipboard.
+-export async function boot({ kernel, initrd, cmdline = '', screen = null, log = () => {}, onIdle = () => {}, onFrame = () => {}, onPointerLock = () => {}, onClipboard = () => {}, debug = false, extend = null, store = null, storeFlags = 0, sound = {}, net = {}, remote = (url) => fetch(url) }) {
++export async function boot({ kernel, initrd, cmdline = '', screen = null, log = () => {}, onIdle = () => {}, onFrame = () => {}, onPointerLock = () => {}, onClipboard = () => {}, debug = false, extend = null, store = null, storeFlags = 0, sound = {}, net = {}, remote = (url) => fetch(url), arena = null }) {
+   const dec = new TextDecoder();
++  // ARENA prototype: switched on by the environment (Node tools) or by boot({ arena: { kb, ... } }).
++  // UCOS_ARENA=1 (threshold 256 KiB) or =KIB; UCOS_ARENA_CHUNK=KIB (256); UCOS_ARENA_CAP=KIB per
++  // UCOS_ARENA_ZERO=range: zero only what needs it; UCOS_ARENA_GROW=KIB an arena grows at a time (2048; 0:
++  // doubling); UCOS_ARENA_SPARE_MS=ms an empty arena is kept before it is dropped (0).
++  // arena (65536); UCOS_ARENA_MAX=arenas (8); UCOS_ARENA_DIRECT=0: copies to and from a process
++  // go through a kernel buffer; UCOS_ARENA_COMPACT=0: no compaction; UCOS_ARENA_KEEP=N empty
++  // arenas kept; UCOS_ARENA_CMIN=KIB an arena must waste before it is compacted (4096).
++  const env = (globalThis.process && globalThis.process.env) || {};
++  const ar = arena || (env.UCOS_ARENA && +env.UCOS_ARENA ? {
++    kb: +env.UCOS_ARENA > 1 ? +env.UCOS_ARENA : 256, chunkKb: +env.UCOS_ARENA_CHUNK || 256, capKb: +env.UCOS_ARENA_CAP || 65536,
++    max: +env.UCOS_ARENA_MAX || 8, direct: env.UCOS_ARENA_DIRECT !== '0', compact: env.UCOS_ARENA_COMPACT !== '0',
++    keep: +env.UCOS_ARENA_KEEP || 0, cminKb: env.UCOS_ARENA_CMIN !== undefined ? +env.UCOS_ARENA_CMIN : 4096,
++    range: env.UCOS_ARENA_ZERO === 'range', growKb: env.UCOS_ARENA_GROW !== undefined ? +env.UCOS_ARENA_GROW : 2048, spareMs: +env.UCOS_ARENA_SPARE_MS || 0 } : null);
++  if (ar && ar.kb) cmdline = `ucos.arena=${ar.kb},${ar.chunkKb || 256},${ar.capKb || 65536},${ar.max || 8},${(ar.direct === false ? 0 : 1) | (ar.compact === false ? 0 : 2) | (ar.range ? 4 : 0)},${ar.keep || 0},${ar.cminKb === undefined ? 4096 : ar.cminKb},${ar.growKb === undefined ? 2048 : ar.growKb},${ar.spareMs || 0} ` + cmdline;
++  const arenas = [];              // index -> { mem, slot, pairs: Map of process -> table slot }
++  const arenaSlots = [], pairSlots = [];
++  const arenaStat = { made: 0, dropped: 0, pairs: 0, tracked: 0, finalized: 0, peak: 0 };
++  // Counting memories that are still alive (measurement): every arena, and every process when asked.
++  const trackAll = !!env.UCOS_MEMTRACK;
++  const memRegistry = typeof FinalizationRegistry === 'function' ? new FinalizationRegistry(() => { arenaStat.finalized++; }) : null;
++  const track = (m) => { if (memRegistry) { memRegistry.register(m, 0); arenaStat.tracked++; arenaStat.peak = Math.max(arenaStat.peak, 1 + arenaStat.tracked - arenaStat.finalized); } };
++  function arenaNew(idx, maxPages) {
++    try {
++      const m = new WebAssembly.Memory({ initial: 0, maximum: maxPages });
++      const x = new WebAssembly.Instance(arenaModule, { k: { mem: k.memory }, a: { mem: m } }).exports;
++      const slot = arenaSlots.length ? arenaSlots.pop() : table.grow(4);
++      table.set(slot, x.r); table.set(slot + 1, x.w); table.set(slot + 2, x.z); table.set(slot + 3, x.g);
++      arenas[idx] = { mem: m, slot, pairs: new Map() };
++      arenaStat.made++;
++      track(m);
++      return slot;
++    } catch (e) {
++      if (debug) log(`[host] arena ${idx}: ${e && e.message}\n`);
++      return -12;
++    }
++  }
++  // Every reference goes: the table entries, the shims that import the memory, the object itself.
++  function arenaDrop(idx) {
++    const A = arenas[idx];
++    if (!A) return;
++    for (let j = 0; j < 4; j++) table.set(A.slot + j, null);
++    arenaSlots.push(A.slot);
++    for (const s of A.pairs.values()) { table.set(s, null); table.set(s + 1, null); pairSlots.push(s); }
++    arenas[idx] = null;
++    arenaStat.dropped++;
++  }
++  // A direct shim for one process and one arena, made the first time that process touches it.
++  function arenaPair(idx, pid) {
++    const A = arenas[idx], P = procs.get(pid);
++    if (!A || !P || !P.inst) return -3;
++    try {
++      const x = new WebAssembly.Instance(shimModule, { k: { mem: A.mem }, p: { mem: P.inst.exports.memory } }).exports;
++      const slot = pairSlots.length ? pairSlots.pop() : table.grow(2);
++      table.set(slot, x.i); table.set(slot + 1, x.o);
++      A.pairs.set(P, slot);
++      arenaStat.pairs++;
++      return slot;
++    } catch { return -12; }
++  }
++  // A process instance is gone (exit, exec, migrate): its direct shims hold its memory and the arenas'.
++  function arenaUnpair(P) {
++    for (const A of arenas) {
++      if (!A) continue;
++      const s = A.pairs.get(P);
++      if (s === undefined) continue;
++      table.set(s, null); table.set(s + 1, null); pairSlots.push(s);
++      A.pairs.delete(P);
++    }
++  }
+   let clipParts = null, clipLast = null; // pieces of the text on its way out, and the last whole one
+   // What the device reports, for sysinfo. Browsers that do not say get a 4 GiB default.
+   const deviceMemory = ((globalThis.navigator && globalThis.navigator.deviceMemory) || 4) * 2 ** 30;
+@@ -151,6 +242,7 @@ export async function boot({ kernel, initrd, cmdline = '', screen = null, log =
+   const shimModule = await WebAssembly.compile(SHIM);
+   const trampModule = await WebAssembly.compile(TRAMPOLINE);
+   const zcopyModule = await WebAssembly.compile(ZCOPY);
++  const arenaModule = await WebAssembly.compile(AMOD);
+   const procs = new Map();        // pid -> { pid, dead, wake, timer, slot }
+   const modules = new Map();      // cache of compiled programs
+   const freeSlots = [];
+@@ -171,6 +263,7 @@ export async function boot({ kernel, initrd, cmdline = '', screen = null, log =
+     epoch: () => Date.now(),
+     random() { crypto.getRandomValues(rnd); return rnd[0]; },
+     memory: () => deviceMemory,
++    arena_new: arenaNew, arena_drop: arenaDrop, arena_pair: arenaPair,
+     fb_dirty() { onFrame(); },
+     // /dev/dsp: samples go to the browser's audio thread, or a stand-in (boot/audio.mjs)
+     ...audio(() => k, { log, ...sound }),
+@@ -217,6 +310,7 @@ export async function boot({ kernel, initrd, cmdline = '', screen = null, log =
+       if (!P) return;
+       procs.delete(pid);
+       stop(P);
++      arenaUnpair(P);
+       if (P.slot !== undefined) freeSlots.push(P.slot);
+       if (procs.size === 0) queueMicrotask(() => { if (procs.size === 0) onIdle(); });
+     },
+@@ -231,7 +325,7 @@ export async function boot({ kernel, initrd, cmdline = '', screen = null, log =
+     exec(pid, ptr, len, cacheable) {
+       const old = procs.get(pid);
+       const P = { pid, dead: false, wake: null, timer: 0, slot: undefined };
+-      if (old) { P.slot = old.slot; old.slot = undefined; stop(old); }
++      if (old) { P.slot = old.slot; old.slot = undefined; stop(old); arenaUnpair(old); }
+       procs.set(pid, P);
+       load(P, ptr, len, cacheable);
+     },
+@@ -292,6 +386,7 @@ export async function boot({ kernel, initrd, cmdline = '', screen = null, log =
+     }
+     PP.slot = undefined;
+     stop(PP);
++    arenaUnpair(PP);
+     procs.set(pid, P);
+     queueMicrotask(() => run(P, '__migrate_resume'));
+     return 0;
+@@ -359,6 +454,7 @@ export async function boot({ kernel, initrd, cmdline = '', screen = null, log =
+     table.set(slot + 1, shim.exports.o);
+     table.set(slot + 2, shim.exports.s);
+     k.proc_attach(P.pid, slot, slot + 1, slot + 2);
++    if (trackAll) track(P.inst.exports.memory);
+   }
+   async function start(P, mod) {
+     if (P.dead) return;
+@@ -465,6 +561,7 @@ export async function boot({ kernel, initrd, cmdline = '', screen = null, log =
+   if (store) store.started();
+   return {
+     k, rc, procs,
++    arena: { list: arenas, stat: arenaStat, config: ar },
+     memory: k.memory,
+     // Screen: the kernel owns the pixels; the host only shows them.
+     frame() { return { addr: k.fb_addr(), width: k.fb_width(), height: k.fb_height() }; },
+diff --git a/kernel/fork.c b/kernel/fork.c
+index 814a767..f3d79b7 100644
+--- a/kernel/fork.c
++++ b/kernel/fork.c
+@@ -96,10 +96,12 @@ long sys_execve(u32 upath, u32 uargv, u32 uenvp) {
+   if (!exe) return lerr;
+   if ((exe->mode & S_IFMT) != S_IFREG) return -EACCES;
+   { long e = vfs_may_exec(exe); if (e) return e; } /* file system: execute bit by the enforcement level, or contents still loading from the store (-ERESTARTSYS) */
+-  if (exe->size < 8 || memcmp(exe->data, "\0asm", 4)) return -ENOEXEC;
++  { u8 magic[4]; if (exe->size < 8 || reg_kread(exe, 0, magic, 4) || memcmp(magic, "\0asm", 4)) return -ENOEXEC; }
+   u8 *args;
+   u32 len;
+-  if ((err = args_from_user(uargv, uenvp, &args, &len)) < 0) return err;
++  u8 *image = NULL; /* ARENA: as in proc_spawn */
++  if (IS_ARENA(exe) && (!(image = kmalloc(exe->size)) || reg_kread(exe, 0, image, exe->size))) { kfree(image); return -ENOMEM; }
++  if ((err = args_from_user(uargv, uenvp, &args, &len)) < 0) { kfree(image); return err; }
+   /* point of no return */
+   inode_get(exe); /* closing descriptors below must not free the program under us */
+   for (int i = 0; i < NFD; i++) {
+@@ -110,7 +112,7 @@ long sys_execve(u32 upath, u32 uargv, u32 uenvp) {
+     if (f->ino && f->ino->locks) fs_close_fd(f); /* file system: a close drops the process's record locks, as close(2) */
+     file_put(f); /* can hang up a terminal and kill us */
+   }
+-  if (cur->state != P_RUN) { kfree(args); inode_put(exe); return -ERESTARTSYS; }
++  if (cur->state != P_RUN) { kfree(args); kfree(image); inode_put(exe); return -ERESTARTSYS; }
+   if (cur->args) kfree(cur->args);
+   cur->args = args; cur->args_len = len;
+   const char *base = strrchr(path, '/');
+@@ -121,7 +123,8 @@ long sys_execve(u32 upath, u32 uargv, u32 uenvp) {
+   cur->in_sigsuspend = 0;
+   cur->sleep_until = 0;
+   cur->block_ms = -1;
+-  host_exec(cur->pid, exe->data, exe->size, !exe->owned);
++  if (image) { host_exec(cur->pid, image, exe->size, 0); kfree(image); }
++  else host_exec(cur->pid, exe->data, exe->size, !exe->owned);
+   inode_put(exe);
+   return -ERESTARTSYS;
+ }
+diff --git a/kernel/fs_sys.c b/kernel/fs_sys.c
+index 33da5e5..1f46798 100644
+--- a/kernel/fs_sys.c
++++ b/kernel/fs_sys.c
+@@ -150,6 +150,7 @@ static u32 dir_size(struct inode *i) { return i->dir ? 40 + 20 * i->dir->count :
+ static void put_ts(struct timespec *t, s64 kt) { t->tv_sec = KT_SEC(kt); t->tv_nsec = KT_NSEC(kt); }
+ static u64 blocks(struct inode *i) {
+   if (S_ISREG(i->mode) && i->priv) return remote_blocks(i); /* a remote file: what has arrived so far */
++  if (IS_ARENA(i)) return arena_blocks(i); /* the chunks held: a sparse file reports less than its size */
+   return S_ISREG(i->mode) ? ((u64)i->size + 511) / 512 : S_ISDIR(i->mode) ? 8 : 0;
+ }
+ static void fill_stat(struct stat *st, struct inode *i) {
+diff --git a/kernel/kernel.h b/kernel/kernel.h
+index e0e245c..6df1875 100644
+--- a/kernel/kernel.h
++++ b/kernel/kernel.h
+@@ -82,7 +82,7 @@ struct inode {
+   u32 ino, mode, uid, gid, nlink, size, cap;
+   u32 refs;     /* open files, cwds, bound sockets; freed when this and nlink are both 0 */
+   u8 *data;     /* file contents, or a symbolic link's target */
+-  u8 owned;     /* data was kmalloc'ed (not a slice of the initrd) */
++  u8 owned;     /* 1: data was kmalloc'ed (not a slice of the initrd); 2: ARENA prototype, contents are in arena chunks, data is the chunk table (arena.c) */
+   u8 kind;      /* 0, or a /proc or magic-link kind (procfs.c) */
+   u8 sflags;    /* persistence state (store.c) */
+   u8 spare;
+@@ -165,6 +165,22 @@ struct inode *vfs_cred_root(void);
+ s64 vfs_now(void);
+ int path_from_user(char *kdst, u32 usrc); /* copies at most VFS_PATH_MAX, 256 bytes at a time */
+ int reg_truncate(struct inode *i, u32 size);
++/* ARENA prototype (measurement only): a regular file that grows past arena_min bytes keeps
++ * its contents outside kernel memory, in chunks of separate WebAssembly memories
++ * (kernel/arena.c). arena_min 0 (the default) turns it off. Boot parameter ucos.arena=. */
++extern u32 arena_min;
++#define IS_ARENA(i) ((i)->owned == 2)
++void arena_setup(const char *cmdline);
++void arena_proc_attach(int pid);
++int arena_read(struct inode *i, u32 off, int user, u32 ptr, u32 len);  /* user 0: ptr is in kernel memory; 1: in the current process. 0 or -errno */
++int arena_write(struct inode *i, u32 off, int user, u32 ptr, u32 len);
++void arena_expose(struct inode *i, u32 from, u32 to);                  /* the size is about to grow from `from` to `to`: no stale bytes may show */
++void arena_trunc(struct inode *i, u32 size);                           /* size 0: the file holds nothing */
++u32 arena_blocks(struct inode *i);                                     /* 512-byte blocks held by i; NULL: by all files */
++int arena_status(char *buf, u32 cap);
++void reg_drop(struct inode *i);       /* free the contents wherever they are; the file is empty storage-wise */
++void reg_maybe_arena(struct inode *i); /* contents just arrived in kernel memory (store, remote): move them out if large */
++int reg_kread(struct inode *i, u32 off, void *dst, u32 len); /* contents into kernel memory; 0 or -errno */
+ void vfs_touch(struct inode *i, int what); /* 1 atime, 2 mtime, 4 ctime: set to now */
+ void vfs_changed(struct inode *i);         /* metadata changed: tell the store */
+ long fs_syscall(long nr, long a, long b, long c, long d, long e); /* -ENOSYS if not a file system call */
+diff --git a/kernel/main.c b/kernel/main.c
+index 817c76a..b094b13 100644
+--- a/kernel/main.c
++++ b/kernel/main.c
+@@ -27,6 +27,7 @@ EXPORT(kmain) int kmain(u8 *initrd, u32 initrd_len, const char *cmdline) {
+     if (!strncmp(c, " -- ", 4)) break; /* init's own arguments follow */
+     if (!strncmp(c, "ucos.admin=", 11) && (c == cmdline || c[-1] == ' ')) vfs_admin = c[11] == '1';
+   }
++  arena_setup(cmdline); /* ARENA prototype */
+   for (const char *c = cmdline; c && *c; c++) /* kernel command line: init=/path */
+     if (!strncmp(c, "init=", 5) && (c == cmdline || c[-1] == ' ')) {
+       u32 n = 0;
+diff --git a/kernel/proc.c b/kernel/proc.c
+index 9fc7bf6..46b2fe0 100644
+--- a/kernel/proc.c
++++ b/kernel/proc.c
+@@ -100,9 +100,11 @@ int proc_spawn(struct proc *parent, const char *path, u8 *args, u32 args_len, co
+   if (!exe) return lerr;
+   if ((exe->mode & S_IFMT) != S_IFREG) return -EACCES;
+   { int e = vfs_may_exec(exe); if (e) return e; } /* file system: no execute bit, or contents still loading (kernel/vfs.c) */
+-  if (exe->size < 8 || memcmp(exe->data, "\0asm", 4)) return -ENOEXEC;
++  { u8 magic[4]; if (exe->size < 8 || reg_kread(exe, 0, magic, 4) || memcmp(magic, "\0asm", 4)) return -ENOEXEC; }
++  u8 *image = NULL; /* ARENA: the host compiles from kernel memory, so the program is copied in for the call */
++  if (IS_ARENA(exe) && (!(image = kmalloc(exe->size)) || reg_kread(exe, 0, image, exe->size))) { kfree(image); return -ENOMEM; }
+   int pid = pid_alloc();
+-  if (!pid) return -EAGAIN;
++  if (!pid) { kfree(image); return -EAGAIN; }
+   struct proc *p = &procs[pid];
+   memset(p, 0, sizeof *p);
+   p->pid = pid;
+@@ -130,7 +132,8 @@ int proc_spawn(struct proc *parent, const char *path, u8 *args, u32 args_len, co
+     sig_fork_copy(p, parent);
+     sig_exec_reset(p);
+   }
+-  host_spawn(pid, exe->data, exe->size, !exe->owned);
++  if (image) { host_spawn(pid, image, exe->size, 0); kfree(image); } /* the host has taken its copy by the time the call returns */
++  else host_spawn(pid, exe->data, exe->size, !exe->owned);
+   return pid;
+ }
+ static void proc_free(struct proc *p) {
+@@ -204,6 +207,7 @@ long proc_wait(int pid, u32 ustatus, int options) {
+ EXPORT(set_current) void set_current(int pid) { cur = &procs[pid]; }
+ EXPORT(proc_attach) void proc_attach(int pid, copy_fn in, copy_fn out, size_fn pages) {
+   procs[pid].copy_in = in; procs[pid].copy_out = out; procs[pid].mem_pages = pages;
++  arena_proc_attach(pid);
+ }
+ /* the host reports how long the process ran since it was last resumed */
+ EXPORT(proc_account) void proc_account(int pid, double ms) { procs[pid].cpu_ms += ms; }
+diff --git a/kernel/procfs.c b/kernel/procfs.c
+index 444f281..d6ed982 100644
+--- a/kernel/procfs.c
++++ b/kernel/procfs.c
+@@ -208,6 +208,7 @@ struct file *procfs_open(struct inode *i, int flags) {
+     mem_figures(&total, &free);
+     ADD("MemTotal:       %8llu kB\nMemFree:        %8llu kB\nMemAvailable:   %8llu kB\nBuffers:        %8u kB\nCached:                0 kB\nSwapTotal:             0 kB\nSwapFree:              0 kB\n",
+         total >> 10, free >> 10, free >> 10, kmem_used() >> 10);
++    if (arena_min) { ADD("KernelMemory:   %8u kB\n", (u32)__builtin_wasm_memory_size(0) * 64); if (g->len < g->cap) { u32 w_ = arena_status(g->text + g->len, g->cap - g->len); g->len += w_ < g->cap - g->len ? w_ : g->cap - g->len - 1; } }
+     break;
+   }
+   case G_MOUNTS: ADD("ucosfs / ucosfs rw,relatime 0 0\nproc /proc proc rw 0 0\n"); break;
+diff --git a/kernel/remote.c b/kernel/remote.c
+index 00e6ee5..855a02d 100644
+--- a/kernel/remote.c
++++ b/kernel/remote.c
+@@ -134,8 +134,9 @@ u32 remote_blocks(struct inode *i) {
+ static void finish(struct remote *r, int ok) {
+   struct inode *i = r->ino;
+   if (ok) {
+-    if (i->owned) kfree(i->data);
++    reg_drop(i);
+     i->data = r->buf; i->size = i->cap = r->size; i->owned = 1;
++    reg_maybe_arena(i);
+     i->priv = NULL; /* an ordinary file from now on */
+     r->failed = 0;
+   } else {
+@@ -267,7 +268,7 @@ static const char *word(const char *p, const char *end, const char **w, u32 *n)
+ }
+ void remote_init(void) {
+   struct inode *m = vfs_lookup(vfs_root, MANIFEST);
+-  if (!m || (m->mode & S_IFMT) != S_IFREG) return;
++  if (!m || (m->mode & S_IFMT) != S_IFREG || IS_ARENA(m)) return;
+   const char *p = (const char *)m->data, *end = p + m->size;
+   int n = 0;
+   while (p < end) {
+diff --git a/kernel/store.c b/kernel/store.c
+index 4442557..df9e157 100644
+--- a/kernel/store.c
++++ b/kernel/store.c
+@@ -334,7 +334,14 @@ EXPORT(store_drain) u32 store_drain(u32 budget) {
+       for (; b * BLK < hi && data < budget; b++) {
+         u8 k[12];
+         u32 off = b * BLK, len = i->size - off < BLK ? i->size - off : BLK;
+-        emit(&batch, &blen, &bcap, &bops, OP_PUT, k, key_b(k, i->sid, b), i->data + off, len);
++        const u8 *src = i->data + off;
++        if (IS_ARENA(i)) { /* ARENA: the block comes back into kernel memory for the batch */
++          static u8 *xb;
++          if (!xb && !(xb = kmalloc(BLK))) break;
++          if (reg_kread(i, off, xb, len)) break;
++          src = xb;
++        }
++        emit(&batch, &blen, &bcap, &bops, OP_PUT, k, key_b(k, i->sid, b), src, len);
+         data += len;
+       }
+       dhi = b * BLK; dlo = dlo / BLK * BLK;
+@@ -484,10 +491,11 @@ EXPORT(store_filled) void store_filled(u32 sid, int ok) {
+   if (i && (i->sflags & S_LAZY)) {
+     if (!ok) { /* the store lost it: an empty file, said loudly, rather than a hang */
+       kprintf("[store] contents of inode %u could not be read; the file is now empty\n", i->ino);
+-      if (i->owned) kfree(i->data);
+-      i->data = NULL; i->size = i->cap = 0; i->owned = 0;
++      reg_drop(i);
++      i->size = 0;
+     } else fetch_bytes += i->size;
+     i->sflags &= ~(S_LAZY | S_FETCH);
++    if (ok) reg_maybe_arena(i);
+   }
+   wq_wake(&fetch_wq);
+ }
+@@ -516,7 +524,7 @@ static void bound(const char *path, int on) {
+ }
+ static void read_config(void) { /* /etc/ucos/persist.conf: lines "skip PATH" or "persist PATH" */
+   struct inode *c = vfs_lookup(vfs_root, "/etc/ucos/persist.conf");
+-  if (!c || !S_ISREG(c->mode) || !c->data) { for (u32 k = 0; k < 4; k++) bound(skip_default[k], 0); return; }
++  if (!c || !S_ISREG(c->mode) || !c->data || IS_ARENA(c)) { for (u32 k = 0; k < 4; k++) bound(skip_default[k], 0); return; }
+   char line[VFS_PATH_MAX];
+   for (u32 off = 0; off < c->size;) {
+     u32 n = 0;
+@@ -562,8 +570,8 @@ static void apply_meta(struct inode *i, const u8 *v, u32 vl) {
+   i->mode = mode; i->uid = uid; i->gid = gid;
+   memcpy(&i->atime, v + 20, 8); memcpy(&i->mtime, v + 28, 8); memcpy(&i->ctime, v + 36, 8);
+   if (S_ISREG(mode) && (fl & MF_DATA)) {
+-    if (i->owned) kfree(i->data);
+-    i->data = NULL; i->owned = 0; i->cap = 0; i->size = size;
++    reg_drop(i);
++    i->size = size;
+     i->sflags |= S_DATAOK;
+     if (size) i->sflags |= S_LAZY;
+   }
+diff --git a/kernel/vfs.c b/kernel/vfs.c
+index 50c030b..66879b4 100644
+--- a/kernel/vfs.c
++++ b/kernel/vfs.c
+@@ -134,7 +134,7 @@ static struct inode *inode_alloc(u32 mode) {
+ static void inode_free(struct inode *i) {
+   vfs_ninodes--;
+   store_forget(i);
+-  if (i->owned) kfree(i->data);
++  reg_drop(i);
+   if (i->dir) kfree(i->dir->tab); /* the dirdata itself is part of the inode block */
+   locks_free(i); /* also forgets the inode in the lock bookkeeping */
+   kfree(i);
+@@ -750,11 +750,39 @@ void vfs_init(void) {
+ }
+ 
+ /* ---- regular files ---- */
++/* ARENA prototype: see kernel.h and arena.c */
++void reg_drop(struct inode *i) {
++  if (IS_ARENA(i)) arena_trunc(i, 0);
++  else if (i->owned) kfree(i->data);
++  i->data = NULL; i->cap = 0; i->owned = 0;
++}
++static int reg_to_arena(struct inode *i) {
++  if (IS_ARENA(i)) return 0;
++  if (!S_ISREG(i->mode) || i->kind || i->priv || (i->sflags & S_LAZY_BIT)) return -EINVAL; /* not loaded yet, or not a plain file */
++  u8 *old = i->data, was = i->owned;
++  u32 cap = i->cap;
++  i->data = NULL; i->cap = 0; i->owned = 2; /* data is the chunk table from here on */
++  if (i->size && arena_write(i, 0, 0, (u32)(usize)old, i->size)) { /* no room: it stays inside */
++    arena_trunc(i, 0);
++    i->data = old; i->cap = cap; i->owned = was;
++    return -ENOSPC;
++  }
++  if (was) kfree(old);
++  return 0;
++}
++void reg_maybe_arena(struct inode *i) { if (arena_min && i->size > arena_min) reg_to_arena(i); }
++int reg_kread(struct inode *i, u32 off, void *dst, u32 len) {
++  if ((u64)off + len > i->size) return -EINVAL;
++  if (IS_ARENA(i)) return arena_read(i, off, 0, (u32)(usize)dst, len);
++  memcpy(dst, i->data + off, len);
++  return 0;
++}
+ static long reg_read(struct file *f, u32 ubuf, u32 len) {
+   struct inode *i = f->ino;
+   if (f->off >= i->size) return 0;
+   if (len > i->size - f->off) len = i->size - f->off;
+-  if (copy_to_user(ubuf, i->data + f->off, len)) return -EFAULT;
++  if (IS_ARENA(i)) { if (arena_read(i, f->off, 1, ubuf, len)) return -EFAULT; }
++  else if (copy_to_user(ubuf, i->data + f->off, len)) return -EFAULT;
+   f->off += len;
+   /* access time, "relatime" without the 24-hour rule: only when the file changed since
+    * it was last read, so a read of an unchanged file never reads the clock */
+@@ -781,10 +809,21 @@ static long reg_write(struct file *f, u32 ubuf, u32 len) {
+   if (!user_ok(ubuf, len)) return -EFAULT; /* before growing the file for nothing */
+   if ((u64)f->off + len > 0xffffffffu) return -ENOSPC;
+   if (i->sflags & S_PERSIST_BIT) { long e = store_room(i, f->off + len); if (e) return e; } /* the browser's storage is full */
+-  if (reg_reserve(i, f->off + len)) return -ENOSPC;
+   u32 lo = f->off;
++  if (arena_min && !IS_ARENA(i) && f->off + len > arena_min) reg_to_arena(i); /* if it cannot move, it stays inside */
++  if (IS_ARENA(i)) {
++    /* bytes past the size are zero in every chunk (truncate keeps it so), so a hole needs no work */
++    if (f->off > i->size) lo = i->size;
++    int e = arena_write(i, f->off, 1, ubuf, len);
++    if (e) { /* a chunk could not be had part of the way: nothing past the size may stay behind */
++      if (e != -EFAULT && f->off + len > i->size) { if (i->size) arena_trunc(i, i->size); else reg_drop(i); }
++      return e == -EFAULT ? -EFAULT : -ENOSPC;
++    }
++  } else {
++  if (reg_reserve(i, f->off + len)) return -ENOSPC;
+   if (f->off > i->size) { lo = i->size; memset(i->data + i->size, 0, f->off - i->size); }
+   if (copy_from_user(i->data + f->off, ubuf, len)) return -EFAULT;
++  }
+   f->off += len;
+   if (f->off > i->size) i->size = f->off;
+   i->mtime = i->ctime = vfs_now();
+@@ -803,6 +842,12 @@ const struct fops dir_fops = {NULL, NULL, always_ready, dir_close, NULL};
+ int reg_truncate(struct inode *i, u32 size) {
+   u32 old = i->size;
+   if (size > i->size && (i->sflags & S_PERSIST_BIT)) { long e = store_room(i, size); if (e) return e; }
++  if (arena_min && !IS_ARENA(i) && size > arena_min) reg_to_arena(i);
++  if (IS_ARENA(i)) {
++    if (size < i->size) arena_trunc(i, size); /* frees whole chunks past the end, zeroes the rest of the last one */
++    else if (size > i->size) arena_expose(i, i->size, size);
++    if (!size) i->owned = 0; /* empty: an ordinary file again (data is NULL, cap 0) */
++  } else
+   if (size > i->size) { if (reg_reserve(i, size)) return -ENOSPC; memset(i->data + i->size, 0, size - i->size); }
+   i->size = size;
+   i->mtime = i->ctime = vfs_now();
+diff --git a/kernel/arena.c b/kernel/arena.c
+new file mode 100644
+index 0000000..039005c
+--- /dev/null
++++ b/kernel/arena.c
+@@ -0,0 +1,326 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++/* ARENA prototype (measurement only, not for main).
++ *
++ * The contents of a large regular file live outside the kernel's memory, in "arenas". An
++ * arena is a WebAssembly memory the host makes on request. The kernel reaches it through a
++ * small wasm module that imports the arena and the kernel's memory (boot/host.mjs, AMOD), so
++ * a copy is a wasm-to-wasm call, as with the per-process copy shim. An arena is cut into
++ * fixed chunks. The kernel keeps the allocator: which chunks are free, and which file owns
++ * each used one. An arena whose last chunk is freed is dropped: the kernel tells the host,
++ * the host clears every reference, and the engine can free the whole memory.
++ *
++ * A file kept this way has inode->owned == 2. inode->data then points to a table of u32:
++ * t[0] is the number of chunks held, t[1 + c] names the chunk that holds bytes
++ * [c * chunk, (c + 1) * chunk) of the file, 0 for a hole. inode->cap is the number of
++ * entries after t[0]. Invariant: in every chunk, bytes past the file's size are zero.
++ *
++ * Boot parameter: ucos.arena=MIN,CHUNK,CAP,MAX,FLAGS,KEEP,CMIN,GROW,SPARE (KiB, KiB, KiB,
++ * count, bits, count, KiB, KiB, ms). MIN 0 or no parameter: off. FLAGS: 1 direct copies
++ * between an arena and a process (one copy; else through a kernel buffer, two copies),
++ * 2 compaction, 4 zero only the ranges that need it. GROW: how much an arena's memory grows at
++ * a time, 0 for doubling. SPARE: an arena that became empty is kept this long before it is
++ * dropped (one at most), 0 for not at all.
++ *
++ * With FLAGS 4 the invariant is weaker: bytes past the file's size are unspecified, and
++ * whatever makes them visible zeroes them first (a write past the end, a truncate up, a write
++ * into a hole in a reused chunk). A file written front to back then never zeroes anything. */
++#include "kernel.h"
++#include "net.h" /* timers */
++
++#define NARENA 8
++#define BOUNCE 65536u
++
++HOST(arena_new) int host_arena_new(int idx, u32 max_pages); /* table slot of r, w, z, g; or -errno */
++HOST(arena_drop) void host_arena_drop(int idx);
++HOST(arena_pair) int host_arena_pair(int idx, int pid);     /* table slot of in, out (arena <-> process); or -errno */
++
++typedef void (*acopy_fn)(u32 dst, u32 src, u32 len);
++typedef void (*afill_fn)(u32 dst, u32 len);
++typedef int (*agrow_fn)(u32 pages);
++struct owner { struct inode *ino; u32 idx; };
++struct arena {
++  u8 live, dirty, spare; /* dirty: a chunk was freed since the last settle; spare: empty, waiting to be dropped */
++  acopy_fn rd, wr;      /* rd(kernel dst, arena src, len), wr(arena dst, kernel src, len) */
++  afill_fn zero;
++  agrow_fn grow;
++  u32 pages;            /* size of the memory now */
++  u32 limit;            /* chunks this arena can ever hold */
++  u32 hwm;              /* chunks handed out at least once: [0, hwm) */
++  u32 used, nfree;
++  u32 *free;            /* stack of freed chunks below hwm (their bytes are stale) */
++  struct owner *own;    /* per chunk: the file and the position in it; ino NULL when free */
++};
++static struct arena arenas[NARENA];
++static u32 pair[NPROC][NARENA]; /* table slot of the direct shim for (process, arena), 0: none yet */
++static u8 bounce[BOUNCE];
++
++u32 arena_min;
++static u32 a_shift = 18, a_chunk = 1u << 18, a_cap_kb = 65536, a_max = NARENA, a_flags = 3, a_keep, a_cmin = 4u << 20;
++static u32 a_grow = 32, a_spare_ms; /* pages; ms */
++static u32 st_made, st_dropped, st_moved, st_compactions, st_reused;
++static struct ktimer spare_timer;
++
++static void spare_fire(void *arg);
++void arena_expose(struct inode *i, u32 from, u32 to);
++void arena_setup(const char *cmdline) {
++  for (const char *c = cmdline; c && *c; c++) {
++    if (!strncmp(c, " -- ", 4)) break;
++    if (strncmp(c, "ucos.arena=", 11) || (c != cmdline && c[-1] != ' ')) continue;
++    u32 v[9] = {0, 256, 65536, NARENA, 3, 0, 4096, 2048, 0};
++    const char *d = c + 11;
++    for (int k = 0; k < 9; k++) {
++      if (*d < '0' || *d > '9') break;
++      u32 n = 0;
++      while (*d >= '0' && *d <= '9') n = n * 10 + (*d++ - '0');
++      v[k] = n;
++      if (*d == ',') d++;
++    }
++    u32 sh = 12; /* chunk: a power of two, 4 KiB to 16 MiB */
++    while (sh < 24 && (1u << sh) < (v[1] << 10)) sh++;
++    a_shift = sh; a_chunk = 1u << sh;
++    a_cap_kb = v[2] < (a_chunk >> 10) ? (a_chunk >> 10) : v[2];
++    if (a_cap_kb > (1u << 21)) a_cap_kb = 1u << 21; /* 2 GiB */
++    a_max = v[3] < 1 ? 1 : v[3] > NARENA ? NARENA : v[3];
++    a_flags = v[4]; a_keep = v[5]; a_cmin = v[6] << 10;
++    a_grow = (v[7] + 63) >> 6; a_spare_ms = v[8];
++    arena_min = v[0] << 10;
++    return;
++  }
++}
++void arena_proc_attach(int pid) { memset(pair[pid], 0, sizeof pair[pid]); } /* a new instance: the host has let its shims go */
++
++static inline u32 mkref(int a, u32 c) { return (((u32)a << 24) | c) + 1; }
++static inline int ref_a(u32 r) { return (r - 1) >> 24; }
++static inline u32 ref_c(u32 r) { return (r - 1) & 0xffffff; }
++static inline u32 ref_off(u32 r) { return ref_c(r) << a_shift; }
++static inline u32 *tab(struct inode *i) { return (u32 *)(void *)i->data; }
++
++static int arena_make(int idx) {
++  struct arena *A = &arenas[idx];
++  u32 limit = (u32)(((u64)a_cap_kb << 10) >> a_shift);
++  if (limit > 0xffffff) limit = 0xffffff;
++  u32 *fr = kmalloc(limit * sizeof *fr);
++  struct owner *ow = kzalloc(limit * sizeof *ow);
++  if (!fr || !ow) { kfree(fr); kfree(ow); return -ENOMEM; }
++  int slot = host_arena_new(idx, (u32)(((u64)limit << a_shift) + 65535) >> 16);
++  if (slot <= 0) { kfree(fr); kfree(ow); return -ENOMEM; }
++  memset(A, 0, sizeof *A);
++  A->rd = (acopy_fn)(usize)slot; A->wr = (acopy_fn)(usize)(slot + 1);
++  A->zero = (afill_fn)(usize)(slot + 2); A->grow = (agrow_fn)(usize)(slot + 3);
++  A->limit = limit; A->free = fr; A->own = ow; A->live = 1;
++  st_made++;
++  return 0;
++}
++static void arena_unmake(int idx) {
++  struct arena *A = &arenas[idx];
++  host_arena_drop(idx);
++  kfree(A->free); kfree(A->own);
++  memset(A, 0, sizeof *A);
++  for (int p = 0; p < NPROC; p++) pair[p][idx] = 0;
++  st_dropped++;
++}
++/* A chunk for (ino, idx), in any arena but excl. *fresh: its bytes are zero already. */
++static u32 chunk_alloc(struct inode *ino, u32 idx, int excl, int *fresh) {
++  for (int pass = 0; pass < 2; pass++) {
++    for (int a = 0; a < (int)a_max; a++) {
++      struct arena *A = &arenas[a];
++      if (a == excl) continue;
++      if (!A->live) {
++        if (!pass || arena_make(a)) continue; /* second pass: no live arena has room, make one */
++      }
++      u32 c;
++      if (A->spare) { A->spare = 0; st_reused++; }
++      if (A->nfree) { c = A->free[--A->nfree]; *fresh = 0; }
++      else if (A->hwm < A->limit) {
++        u32 need = (u32)((((u64)A->hwm + 1) << a_shift) + 65535) >> 16;
++        if (need > A->pages) {
++          u32 top = (u32)(((u64)A->limit << a_shift) + 65535) >> 16;
++          u32 want = a_grow ? A->pages + a_grow : A->pages * 2;
++          if (want < need) want = need;
++          if (want > top) want = top;
++          if (A->grow(want - A->pages) < 0) {
++            if (A->grow(need - A->pages) < 0) { A->limit = A->hwm; if (!A->used && !A->hwm) arena_unmake(a); continue; } /* the engine refused: this arena is full */
++            want = need;
++          }
++          A->pages = want;
++        }
++        c = A->hwm++; *fresh = 1;
++      } else continue;
++      A->used++;
++      A->own[c].ino = ino; A->own[c].idx = idx;
++      return mkref(a, c);
++    }
++  }
++  return 0;
++}
++static void chunk_free(u32 r) {
++  struct arena *A = &arenas[ref_a(r)];
++  u32 c = ref_c(r);
++  A->own[c].ino = NULL;
++  A->free[A->nfree++] = c;
++  A->used--;
++  A->dirty = 1;
++}
++/* Move every chunk of arena a into the others, then drop it. Stops early if there is no room. */
++static void arena_compact(int a) {
++  struct arena *A = &arenas[a];
++  st_compactions++;
++  for (u32 c = 0; c < A->hwm && A->used; c++) {
++    struct inode *ino = A->own[c].ino;
++    if (!ino) continue;
++    int fresh;
++    u32 idx = A->own[c].idx, r = chunk_alloc(ino, idx, a, &fresh);
++    if (!r) return;
++    struct arena *B = &arenas[ref_a(r)];
++    for (u32 o = 0; o < a_chunk; o += BOUNCE) {
++      u32 n = a_chunk - o < BOUNCE ? a_chunk - o : BOUNCE;
++      A->rd((u32)(usize)bounce, (c << a_shift) + o, n);
++      B->wr(ref_off(r) + o, (u32)(usize)bounce, n);
++    }
++    tab(ino)[1 + idx] = r;
++    A->own[c].ino = NULL; A->used--; A->free[A->nfree++] = c;
++    st_moved++;
++  }
++}
++/* The spare arena's time is up: if nothing took it, it goes. Runs outside any system call. */
++static void spare_fire(void *arg) {
++  (void)arg;
++  for (int a = 0; a < NARENA; a++) if (arenas[a].live && arenas[a].spare && !arenas[a].used) arena_unmake(a);
++}
++/* After chunks were freed: drop the arenas that became empty, compact the ones mostly empty. */
++static void arena_settle(void) {
++  for (int a = 0; a < NARENA; a++) {
++    struct arena *A = &arenas[a];
++    if (!A->live || !A->dirty) continue;
++    A->dirty = 0;
++    if (A->used && (a_flags & 2) && A->used * 4 <= A->hwm && (u64)(A->hwm - A->used) << a_shift >= a_cmin) arena_compact(a);
++    if (A->used) continue;
++    u32 empty = 0, spares = 0;
++    for (int b = 0; b < NARENA; b++) if (b != a && arenas[b].live && !arenas[b].used) { empty++; spares += arenas[b].spare; }
++    if (empty < a_keep || (a_spare_ms && !spares)) { /* kept, empty, for the next file: for good, or for a while */
++      A->nfree = 0;
++      for (u32 c = A->hwm; c-- > 0;) A->free[A->nfree++] = c;
++      if (empty >= a_keep) { A->spare = 1; timer_set(&spare_timer, a_spare_ms, spare_fire, NULL); }
++      continue;
++    }
++    arena_unmake(a);
++  }
++}
++
++static copy_fn pair_get(int a, int out) {
++  u32 s = pair[cur->pid][a];
++  if (!s) {
++    int r = host_arena_pair(a, cur->pid);
++    if (r <= 0) return NULL;
++    pair[cur->pid][a] = s = r;
++  }
++  return (copy_fn)(usize)(s + out);
++}
++/* user 0: ptr is in kernel memory. user 1: in the current process. 0 or -EFAULT. */
++int arena_read(struct inode *i, u32 off, int user, u32 ptr, u32 len) {
++  u32 *t = tab(i), mask = a_chunk - 1;
++  while (len) {
++    u32 c = off >> a_shift, o = off & mask, n = len < a_chunk - o ? len : a_chunk - o;
++    u32 r = t && c < i->cap ? t[1 + c] : 0;
++    if (!r) { /* a hole */
++      if (!user) memset((void *)(usize)ptr, 0, n);
++      else {
++        memset(bounce, 0, n < BOUNCE ? n : BOUNCE);
++        for (u32 d = 0; d < n; d += BOUNCE) if (copy_to_user(ptr + d, bounce, n - d < BOUNCE ? n - d : BOUNCE)) return -EFAULT;
++      }
++    } else {
++      struct arena *A = &arenas[ref_a(r)];
++      copy_fn f;
++      if (!user) A->rd(ptr, ref_off(r) + o, n);
++      else if ((a_flags & 1) && (f = pair_get(ref_a(r), 1))) { if (f(ptr, ref_off(r) + o, n)) return -EFAULT; }
++      else for (u32 d = 0; d < n; d += BOUNCE) {
++        u32 m = n - d < BOUNCE ? n - d : BOUNCE;
++        A->rd((u32)(usize)bounce, ref_off(r) + o + d, m);
++        if (copy_to_user(ptr + d, bounce, m)) return -EFAULT;
++      }
++    }
++    off += n; ptr += n; len -= n;
++  }
++  return 0;
++}
++/* 0, -EFAULT, or -ENOSPC (no chunk: the caller must cut back what lies past the size) */
++int arena_write(struct inode *i, u32 off, int user, u32 ptr, u32 len) {
++  u32 mask = a_chunk - 1;
++  if (off > i->size) arena_expose(i, i->size, off); /* the gap up to the write becomes part of the file */
++  while (len) {
++    u32 c = off >> a_shift, o = off & mask, n = len < a_chunk - o ? len : a_chunk - o;
++    if (!i->data || c >= i->cap) { /* the table grows */
++      u32 cap = i->cap < 16 ? 16 : i->cap;
++      while (cap <= c) cap *= 2;
++      u32 *nt = kzalloc((1 + cap) * sizeof *nt);
++      if (!nt) return -ENOSPC;
++      if (i->data) { memcpy(nt, i->data, (1 + i->cap) * sizeof *nt); kfree(i->data); }
++      i->data = (u8 *)nt; i->cap = cap;
++    }
++    u32 *t = tab(i), r = t[1 + c];
++    if (!r) {
++      int fresh;
++      r = chunk_alloc(i, c, -1, &fresh);
++      if (!r) return -ENOSPC;
++      t[1 + c] = r; t[0]++;
++      if (!fresh && n != a_chunk) { /* a reused chunk holds old bytes */
++        struct arena *Z = &arenas[ref_a(r)];
++        if (!(a_flags & 4)) Z->zero(ref_off(r), a_chunk);
++        else {
++          u64 base = (u64)c << a_shift; /* in the file */
++          if (o) Z->zero(ref_off(r), o); /* below the write: it was a hole */
++          if (base + o + n < i->size) { /* above it, as far as the file reaches: also a hole */
++            u64 end = i->size - base < a_chunk ? i->size - base : a_chunk;
++            Z->zero(ref_off(r) + o + n, (u32)end - o - n);
++          }
++        }
++      }
++    }
++    struct arena *A = &arenas[ref_a(r)];
++    copy_fn f;
++    if (!user) A->wr(ref_off(r) + o, ptr, n);
++    else if ((a_flags & 1) && (f = pair_get(ref_a(r), 0))) { if (f(ref_off(r) + o, ptr, n)) return -EFAULT; }
++    else for (u32 d = 0; d < n; d += BOUNCE) {
++      u32 m = n - d < BOUNCE ? n - d : BOUNCE;
++      if (copy_from_user(bounce, ptr + d, m)) return -EFAULT;
++      A->wr(ref_off(r) + o + d, (u32)(usize)bounce, m);
++    }
++    off += n; ptr += n; len -= n;
++  }
++  return 0;
++}
++/* FLAGS 4: the file is about to reach from `from` (its size) up to `to`. Only the chunk that
++ * holds the old end can have stale bytes there: every chunk past it was freed by truncate. */
++void arena_expose(struct inode *i, u32 from, u32 to) {
++  if (!(a_flags & 4)) return;
++  u32 *t = tab(i), c = from >> a_shift, o = from & (a_chunk - 1);
++  if (!o || !t || c >= i->cap || !t[1 + c]) return;
++  u32 n = to - from < a_chunk - o ? to - from : a_chunk - o;
++  arenas[ref_a(t[1 + c])].zero(ref_off(t[1 + c]) + o, n);
++}
++/* Free the chunks past size and zero the rest of the last one. size 0: the table goes too. */
++void arena_trunc(struct inode *i, u32 size) {
++  u32 *t = tab(i);
++  if (!t) return;
++  u32 keep = (u32)(((u64)size + a_chunk - 1) >> a_shift);
++  for (u32 c = keep; c < i->cap && t[0]; c++) if (t[1 + c]) { chunk_free(t[1 + c]); t[1 + c] = 0; t[0]--; }
++  if (!size) { kfree(t); i->data = NULL; i->cap = 0; }
++  else if (!(a_flags & 4) && (size & (a_chunk - 1)) && keep - 1 < i->cap && t[keep]) {
++    u32 r = t[keep], o = size & (a_chunk - 1);
++    arenas[ref_a(r)].zero(ref_off(r) + o, a_chunk - o);
++  }
++  arena_settle();
++}
++/* 512-byte blocks held by i; i NULL: by all files */
++u32 arena_blocks(struct inode *i) {
++  u32 n = 0;
++  if (i) n = i->data ? tab(i)[0] : 0;
++  else for (int a = 0; a < NARENA; a++) n += arenas[a].used;
++  return n << (a_shift - 9);
++}
++int arena_status(char *buf, u32 cap) {
++  u32 live = 0, pages = 0, spare = 0;
++  for (int a = 0; a < NARENA; a++) if (arenas[a].live) { live++; pages += arenas[a].pages; if (arenas[a].spare) spare += arenas[a].pages; }
++  return snprintf(buf, cap, "ArenaFiles:     %8u kB\nArenaMemory:    %8u kB\nArenas:         %8u\nArenaMade:      %8u\nArenaDropped:   %8u\nArenaMoved:     %8u kB\nArenaCompact:   %8u\nArenaReused:    %8u\nArenaSpare:     %8u kB\n",
++                  arena_blocks(NULL) / 2, pages * 64, live, st_made, st_dropped, st_moved << (a_shift - 10), st_compactions, st_reused, spare * 64);
++}
+diff --git a/bin/arenabench.c b/bin/arenabench.c
+new file mode 100644
+index 0000000..e7466aa
+--- /dev/null
++++ b/bin/arenabench.c
+@@ -0,0 +1,92 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++/* arenabench: timings that belong to the ARENA prototype alone. Prints one JSON object.
++ *   arenabench [DIR]    (default /tmp)
++ * rm_48M_keep_XM_ms: a 48 MiB file, then an X MiB file, then unlink of the first, timed. With
++ *   compaction on, that unlink moves the X MiB into another arena and drops the first one.
++ * rm_48M_alone_ms: the same unlink with nothing else in the arena (the arena is dropped).
++ * cycle_1M_us: create a 1 MiB file in one write, close, unlink; per cycle. With the mode on
++ *   and no empty arena kept, every cycle makes an arena and drops it.
++ * Each row: best of 3 (cycle: best of 5 batches of 20), and the first. Wall clock. */
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <unistd.h>
++#include <fcntl.h>
++#include <time.h>
++static double now_ms(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return ts.tv_sec * 1e3 + ts.tv_nsec / 1e6; }
++static char *blk;
++static char a[256], b[256];
++static void fill(const char *path, unsigned mb, char seed) {
++  int fd = open(path, O_CREAT | O_WRONLY | O_TRUNC, 0644);
++  blk[0] = seed;
++  for (unsigned k = 0; k < mb; k++) if (write(fd, blk, 1u << 20) != (1 << 20)) { printf("write failed\n"); exit(1); }
++  close(fd);
++}
++static double __attribute__((noinline)) rm_big(unsigned keep_mb) {
++  fill(a, 48, 'a');
++  if (keep_mb) fill(b, keep_mb, 'b');
++  double t0 = now_ms();
++  unlink(a);
++  double t = now_ms() - t0;
++  if (keep_mb) {
++    int fd = open(b, O_RDONLY);
++    char c[2] = {0, 0};
++    if (pread(fd, c, 1, 0) != 1 || c[0] != 'b' || pread(fd, c + 1, 1, ((keep_mb - 1) << 20) + 77) != 1 || c[1] != blk[77]) { printf("kept file damaged\n"); exit(1); }
++    close(fd);
++    unlink(b);
++  }
++  return t;
++}
++static double __attribute__((noinline)) cycle(int n) {
++  double t0 = now_ms();
++  for (int k = 0; k < n; k++) {
++    int fd = open(a, O_CREAT | O_WRONLY | O_TRUNC, 0644);
++    if (write(fd, blk, 1u << 20) != (1 << 20)) { printf("write failed\n"); exit(1); }
++    close(fd);
++    unlink(a);
++  }
++  return (now_ms() - t0) * 1e3 / n;
++}
++/* arenabench loop [CYCLES] [MB] [PIECE]: write a file of MB MiB in PIECE-byte writes, close it,
++ * unlink it; CYCLES times (default 100, 20, 4096). Per cycle: the write part and the whole. */
++static double wr[1000], all[1000];
++static void __attribute__((noinline)) one_cycle(int k, unsigned total, unsigned piece) {
++  double t0 = now_ms();
++  int fd = open(a, O_CREAT | O_WRONLY | O_TRUNC, 0644);
++  for (unsigned off = 0; off < total; off += piece) if (write(fd, blk, piece) != (long)piece) { printf("write failed\n"); exit(1); }
++  wr[k] = now_ms() - t0;
++  close(fd);
++  unlink(a);
++  all[k] = now_ms() - t0;
++}
++static int cmp(const void *x, const void *y) { double d = *(const double *)x - *(const double *)y; return d < 0 ? -1 : d > 0; }
++static int loop(int n, unsigned mb, unsigned piece) {
++  if (n > 1000) n = 1000;
++  double t0 = now_ms();
++  for (int k = 0; k < n; k++) one_cycle(k, mb << 20, piece);
++  double total = now_ms() - t0, first = all[0];
++  qsort(wr, n, sizeof *wr, cmp); qsort(all, n, sizeof *all, cmp);
++  printf("{\"loop_total_ms\": [%.2f, %.2f], \"cycle_best_ms\": [%.3f, %.3f], \"cycle_median_ms\": [%.3f, %.3f], \"write_best_ms\": [%.3f, %.3f], \"write_median_ms\": [%.3f, %.3f]}\n",
++         total, total, all[0], first, all[n / 2], first, wr[0], wr[0], wr[n / 2], wr[n / 2]);
++  return 0;
++}
++int main(int argc, char **argv) {
++  int lp = argc > 1 && !strcmp(argv[1], "loop");
++  const char *dir = lp || argc < 2 ? "/tmp" : argv[1];
++  snprintf(a, sizeof a, "%s/ab-a", dir); snprintf(b, sizeof b, "%s/ab-b", dir);
++  blk = malloc(1u << 20);
++  for (unsigned k = 0; k < (1u << 20); k++) blk[k] = k * 31 + 7;
++  if (lp) return loop(argc > 2 ? atoi(argv[2]) : 100, argc > 3 ? atoi(argv[3]) : 20, argc > 4 ? atoi(argv[4]) : 4096);
++  static const unsigned keep[] = {0, 1, 4, 12};
++  printf("{");
++  for (int j = 0; j < 4; j++) {
++    double best = 1e18, first = 0;
++    for (int k = 0; k < 3; k++) { double t = rm_big(keep[j]); if (!k) first = t; if (t < best) best = t; }
++    if (keep[j]) printf("\"rm_48M_keep_%uM_ms\": [%.3f, %.3f], ", keep[j], best, first);
++    else printf("\"rm_48M_alone_ms\": [%.3f, %.3f], ", best, first);
++  }
++  double best = 1e18, first = 0;
++  for (int k = 0; k < 5; k++) { double t = cycle(20); if (!k) first = t; if (t < best) best = t; }
++  printf("\"cycle_1M_us\": [%.1f, %.1f]}\n", best, first);
++  return 0;
++}
+diff --git a/bin/exttest.c b/bin/exttest.c
+new file mode 100644
+index 0000000..c7c6c65
+--- /dev/null
++++ b/bin/exttest.c
+@@ -0,0 +1,182 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++/* exttest: checks for the EXT prototype (large file contents held outside kernel memory).
++ * Every check must hold with the mode off too, except the two marked "ext only".
++ *   exttest [DIR]    (default /tmp) */
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <unistd.h>
++#include <fcntl.h>
++#include <errno.h>
++#include <sys/stat.h>
++#include <sys/wait.h>
++
++static int checks, fails;
++#define CHECK(name, cond) do { checks++; if (cond) printf("  ok    %s\n", name); else { fails++; printf("  FAIL  %s (errno %d: %s)\n", name, errno, strerror(errno)); } } while (0)
++#define SZ (3u << 20)
++static unsigned char *pat, *buf;
++static unsigned char pb(unsigned k) { return (unsigned char)(k * 2654435761u >> 24) | 1; } /* never zero */
++static int is_zero(const unsigned char *p, unsigned n) { for (unsigned k = 0; k < n; k++) if (p[k]) return 0; return 1; }
++static long meminfo(const char *key) { /* a number from /proc/meminfo, -1 if the line is not there */
++  char t[4096]; int fd = open("/proc/meminfo", O_RDONLY); if (fd < 0) return -1;
++  int n = read(fd, t, sizeof t - 1); close(fd); if (n < 0) n = 0; t[n] = 0;
++  char *q = strstr(t, key);
++  return q ? atol(q + strlen(key)) : -1;
++}
++/* exttest cap [DIR]: fill the arenas (run with a small UCOS_ARENA_CAP and UCOS_ARENA_MAX) */
++static int cap_test(const char *dir) {
++  char a[256], b[256];
++  snprintf(a, sizeof a, "%s/cap-a", dir); snprintf(b, sizeof b, "%s/cap-b", dir);
++  int fd = open(a, O_CREAT | O_RDWR | O_TRUNC, 0644);
++  unsigned total = 0; long n = 0;
++  errno = 0;
++  while (total < (200u << 20) && (n = write(fd, pat, 65536)) == 65536) total += n;
++  int e = errno;
++  printf("  note  wrote %u KiB before the write failed (returned %ld, errno %d: %s)\n", total >> 10, n, e, strerror(e));
++  printf("  note  ArenaFiles %ld kB, ArenaMemory %ld kB, Arenas %ld, KernelMemory %ld kB\n", meminfo("ArenaFiles:"), meminfo("ArenaMemory:"), meminfo("Arenas:"), meminfo("KernelMemory:"));
++  CHECK("the write that finds no chunk fails with ENOSPC", n == -1 && e == ENOSPC);
++  struct stat st;
++  CHECK("the size is what was written", !fstat(fd, &st) && (unsigned)st.st_size == total);
++  int ok = 1;
++  for (unsigned off = 0; off < total && ok; off += 65536) ok = pread(fd, buf, 65536, off) == 65536 && !memcmp(buf, pat, 65536);
++  CHECK("everything written reads back", ok);
++  CHECK("a second failing write changes nothing", pwrite(fd, pat, 65536, total) == -1 && errno == ENOSPC && !fstat(fd, &st) && (unsigned)st.st_size == total);
++  int fb = open(b, O_CREAT | O_RDWR | O_TRUNC, 0644);
++  ok = 1; for (unsigned k = 0; k < 16 && ok; k++) ok = write(fb, pat + k, 65536) == 65536;
++  CHECK("a new 1 MiB file can still be written (it stays in kernel memory)", ok && pread(fb, buf, 65536, 15 * 65536) == 65536 && !memcmp(buf, pat + 15, 65536));
++  printf("  note  after the second file: ArenaFiles %ld kB, KernelMemory %ld kB\n", meminfo("ArenaFiles:"), meminfo("KernelMemory:"));
++  close(fd); unlink(a);
++  printf("  note  after rm of the first: ArenaFiles %ld kB, ArenaMemory %ld kB, Arenas %ld\n", meminfo("ArenaFiles:"), meminfo("ArenaMemory:"), meminfo("Arenas:"));
++  CHECK("the arenas are empty after rm", meminfo("ArenaFiles:") == 0);
++  fd = open(a, O_CREAT | O_RDWR | O_TRUNC, 0644);
++  ok = 1; for (unsigned k = 0; k < 16 && ok; k++) ok = write(fd, pat + k, 65536) == 65536;
++  CHECK("a large file fits again", ok && meminfo("ArenaFiles:") >= 1024);
++  close(fd); close(fb); unlink(a); unlink(b);
++  printf("exttest cap: %d checks, %d failed\n", checks, fails);
++  return fails ? 1 : 0;
++}
++static int ext_on(void) {
++  char t[2048]; int fd = open("/proc/meminfo", O_RDONLY); if (fd < 0) return 0;
++  int n = read(fd, t, sizeof t - 1); close(fd); if (n < 0) n = 0; t[n] = 0;
++  return strstr(t, "ArenaFiles:") != NULL;
++}
++int main(int argc, char **argv) {
++  int cap = argc > 1 && !strcmp(argv[1], "cap");
++  const char *dir = argc > 1 + cap ? argv[1 + cap] : "/tmp";
++  char a[256], b[256];
++  snprintf(a, sizeof a, "%s/ext-a", dir); snprintf(b, sizeof b, "%s/ext-b", dir);
++  pat = malloc(SZ); buf = malloc(SZ);
++  for (unsigned k = 0; k < SZ; k++) pat[k] = pb(k);
++  if (cap) return cap_test(dir);
++  int on = ext_on();
++  printf("exttest: mode %s\n", on ? "on" : "off");
++  unlink(a); unlink(b);
++
++  /* growth in odd pieces, across the threshold */
++  int fd = open(a, O_CREAT | O_RDWR | O_TRUNC, 0644);
++  unsigned off = 0; int ok = 1;
++  for (unsigned n = 1; off < SZ; n = n * 3 % 70001 + 1) { if (n > SZ - off) n = SZ - off; if (write(fd, pat + off, n) != (ssize_t)n) { ok = 0; break; } off += n; }
++  CHECK("write 3 MiB in odd pieces", ok && off == SZ);
++  struct stat st;
++  CHECK("size after the writes", !fstat(fd, &st) && st.st_size == SZ);
++  CHECK("lseek to 0", lseek(fd, 0, SEEK_SET) == 0);
++  off = 0; ok = 1;
++  for (unsigned n = 7; off < SZ; n = n * 5 % 90001 + 1) { if (n > SZ - off) n = SZ - off; if (read(fd, buf + off, n) != (ssize_t)n) { ok = 0; break; } off += n; }
++  CHECK("read back in odd pieces", ok && !memcmp(pat, buf, SZ));
++  CHECK("read at the end gives 0", read(fd, buf, 100) == 0);
++  /* pread and pwrite across chunk edges (256 KiB and 1 MiB) */
++  CHECK("pread across 256 KiB", pread(fd, buf, 1000, 262144 - 500) == 1000 && !memcmp(buf, pat + 262144 - 500, 1000));
++  CHECK("pread across 1 MiB", pread(fd, buf, 70000, 1048576 - 35000) == 70000 && !memcmp(buf, pat + 1048576 - 35000, 70000));
++  memset(buf, 0xee, 3000);
++  CHECK("pwrite across 1 MiB", pwrite(fd, buf, 3000, 1048576 - 1500) == 3000);
++  CHECK("pwrite kept the offset", lseek(fd, 0, SEEK_CUR) == (off_t)SZ);
++  CHECK("pwrite read back", pread(fd, buf + 4096, 3002, 1048576 - 1501) == 3002 && buf[4096] == pat[1048576 - 1501] && buf[4097] == 0xee && buf[4096 + 3000] == 0xee && buf[4096 + 3001] == pat[1048576 + 1500]);
++  CHECK("short read near the end", pread(fd, buf, 5000, SZ - 100) == 100);
++  /* bad addresses */
++  CHECK("read to a bad address: EFAULT", pread(fd, (void *)0xfffff000u, 4096, 0) == -1 && errno == EFAULT);
++  CHECK("write from a bad address: EFAULT", pwrite(fd, (void *)0xfffff000u, 4096, 0) == -1 && errno == EFAULT);
++  CHECK("size unchanged after the faults", !fstat(fd, &st) && st.st_size == SZ);
++  /* truncate down inside a chunk, then up: the tail must read as zero */
++  CHECK("ftruncate down to 1 MiB + 5000", !ftruncate(fd, 1048576 + 5000) && !fstat(fd, &st) && st.st_size == 1048576 + 5000);
++  CHECK("ftruncate up to 2 MiB", !ftruncate(fd, 2u << 20) && !fstat(fd, &st) && st.st_size == (2u << 20));
++  CHECK("kept bytes intact", pread(fd, buf, 100, 1048576 + 4900) == 100 && !memcmp(buf, pat + 1048576 + 4900, 100));
++  CHECK("cut bytes read as zero", pread(fd, buf, (1u << 20) - 5000, 1048576 + 5000) == (1 << 20) - 5000 && is_zero(buf, (1u << 20) - 5000));
++  /* seek past the end and write: a hole */
++  CHECK("lseek past the end", lseek(fd, 5u << 20, SEEK_SET) == (5 << 20));
++  CHECK("write after a hole", write(fd, "tail", 4) == 4 && !fstat(fd, &st) && st.st_size == (5u << 20) + 4);
++  CHECK("the hole reads as zero", pread(fd, buf, 3u << 20, 2u << 20) == (3 << 20) && is_zero(buf, 3u << 20));
++  CHECK("the tail is there", pread(fd, buf, 10, 5u << 20) == 4 && !memcmp(buf, "tail", 4));
++  close(fd);
++  /* O_APPEND */
++  fd = open(a, O_WRONLY | O_APPEND);
++  CHECK("O_APPEND writes at the end", fd >= 0 && lseek(fd, 0, SEEK_SET) == 0 && write(fd, "more", 4) == 4 && !fstat(fd, &st) && st.st_size == (5u << 20) + 8);
++  close(fd);
++  /* hard link, and a file that stays open after its last name goes */
++  CHECK("link", !link(a, b) && !stat(b, &st) && st.st_nlink == 2);
++  fd = open(b, O_RDWR);
++  CHECK("read through the second name", pread(fd, buf, 8, 5u << 20) == 8 && !memcmp(buf, "tailmore", 8));
++  CHECK("unlink the first name", !unlink(a) && !fstat(fd, &st) && st.st_nlink == 1 && st.st_size == (5u << 20) + 8);
++  CHECK("unlink the last name, file still open", !unlink(b) && !fstat(fd, &st) && st.st_nlink == 0);
++  CHECK("read from the unlinked file", pread(fd, buf, 100, 0) == 100 && !memcmp(buf, pat, 100));
++  CHECK("write to the unlinked file", pwrite(fd, pat, 1u << 20, 6u << 20) == (1 << 20) && pread(fd, buf, 1u << 20, 6u << 20) == (1 << 20) && !memcmp(buf, pat, 1u << 20));
++  close(fd);
++  /* truncate to nothing, then a small file again */
++  fd = open(a, O_CREAT | O_RDWR, 0644);
++  write(fd, pat, 1u << 20);
++  CHECK("ftruncate to 0", !ftruncate(fd, 0) && !fstat(fd, &st) && st.st_size == 0 && pread(fd, buf, 10, 0) == 0);
++  CHECK("small again", pwrite(fd, "abc", 3, 0) == 3 && pread(fd, buf, 10, 0) == 3 && !memcmp(buf, "abc", 3));
++  CHECK("grow again past the hole", pwrite(fd, pat, 4096, 1u << 20) == 4096 && pread(fd, buf, 4096, (1u << 20) - 4096) == 4096 && is_zero(buf, 4096) && pread(fd, buf, 4096, 1u << 20) == 4096 && !memcmp(buf, pat, 4096));
++  /* sparse: 1 GiB costs nothing */
++  CHECK("ftruncate to 1 GiB", !ftruncate(fd, 1u << 30) && !fstat(fd, &st) && st.st_size == (1 << 30));
++  if (on) CHECK("ext only: 1 GiB file holds under 8 MiB", (unsigned long long)st.st_blocks * 512 < (8u << 20));
++  CHECK("read far inside the 1 GiB file", pread(fd, buf, 65536, 900u << 20) == 65536 && is_zero(buf, 65536));
++  CHECK("write at the end of the 1 GiB file", pwrite(fd, "z", 1, (1u << 30) - 1) == 1 && pread(fd, buf, 2, (1u << 30) - 1) == 1 && buf[0] == 'z');
++  CHECK("back to 3 bytes", !ftruncate(fd, 3) && pread(fd, buf, 10, 0) == 3 && !memcmp(buf, "abc", 3));
++  if (on) CHECK("ext only: blocks given back", !fstat(fd, &st) && (unsigned long long)st.st_blocks * 512 <= (1u << 20));
++  close(fd);
++  /* a program that lives outside: copy sh (larger than the threshold) and run it */
++  int src = open("/bin/sh", O_RDONLY);
++  fd = open(b, O_CREAT | O_WRONLY | O_TRUNC, 0755);
++  long n, total = 0;
++  while ((n = read(src, buf, 65536)) > 0) { if (write(fd, buf, n) != n) break; total += n; }
++  close(src); close(fd);
++  printf("  note  /bin/sh is %ld bytes\n", total);
++  char cmd[600];
++  snprintf(cmd, sizeof cmd, "%s -c 'exit 7'", b);
++  int rc = system(cmd);
++  CHECK("spawn a copied program", WIFEXITED(rc) && WEXITSTATUS(rc) == 7);
++  snprintf(cmd, sizeof cmd, "exec %s -c 'exit 9'", b);
++  rc = system(cmd);
++  CHECK("execve a copied program", WIFEXITED(rc) && WEXITSTATUS(rc) == 9);
++  snprintf(cmd, sizeof cmd, "cmp -s /bin/sh %s", b);
++  CHECK("cmp with the original", system(cmd) == 0);
++  /* apt is the one program over 256 KiB besides doom: the copy must run like the original */
++  snprintf(cmd, sizeof cmd, "cp /bin/apt %s && %s --help > /dev/null 2>&1", b, b);
++  int r1 = system("/bin/apt --help > /dev/null 2>&1"), r2 = system(cmd);
++  CHECK("a copied program over the threshold runs like the original", WIFEXITED(r1) && r1 == r2 && !stat(b, &st) && st.st_size > 262144);
++  unlink(a); unlink(b);
++  /* a 1 MiB file written after a 20 MiB one, then the large one removed: the small one must be
++   * intact wherever its chunks are now (with compaction they move to another arena) */
++  fd = open(a, O_CREAT | O_RDWR | O_TRUNC, 0644);
++  ok = 1; for (unsigned k = 0; k < 20 && ok; k++) ok = write(fd, pat, 1u << 20) == (1 << 20);
++  int fb = open(b, O_CREAT | O_RDWR | O_TRUNC, 0644);
++  ok = ok && write(fb, pat + 5, 1u << 20) == (1 << 20);
++  CHECK("a 20 MiB file, then a 1 MiB file", ok);
++  long comp0 = meminfo("ArenaCompact:"), mem0 = meminfo("ArenaMemory:"), n0 = meminfo("Arenas:");
++  close(fd);
++  CHECK("rm of the 20 MiB file", !unlink(a));
++  CHECK("the 1 MiB file is intact", pread(fb, buf, 1u << 20, 0) == (1 << 20) && !memcmp(buf, pat + 5, 1u << 20));
++  if (on) {
++    long comp1 = meminfo("ArenaCompact:");
++    printf("  note  arenas %ld -> %ld, arena memory %ld -> %ld kB, compactions %ld, moved %ld kB\n", n0, meminfo("Arenas:"), mem0, meminfo("ArenaMemory:"), comp1 - comp0, meminfo("ArenaMoved:"));
++    if (comp1 > comp0) CHECK("arena only: after compaction the arenas hold under 6 MiB, a spare one aside", meminfo("ArenaMemory:") - meminfo("ArenaSpare:") < 6144);
++  }
++  CHECK("write into the moved file", pwrite(fb, "moved", 5, 300000) == 5 && pread(fb, buf, 7, 299999) == 7 && buf[0] == pat[5 + 299999] && !memcmp(buf + 1, "moved", 5) && buf[6] == pat[5 + 300005]);
++  close(fb); unlink(b);
++  if (on) {
++    printf("  note  at the end: ArenaFiles %ld kB, ArenaMemory %ld kB, Arenas %ld, made %ld, dropped %ld\n", meminfo("ArenaFiles:"), meminfo("ArenaMemory:"), meminfo("Arenas:"), meminfo("ArenaMade:"), meminfo("ArenaDropped:"));
++    CHECK("arena only: nothing held once every large file is gone", meminfo("ArenaFiles:") == 0 && meminfo("ArenaMemory:") == meminfo("ArenaSpare:"));
++  }
++  printf("exttest: %d checks, %d failed\n", checks, fails);
++  return fails ? 1 : 0;
++}
+diff --git a/bin/extbench.c b/bin/extbench.c
+new file mode 100644
+index 0000000..49be9fa
+--- /dev/null
++++ b/bin/extbench.c
+@@ -0,0 +1,83 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++/* extbench: timing for the EXT prototype. Prints one JSON object.
++ *   extbench [FILE] [MB]    (default /tmp/extbench.dat, 20)
++ * Rows: a new file written front to back (grow), the same file written again in place (rewrite)
++ * and read, in 64 KiB and 4 KiB calls, in MB/s; 64-byte pread, pwrite and sequential read on
++ * the same file, in ns per call; `cat FILE > /dev/null` in ms. Each row: best of REPS batches,
++ * and the first one. Wall clock (CLOCK_MONOTONIC). */
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <unistd.h>
++#include <fcntl.h>
++#include <time.h>
++#define REPS 5
++static double now_ms(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return ts.tv_sec * 1e3 + ts.tv_nsec / 1e6; }
++static char blk[65536];
++static unsigned total;
++static const char *path;
++static double __attribute__((noinline)) seq_write(int fd, unsigned piece) {
++  double t0 = now_ms();
++  for (unsigned off = 0; off < total; off += piece) if (write(fd, blk, piece) != (long)piece) { printf("write failed\n"); exit(1); }
++  return now_ms() - t0;
++}
++static double __attribute__((noinline)) seq_read(int fd, unsigned piece) {
++  double t0 = now_ms();
++  unsigned got = 0; long n;
++  while ((n = read(fd, blk, piece)) > 0) got += n;
++  double t = now_ms() - t0;
++  if (got != total) { printf("read %u of %u\n", got, total); exit(1); }
++  return t;
++}
++static double __attribute__((noinline)) small_pread(int fd, int n) { char b[64]; unsigned x = 12345; double t0 = now_ms(); for (int i = 0; i < n; i++) { x = x * 1664525u + 1013904223u; pread(fd, b, 64, (x >> 8) % (total - 64)); } return (now_ms() - t0) * 1e6 / n; }
++static double __attribute__((noinline)) small_pwrite(int fd, int n) { char b[64] = {1}; unsigned x = 54321; double t0 = now_ms(); for (int i = 0; i < n; i++) { x = x * 1664525u + 1013904223u; pwrite(fd, b, 64, (x >> 8) % (total - 64)); } return (now_ms() - t0) * 1e6 / n; }
++static double __attribute__((noinline)) small_read(int fd, int n) { char b[64]; lseek(fd, 0, SEEK_SET); double t0 = now_ms(); for (int i = 0; i < n; i++) read(fd, b, 64); return (now_ms() - t0) * 1e6 / n; }
++static void row(const char *name, double best, double first, int last) { printf("\"%s\": [%.3f, %.3f]%s", name, best, first, last ? "" : ", "); }
++int main(int argc, char **argv) {
++  if (argc > 3 && !strcmp(argv[1], "trunc")) { /* extbench trunc FILE MB: set the size of FILE (made if missing) */
++    int fd = open(argv[2], O_CREAT | O_RDWR, 0644);
++    if (fd < 0 || ftruncate(fd, (off_t)atoi(argv[3]) << 20)) { printf("trunc failed\n"); return 1; }
++    return 0;
++  }
++  path = argc > 1 ? argv[1] : "/tmp/extbench.dat";
++  total = (argc > 2 ? atoi(argv[2]) : 20) << 20;
++  for (unsigned k = 0; k < sizeof blk; k++) blk[k] = k * 31 + 7;
++  double mb = total / 1048576.0;
++  printf("{");
++  for (int p = 0; p < 2; p++) {
++    unsigned piece = p ? 4096 : 65536;
++    double g = 1e18, g1 = 0, w = 1e18, w1 = 0, r = 1e18, r1 = 0;
++    for (int k = 0; k < REPS; k++) {
++      unlink(path);
++      int fd = open(path, O_CREAT | O_RDWR | O_TRUNC, 0644);
++      double t = seq_write(fd, piece); if (!k) g1 = t; if (t < g) g = t;
++      lseek(fd, 0, SEEK_SET);
++      t = seq_write(fd, piece); if (!k) w1 = t; if (t < w) w = t;
++      lseek(fd, 0, SEEK_SET);
++      t = seq_read(fd, piece); if (!k) r1 = t; if (t < r) r = t;
++      close(fd);
++    }
++    char nm[64];
++    snprintf(nm, sizeof nm, "grow_%uk_MBps", piece >> 10); row(nm, mb * 1e3 / g, mb * 1e3 / g1, 0);
++    snprintf(nm, sizeof nm, "rewrite_%uk_MBps", piece >> 10); row(nm, mb * 1e3 / w, mb * 1e3 / w1, 0);
++    snprintf(nm, sizeof nm, "read_%uk_MBps", piece >> 10); row(nm, mb * 1e3 / r, mb * 1e3 / r1, 0);
++  }
++  int fd = open(path, O_RDWR);
++  int n = 200000;
++  double a = 1e18, a1 = 0, b = 1e18, b1 = 0, c = 1e18, c1 = 0;
++  for (int k = 0; k < REPS + 3; k++) {
++    double t = small_pread(fd, n); if (!k) a1 = t; if (t < a) a = t;
++    t = small_pwrite(fd, n); if (!k) b1 = t; if (t < b) b = t;
++    t = small_read(fd, n); if (!k) c1 = t; if (t < c) c = t;
++  }
++  close(fd);
++  row("pread_64B_ns", a, a1, 0); row("pwrite_64B_ns", b, b1, 0); row("read_64B_seq_ns", c, c1, 0);
++  char cmd[400];
++  snprintf(cmd, sizeof cmd, "cat %s > /dev/null", path);
++  double best = 1e18, first = 0;
++  for (int k = 0; k < REPS; k++) { double t0 = now_ms(); if (system(cmd)) { printf("cat failed\n"); return 1; } double t = now_ms() - t0; if (!k) first = t; if (t < best) best = t; }
++  row("cat_devnull_ms", best, first, 1);
++  printf("}\n");
++  unlink(path);
++  return 0;
++}
