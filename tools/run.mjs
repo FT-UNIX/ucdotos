@@ -23,7 +23,7 @@ const store = opt('store', null) && await openStore({ kind: 'file', fs, path: op
 const sys = await boot({
   kernel: fs.readFileSync(root + opt('build', 'build') + '/kernel.wasm'),
   initrd: fs.readFileSync(root + opt('build', 'build') + '/initrd.tar'),
-  cmdline: 'init=' + opt('init', '/bin/init') + (args.includes('--admin') ? ' ucos.admin=1' : '') + (opt('args', '') ? ' -- ' + opt('args', '') : ''),
+  cmdline: 'init=' + opt('init', '/bin/init') + (args.includes('--admin') ? ' ucos.admin=1' : '') + (process.env.UCOS_FONT === 'whole' ? ' ucos.font=whole' : '') + (opt('args', '') ? ' -- ' + opt('args', '') : ''),
   screen: { width: 640, height: 400 },
   log: (s) => process.stdout.write(s),
   debug: args.includes('--debug'),

@@ -35,11 +35,6 @@ static int in_range(unsigned len, unsigned off, unsigned n)
     return off <= len && n <= len - off;
 }
 
-static unsigned rd8(const ttf_font *f, unsigned off)
-{
-    return off < f->len ? f->data[off] : 0;
-}
-
 static unsigned rd16(const ttf_font *f, unsigned off)
 {
     if (!in_range(f->len, off, 2)) return 0;
@@ -136,17 +131,162 @@ static void select_cmap(ttf_font *f, unsigned cmap, unsigned cmap_len)
     }
 }
 
+/* File mode state (ttf_open_io). */
+struct ttf_io {
+    ttf_read_fn read;
+    void (*close)(void *ctx);
+    void *ctx;
+    unsigned size;                      /* file size at open */
+    unsigned char *tables;              /* the packed small tables (f->data) */
+    unsigned char *buf[MAX_DEPTH + 1];  /* one outline buffer per composite level */
+    unsigned cap[MAX_DEPTH + 1];
+};
+#define GLYPH_BUF_KEEP 4096             /* a larger outline buffer is freed after the glyph */
+
+ttf_io_stats ttf_stats;
+
+static int parse_font(ttf_font *f, int packed);
+
 int ttf_open(ttf_font *f, const unsigned char *data, unsigned len)
 {
-    unsigned base = 0, ver, head, head_len, hhea, hhea_len, maxp, maxp_len;
-    unsigned cmap, cmap_len, os2, os2_len;
-    int gm;
-
     if (!f) return TTF_ERR_ARG;
     memset(f, 0, sizeof *f);
     if (!data || len < 12) return TTF_ERR_FORMAT;
     f->data = data;
     f->len = len;
+    return parse_font(f, 0);
+}
+
+static unsigned be16(const unsigned char *p) { return ((unsigned)p[0] << 8) | p[1]; }
+static unsigned be32(const unsigned char *p)
+{
+    return ((unsigned)p[0] << 24) | ((unsigned)p[1] << 16) | ((unsigned)p[2] << 8) | p[3];
+}
+static void put32(unsigned char *p, unsigned v)
+{
+    p[0] = (unsigned char)(v >> 24); p[1] = (unsigned char)(v >> 16);
+    p[2] = (unsigned char)(v >> 8); p[3] = (unsigned char)v;
+}
+
+static int io_read(struct ttf_io *io, unsigned off, void *buf, unsigned n)
+{
+    if (!in_range(io->size, off, n)) return -1;
+    return io->read(io->ctx, off, buf, n) == (int)n ? 0 : -1;
+}
+
+/* Reads the table directory, then builds a small font image in memory: a
+ * 12-byte header, a directory of the tables wanted up front, and their bytes.
+ * The usual parser then runs on that image. glyf stays in the file. */
+int ttf_open_io(ttf_font *f, ttf_read_fn read, void (*close)(void *ctx), void *ctx, unsigned size)
+{
+    static const char want[7][5] = { "head", "hhea", "maxp", "hmtx", "loca", "cmap", "OS/2" };
+    unsigned char hdr[16], *dir = 0, *img = 0;
+    unsigned base = 0, ver, n, i, k, nw = 0, total, pos, glyf = 0, glyf_len = 0, have_glyf = 0;
+    unsigned woff[7], wlen[7], wtag[7];
+    struct ttf_io *io;
+    int r = TTF_ERR_FORMAT;
+
+    if (!f) return TTF_ERR_ARG;
+    memset(f, 0, sizeof *f);
+    if (!read || size < 12) return TTF_ERR_FORMAT;
+    io = (struct ttf_io *)calloc(1, sizeof *io);
+    if (!io) return TTF_ERR_NOMEM;
+    io->read = read; io->close = close; io->ctx = ctx; io->size = size;
+
+    if (io_read(io, 0, hdr, 12)) goto fail;
+    ver = be32(hdr);
+    if (ver == tag("ttcf")) {
+        if (io_read(io, 0, hdr, 16) || be32(hdr + 8) < 1) goto fail;
+        base = be32(hdr + 12);
+        if (io_read(io, base, hdr, 12)) goto fail;
+        ver = be32(hdr);
+    }
+    if (ver != 0x00010000u && ver != tag("true")) goto fail;
+    n = be16(hdr + 4);
+    r = TTF_ERR_TABLE;
+    if (n == 0 || !in_range(size, base + 12, n * 16)) goto fail;
+    dir = (unsigned char *)malloc(n * 16);
+    if (!dir) { r = TTF_ERR_NOMEM; goto fail; }
+    if (io_read(io, base + 12, dir, n * 16)) goto fail;
+    ttf_stats.table_reads += 2;
+    total = 12;
+    for (k = 0; k < 7; k++) {
+        for (i = 0; i < n; i++) {       /* the first record with the tag, like find_table */
+            unsigned o, l;
+            if (be32(dir + i * 16) != tag(want[k])) continue;
+            o = be32(dir + i * 16 + 8);
+            l = be32(dir + i * 16 + 12);
+            if (!in_range(size, o, l) || l > (1u << 26)) break;   /* as if missing */
+            wtag[nw] = tag(want[k]); woff[nw] = o; wlen[nw] = l; nw++;
+            total += 16 + l;
+            break;
+        }
+    }
+    for (i = 0; i < n; i++) {
+        if (be32(dir + i * 16) != tag("glyf")) continue;
+        glyf = be32(dir + i * 16 + 8);
+        glyf_len = be32(dir + i * 16 + 12);
+        have_glyf = in_range(size, glyf, glyf_len);
+        break;
+    }
+    free(dir);
+    dir = 0;
+    img = (unsigned char *)malloc(total);
+    if (!img) { r = TTF_ERR_NOMEM; goto fail; }
+    memset(img, 0, 12);
+    put32(img, 0x00010000u);
+    img[4] = (unsigned char)(nw >> 8); img[5] = (unsigned char)nw;
+    pos = 12 + nw * 16;
+    for (i = 0; i < nw; i++) {
+        unsigned char *rec = img + 12 + i * 16;
+        put32(rec, wtag[i]); put32(rec + 4, 0); put32(rec + 8, pos); put32(rec + 12, wlen[i]);
+        if (wlen[i] && io_read(io, woff[i], img + pos, wlen[i])) goto fail;
+        ttf_stats.table_reads++;
+        pos += wlen[i];
+    }
+    ttf_stats.table_bytes += total;
+    io->tables = img;
+    f->data = img;
+    f->len = total;
+    f->io = io;
+    r = parse_font(f, 1);
+    if (r == 0 && !have_glyf) r = TTF_ERR_TABLE;
+    if (r != 0) { f->io = 0; f->data = 0; goto fail; }
+    f->glyf = glyf;
+    f->glyf_len = glyf_len;
+    return TTF_OK;
+fail:
+    free(dir);
+    free(img);
+    if (io->close) io->close(io->ctx);
+    free(io);
+    {
+        int keep = r;
+        memset(f, 0, sizeof *f);
+        return keep;
+    }
+}
+
+void ttf_close(ttf_font *f)
+{
+    if (!f) return;
+    if (f->io) {
+        int i;
+        for (i = 0; i <= MAX_DEPTH; i++) free(f->io->buf[i]);
+        free(f->io->tables);
+        if (f->io->close) f->io->close(f->io->ctx);
+        free(f->io);
+    }
+    free(f->owned);
+    memset(f, 0, sizeof *f);
+}
+
+static int parse_font(ttf_font *f, int packed)
+{
+    unsigned base = 0, ver, head, head_len, hhea, hhea_len, maxp, maxp_len;
+    unsigned cmap, cmap_len, os2, os2_len;
+    unsigned len = f->len;
+    int gm;
 
     ver = rd32(f, 0);
     if (ver == tag("ttcf")) {
@@ -162,7 +302,7 @@ int ttf_open(ttf_font *f, const unsigned char *data, unsigned len)
     if (!find_table(f, base, "maxp", &maxp, &maxp_len) || maxp_len < 6) return TTF_ERR_TABLE;
     if (!find_table(f, base, "hmtx", &f->hmtx, &f->hmtx_len)) return TTF_ERR_TABLE;
     if (!find_table(f, base, "loca", &f->loca, &f->loca_len)) return TTF_ERR_TABLE;
-    if (!find_table(f, base, "glyf", &f->glyf, &f->glyf_len)) return TTF_ERR_TABLE;
+    if (!packed && !find_table(f, base, "glyf", &f->glyf, &f->glyf_len)) return TTF_ERR_TABLE;
 
     f->units_per_em = (int)rd16(f, head + 18);
     if (f->units_per_em < 16 || f->units_per_em > 16384) return TTF_ERR_FORMAT;
@@ -363,7 +503,20 @@ static int glyph_range(const ttf_font *f, int g, unsigned *off, unsigned *len)
 
 static int load_glyph(const ttf_font *f, int g, outline *o, int depth);
 
-static int load_simple(const ttf_font *f, unsigned p, unsigned end, int ncont, outline *o)
+/* Where a glyph's bytes are: the whole file (offsets are file offsets, as
+ * before) or the buffer one outline was read into (offsets from 0). */
+typedef struct { const unsigned char *data; unsigned len; } gsrc;
+#define rd8(f, off)   g8(f, off)
+#define rd16(f, off)  g16(f, off)
+#define rds16(f, off) ((int)(short)(unsigned short)g16(f, off))
+static unsigned g8(const gsrc *s, unsigned off) { return off < s->len ? s->data[off] : 0; }
+static unsigned g16(const gsrc *s, unsigned off)
+{
+    if (!in_range(s->len, off, 2)) return 0;
+    return ((unsigned)s->data[off] << 8) | s->data[off + 1];
+}
+
+static int load_simple(const gsrc *f, unsigned p, unsigned end, int ncont, outline *o)
 {
     int base = o->npts, npts, i, prev = -1, r;
     unsigned q, inslen;
@@ -435,7 +588,7 @@ static int load_simple(const ttf_font *f, unsigned p, unsigned end, int ncont, o
 
 static float f2dot14(int v) { return (float)v / 16384.0f; }
 
-static int load_composite(const ttf_font *f, unsigned p, unsigned end, outline *o, int depth)
+static int load_composite(const ttf_font *font, const gsrc *f, unsigned p, unsigned end, outline *o, int depth)
 {
     unsigned q = p + 10, flags;
     do {
@@ -478,7 +631,7 @@ static int load_composite(const ttf_font *f, unsigned p, unsigned end, outline *
         }
 
         base = o->npts;
-        if ((r = load_glyph(f, child, o, depth + 1)) != 0) return r;
+        if ((r = load_glyph(font, child, o, depth + 1)) != 0) return r;
         for (i = base; i < o->npts; i++) {
             float x = o->pts[i].x, y = o->pts[i].y;
             o->pts[i].x = a * x + c * y;
@@ -514,10 +667,43 @@ static int load_glyph(const ttf_font *f, int g, outline *o, int depth)
     if ((r = glyph_range(f, g, &off, &len)) != 0) return r;
     if (len == 0) return 0;
     if (len < 10) return TTF_ERR_GLYPH;
-    ncont = rds16(f, off);
-    if (ncont >= 0) return load_simple(f, off, off + len, ncont, o);
-    return load_composite(f, off, off + len, o, depth);
+    {
+        gsrc s;
+        if (f->io) {
+            /* One read per glyph, into this level's buffer. A component is
+             * read into the next level's, so the parent's bytes stay put. */
+            struct ttf_io *io = f->io;
+            if (len > io->cap[depth]) {
+                unsigned nc = (len + 255u) & ~255u;
+                unsigned char *nb = (unsigned char *)realloc(io->buf[depth], nc);
+                if (!nb) return TTF_ERR_NOMEM;
+                io->buf[depth] = nb;
+                io->cap[depth] = nc;
+            }
+            ttf_stats.glyph_reads++;
+            ttf_stats.glyph_bytes += len;
+            if (io_read(io, off, io->buf[depth], len)) return TTF_ERR_GLYPH;
+            s.data = io->buf[depth];
+            s.len = len;
+            off = 0;
+        } else {
+            s.data = f->data;
+            s.len = f->len;
+        }
+        ncont = rds16(&s, off);
+        if (ncont >= 0) r = load_simple(&s, off, off + len, ncont, o);
+        else r = load_composite(f, &s, off, off + len, o, depth);
+        if (f->io && f->io->cap[depth] > GLYPH_BUF_KEEP) {
+            free(f->io->buf[depth]);
+            f->io->buf[depth] = 0;
+            f->io->cap[depth] = 0;
+        }
+        return r;
+    }
 }
+#undef rd8
+#undef rd16
+#undef rds16
 
 /* ------------------------------------------------------------------ */
 /* Flattening into line segments (pixel space, y down)                 */
@@ -726,6 +912,7 @@ int ttf_render_ex(const ttf_font *f, int glyph, float sx, float sy, float dx, fl
 
     memset(&o, 0, sizeof o);
     memset(&l, 0, sizeof l);
+    ttf_stats.renders++;
     r = load_glyph(f, glyph, &o, 0);
     if (r == 0) {
         flatten(&o, tm, &l);

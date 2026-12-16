@@ -35,7 +35,7 @@ static struct {
   vt *t;
   render r;
   ui_theme th;
-  unsigned char *fdata[3];
+  int fopen_[3];          /* font[i] is open */
   ttf_font font[3];
   char fpath[3][128];
   int font_size;          /* --font-size, 0 = theme */
@@ -48,6 +48,8 @@ static struct {
   /* statistics */
   double st_t0, st_render_ms, st_render_max, st_parse_ms;
   long st_frames, st_bytes;
+  double t_main, t_fonts; /* prototype: start of main, time spent opening fonts so far */
+  int first_done;
 } T;
 
 static double now_ms(void) {
@@ -63,16 +65,20 @@ static void die(const char *msg) {
 
 /* ---------- fonts and theme ---------- */
 
+static int load_font1(int i, const char *path);
 static int load_font(int i, const char *path) {
-  if (T.fdata[i] && !strcmp(T.fpath[i], path)) return 0;
-  free(T.fdata[i]);
-  T.fdata[i] = NULL;
+  double t0 = now_ms();
+  int r = load_font1(i, path);
+  T.t_fonts += now_ms() - t0;
+  return r;
+}
+static int load_font1(int i, const char *path) {
+  if (T.fopen_[i] && !strcmp(T.fpath[i], path)) return 0;
+  if (T.fopen_[i]) ttf_close(&T.font[i]);
+  T.fopen_[i] = 0;
   T.fpath[i][0] = 0;
-  unsigned len;
-  unsigned char *d = ui_read_file(path, &len);
-  if (!d) return -1;
-  if (ttf_open(&T.font[i], d, len)) { free(d); return -1; }
-  T.fdata[i] = d;
+  if (ttf_open_file(&T.font[i], path)) return -1;
+  T.fopen_[i] = 1;
   strncpy(T.fpath[i], path, sizeof T.fpath[i] - 1);
   return 0;
 }
@@ -131,7 +137,7 @@ static void setup_fonts(void) {
   int bold = load_font(1, T.th.font_bold) == 0;
   /* A Nerd Font supplies powerline and icon glyphs that Fira Code lacks. It is 2.5 MB, so it
    * is read only when the first such glyph shows up (see load_fallback). */
-  int want_fb = !strstr(T.fpath[0], "Nerd"), fb = want_fb && T.fdata[2];
+  int want_fb = !strstr(T.fpath[0], "Nerd"), fb = want_fb && T.fopen_[2];
   int px = font_px();
   if (render_init(&T.r, &T.font[0], bold ? &T.font[1] : NULL, fb ? &T.font[2] : NULL, (float)px)) die("out of memory");
   if (want_fb && !fb) T.r.load_fallback = load_fallback;
@@ -483,6 +489,59 @@ static void dump_screen(void) {
   fprintf(stderr, "[screen-end]\n");
 }
 
+/* prototype: free bytes inside the heap (blocks of 64 bytes or more) and the largest block */
+int __malloc_holes(unsigned *out, int cap, unsigned min);
+static unsigned heap_free(unsigned *largest) {
+  static unsigned h[2 * 2048];
+  int n = __malloc_holes(h, 2048, 64);
+  unsigned sum = 0;
+  *largest = 0;
+  for (int i = 0; i < n; i++) { sum += h[2 * i + 1]; if (h[2 * i + 1] > *largest) *largest = h[2 * i + 1]; }
+  return sum;
+}
+static void heap_line(const char *when) {
+  unsigned big, fr = heap_free(&big);
+  fprintf(stderr, "[term-heap] pid %d %s: memory %u, free inside the heap %u, largest free block %u\n", getpid(), when,
+          (unsigned)__builtin_wasm_memory_size(0) << 16, fr, big);
+}
+
+/* prototype hook (Ctrl+Alt+Shift+F11): time full repaints of what is on screen. Cold: every
+ * glyph cache is made new first, so each glyph on screen is rasterized once. Warm: the caches
+ * are full. Nothing is presented. Each draw is one call of a noinline function. */
+__attribute__((noinline)) static double bench_draw(void) {
+  render_rect d;
+  render_invalidate(&T.r);
+  T.t->all_dirty = 1;
+  double t0 = now_ms();
+  render_draw(&T.r, T.t, &T.be->surf, T.be->focused, &d);
+  return now_ms() - t0;
+}
+static void bench_repaint(void) {
+  enum { N = 9 };
+  double cold[N], warm[N];
+  ttf_io_stats s0 = ttf_stats, s1;
+  for (int k = 0; k < N; k++) {
+    for (int i = 0; i < 3; i++) if (T.r.cache[i]) {
+      ttf_cache_free(T.r.cache[i]);
+      T.r.cache[i] = ttf_cache_new(T.r.font[i], T.r.px, i == 2 ? 256 : 1024);
+      if (!T.r.cache[i]) die("out of memory");
+    }
+    if (k == 1) s0 = ttf_stats;
+    cold[k] = bench_draw();
+    if (k == 1) s1 = ttf_stats;
+  }
+  for (int k = 0; k < N; k++) warm[k] = bench_draw();
+  fprintf(stderr, "[term-bench] pid %d whole %d grid %dx%d fallback %d fonts %.3f ms renders %u reads %u bytes %u cold", getpid(), ttf_file_whole(), T.t->cols, T.t->rows,
+          T.fopen_[2], T.t_fonts, s1.renders - s0.renders, s1.glyph_reads - s0.glyph_reads, s1.glyph_bytes - s0.glyph_bytes);
+  for (int k = 0; k < N; k++) fprintf(stderr, " %.3f", cold[k]);
+  fprintf(stderr, " warm");
+  for (int k = 0; k < N; k++) fprintf(stderr, " %.3f", warm[k]);
+  fprintf(stderr, "\n");
+  heap_line("at the hook");
+  render_invalidate(&T.r);
+  T.t->all_dirty = 1;
+}
+
 static void on_event(tevent *e) {
   vt *t = T.t;
   switch (e->type) {
@@ -490,6 +549,7 @@ static void on_event(tevent *e) {
     if (key_is_modifier(e->key)) return;
     T.swallow_text = 1;
     if (e->key == K_F12 && e->mods == (KM_SHIFT | KM_CTRL | KM_ALT)) { dump_screen(); return; }
+    if (e->key == K_F11 && e->mods == (KM_SHIFT | KM_CTRL | KM_ALT)) { bench_repaint(); return; }
     if (T.dead) { if (T.hold) exit(0); return; }
     int m = e->mods;
     if (m == (KM_CTRL | KM_SHIFT) && (e->key == 46 || e->key == 47)) { /* C, V */
@@ -576,6 +636,11 @@ static void draw(void) {
   if (T.t->title_changed && !T.title_fixed) { T.be->set_title(T.be, T.t->title); }
   T.t->title_changed = 0;
   double dt = now_ms() - t0;
+  if (!T.first_done) { /* prototype: the first frame, on the console */
+    T.first_done = 1;
+    fprintf(stderr, "[term-first] pid %d first frame at %.3f ms after main, draw %.3f ms, fonts %.3f ms, whole %d, glyph reads %u bytes %u, table bytes %u\n",
+            getpid(), now_ms() - T.t_main, dt, T.t_fonts, ttf_file_whole(), ttf_stats.glyph_reads, ttf_stats.glyph_bytes, ttf_stats.table_bytes);
+  }
   T.st_frames++;
   T.st_render_ms += dt;
   if (dt > T.st_render_max) T.st_render_max = dt;
@@ -597,6 +662,7 @@ static void usage(void) {
 
 int main(int argc, char **argv) {
   if (argc > 1 && !strcmp(argv[1], "--demo")) return demo_main(argc - 1, argv + 1);
+  T.t_main = now_ms();
   int fb = 0, full = 0, pid1 = getpid() == 1;
   const char *title = "term";
   char **cmd = NULL;
