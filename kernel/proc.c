@@ -166,6 +166,7 @@ void proc_exit(struct proc *p, int code) {
   }
   for (int i = 0; i < NFD; i++) if (p->fd[i]) { struct file *f = p->fd[i]; p->fd[i] = NULL; file_put(f); }
   locks_proc_end(); /* file system: its record locks go with it, and waiters wake */
+  mm_proc_reset(p); /* memory locks (kernel/mm.c) */
   if (p->state != P_ZOMBIE) return; /* its parent died meanwhile and it was reaped */
   struct proc *parent = (p->ppid > 0) ? &procs[p->ppid] : NULL;
   /* a parent that ignores SIGCHLD (or set SA_NOCLDWAIT) does not get zombies, as on Linux */
@@ -206,8 +207,8 @@ long proc_wait(int pid, u32 ustatus, int options) {
 
 /* ---- entry points for the host ---- */
 EXPORT(set_current) void set_current(int pid) { cur = &procs[pid]; }
-EXPORT(proc_attach) void proc_attach(int pid, copy_fn in, copy_fn out, size_fn pages) {
-  procs[pid].copy_in = in; procs[pid].copy_out = out; procs[pid].mem_pages = pages;
+EXPORT(proc_attach) void proc_attach(int pid, copy_fn in, copy_fn out, size_fn pages, zero_fn zero) {
+  procs[pid].copy_in = in; procs[pid].copy_out = out; procs[pid].mem_pages = pages; procs[pid].zero_range = zero;
   arena_proc_attach(pid);
 }
 /* the host reports how long the process ran since it was last resumed */

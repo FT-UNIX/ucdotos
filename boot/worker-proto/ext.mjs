@@ -61,7 +61,7 @@ export function workerExtension({ check = false, dropNr = [], spinA = 0, mainSpi
     const slot = freeSlots.length ? freeSlots.pop() : table.grow(3);
     W.slot = slot;
     table.set(slot, inst.exports.i); table.set(slot + 1, inst.exports.o); table.set(slot + 2, inst.exports.s);
-    k.proc_attach(W.pid, slot, slot + 1, slot + 2);
+    k.proc_attach(W.pid, slot, slot + 1, slot + 2, 0); // no z(): MADV_DONTNEED answers EINVAL in this prototype
   }
 
   function spawn(pid, ptr, len, cacheable) {

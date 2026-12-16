@@ -250,6 +250,7 @@ struct file *hostnet_open(struct inode *ino, int flags);
 /* processes */
 typedef int (*copy_fn)(u32 dst, u32 src, u32 len); /* 0, or -EFAULT when the process-side range is not in its memory */
 typedef u32 (*size_fn)(void);
+typedef int (*zero_fn)(u32 dst, u32 len); /* 0, -EFAULT (range not in memory) or -EINVAL (not in 4 KiB units) */
 enum { P_FREE, P_RUN, P_ZOMBIE };
 struct proc {
   int state, pid, ppid, exit_code;
@@ -259,6 +260,7 @@ struct proc {
   struct inode *cwd;
   copy_fn copy_in, copy_out; /* the process's multi-memory shim */
   size_fn mem_pages;
+  zero_fn zero_range; /* the shim's scan-then-zero: writes only the 4 KiB pages that hold a non-zero byte */
   u8 *args;
   u32 args_len;
   double block_ms;   /* timeout for the next block; <0 = forever */
@@ -282,6 +284,12 @@ struct proc {
   u8 blk_signal, blk_norestart; /* a blocked call was interrupted by a signal; it never restarts */
   u8 in_delivery, want_eintr, eintr_next, in_sigsuspend;
   double alarm_at, alarm_ival; /* ITIMER_REAL, host clock in ms; 0 = off */
+  u32 sig_runs;       /* handlers handed out by sigtake: kernel/mm.c resumes a long madvise only if this did not change */
+  /* memory calls (kernel/mm.c) */
+  u32 *mm_lk, mm_nlk; /* locked pages: sorted, disjoint [start, end) pairs in 64 KiB pages (kmalloc) */
+  u32 mm_future;      /* mlockall(MCL_FUTURE): every page from this one up is locked; 0 = off */
+  u32 mm_at, mm_addr, mm_len, mm_adv, mm_runs; /* a long MADV_DONTNEED that yielded: where to go on */
+  u8 mm_armed;
 };
 extern struct proc procs[NPROC];
 extern struct proc *cur;
@@ -333,6 +341,7 @@ long sys_pclone(int flags);
 long sys_execve(u32 upath, u32 uargv, u32 uenvp);
 long sys_signal_call(long nr, long a, long b, long c, long d);
 long sys_mm_call(long nr, long a, long b, long c, long d); /* kernel/mm.c */
+void mm_proc_reset(struct proc *p); /* kernel/mm.c: exit and exec drop the memory locks */
 long sys_kill2(int pid, int sig);
 int tty_sig_leader(struct proc *p, int sig); /* Ctrl-C to a session leader with the default action: set intr instead */
 int pipe_create(struct file **r, struct file **w);

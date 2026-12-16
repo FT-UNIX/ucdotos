@@ -158,6 +158,7 @@ static long sys_sigtake(u32 uout) {
   p->sig_blocked |= a->mask & ~UNBLOCKABLE;
   if (!(a->flags & SA_NODEFER)) p->sig_blocked |= BIT(sig);
   if (a->flags & SA_RESETHAND) { a->handler = 0; a->flags &= ~SA_SIGINFO; }
+  p->sig_runs++;
   return sig;
 }
 

@@ -479,7 +479,13 @@ static void mm_call(void) {
       C3(nr, mm_addr(), gen_len(), adv);
     return;
   }
-  C3(nr, mm_addr(), gen_len(), nr == SYS_mincore ? gen_ptr() : gen_int());
+  if (nr == SYS_mincore) { /* the vector gets a byte per 64 KiB page: 64 KiB covers 4 GiB, so mmvec never overflows */
+    static unsigned char mmvec[65536];
+    long vec = chance(80) ? (long)mmvec : chance(50) ? 0 : (long)(memsize() + below(1 << 20));
+    C3(nr, mm_addr(), gen_len(), vec);
+    return;
+  }
+  C3(nr, mm_addr(), gen_len(), gen_int());
 }
 
 static void one_call(void) {

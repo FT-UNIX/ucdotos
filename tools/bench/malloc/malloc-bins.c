@@ -46,6 +46,8 @@ static void set_free(struct ch *c, u32 s) {  /* mark c free with size s; tell th
 /* the heap ends with a 16-byte in-use fence chunk so NEXT() of the last chunk is valid */
 static int grow(u32 need) {
   u32 pages = (need + 32 + 65535) >> 16;
+  /* the last page is never taken: an end of exactly 4 GiB does not fit in a 32-bit pointer */
+  if ((unsigned long long)__builtin_wasm_memory_size(0) + pages > 65535) return 0;
   u32 old = __builtin_wasm_memory_grow(0, pages);
   if (old == (u32)-1) return 0;
   unsigned char *start = (unsigned char *)(size_t)(old << 16), *end = start + (pages << 16);
@@ -96,10 +98,23 @@ void free(void *p) {
   set_free(c, s);
   link_ch(c);
 }
+/* Zero [p, p + n) without writing to a 4 KiB page that is already all zero: memory fresh
+ * from memory.grow is zero and, never written, costs the browser nothing; a memset would
+ * commit it (docs/syscalls/memory.md 3.1). The same technique as the kernel's DONTNEED. */
+static void zero_lazy(unsigned char *p, size_t n) {
+  while (n) {
+    size_t k = 4096 - ((size_t)p & 4095);
+    if (k > n) k = n;
+    size_t i = 0;
+    while (i < k && !p[i]) i++;
+    if (i < k) memset(p + i, 0, k - i);
+    p += k; n -= k;
+  }
+}
 void *calloc(size_t a, size_t b) {
   if (b && a > (size_t)-1 / b) { errno = ENOMEM; return 0; }
   void *p = malloc(a * b);
-  if (p) memset(p, 0, a * b);
+  if (p) zero_lazy(p, a * b);
   return p;
 }
 void *realloc(void *p, size_t n) {

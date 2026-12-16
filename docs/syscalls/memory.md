@@ -11,7 +11,8 @@ Contents: 1 every call and its state, 2 what was built, 3 measured facts about w
 memory and prototypes, 4 decisions for the owners, 5 what the distribution goal needs from
 this area, 6 dependencies on other areas, 7 what was not tested, 8 how to repeat the
 measurements, 9 sources, 10 WASM-first review (what on this branch is a Linux mechanism
-carried over without adapting it to wasm).
+carried over without adapting it to wasm), 11 the review of 2026-12-04 (what was fixed, and
+D1 to D9 seen from wasm).
 
 ## Summary for the owners
 
@@ -24,14 +25,14 @@ caveats are in section 4; the numbers are from Node, mostly at load 4 to 6.
 | Decision | Options, with the key number |
 |---|---|
 | D1. Who keeps a process's memory map | A: the C library (no syscall, the kernel sees nothing: no `/proc` maps, limits or fork help) / B: the kernel (one syscall per call: about 7 to 16 ns, against 1.2 us to zero 64 KiB) / C: both, with batching |
-| D2. Address space allocator | freelist: 160 to 190 ns per pair, worst case 10,000 entries searched / buddy: 62 to 76 ns, wastes 1.73 to 1.83x / bitmap: 700 to 4,150 ns / segfit: 64 to 89 ns, worst case 2 steps, 1.11 to 1.13x, 16 B per page / slab: 59 to 132 ns, 1.16x at 4 KiB pages but 1.67x at 64 KiB. Layout: grow on demand, or reserve up front (costs the whole reservation per fork child today) |
+| D2. Address space allocator | freelist: 160 to 190 ns per pair, worst case 10,000 entries searched / buddy: 62 to 76 ns, wastes 1.73 to 1.83x / bitmap: 700 to 4,150 ns / segfit: 64 to 89 ns, worst case 2 steps, 1.11 to 1.13x, 16 B per page / slab: 59 to 132 ns, 1.16x at 4 KiB pages but 1.67x at 64 KiB. Layout: grow on demand, or reserve up front (a fork child pays only for the pages written, 3.4) |
 | D3. Page size programs are told | A: 64 KiB, the wasm page (matches `memory.grow`; 4 KiB-aligned `munmap`, `mprotect` and guard pages get EINVAL where Linux succeeds) / B: 4 KiB, as on x86 Linux (what most software and `lx` assume; 16 times more bookkeeping per page) |
 | D4. Giving memory back | A: reuse only (the peak stays) / B: explicit, `malloc_trim`-style / C: automatic (needs the fork transform in every program) / D: help the browser collect (Node kept 217 MiB for 10 s without it, gave back 127 MiB with it) / E: wait for `memory.discard` (Firefox 112; not in Chromium or Node). `pmigrate` pause: 0.7 ms plus 0.35 to 0.45 ms per MiB kept |
 | D5. Private file mappings | A: copy at `mmap` (0.09 to 0.25 ms per MiB into used memory, about 1 ms per MiB into new memory) / B: the same with a size limit / C: refuse with ENODEV. No lazy option without page faults |
 | D6. Shared mappings | A: refuse / B: write back at `msync` (not coherent; breaks a later `pwrite` being seen) / C: copy at switches (correct while one process runs at a time; 1.2 us per 64 KiB, 18 us per MiB per switch; same as IPC option A) / D: real shared memory (needs the Worker model and isolation headers). Also open: a bound on kernel memory for shared segments (none / a fixed total like SHMALL / per user) |
 | D7. `mprotect` | A: record, do not enforce (what `lx` does) / B: enforce with a check on every load and store (not measured for native code) / C: refuse PROT_NONE |
 | D8. `malloc` | A: keep (126 to 138 ms on the churn test, 8-byte alignment) / B: boundary tags and bins (7.9 to 10.6 ms; glibc 4.3; half the peak for a growing buffer; 16-byte alignment) / C: B plus large blocks through `mmap` / D: size-class slabs (not prototyped) |
-| D9. Fork copying only live memory | A: copy all of memory (256 MiB with 8 MiB used: 24 to 75 ms, 256 MiB in the child) / B: copy mapped regions only (1.2 to 4.1 ms, 8 MiB) / C: copy only touched pages |
+| D9. Fork copying only live memory | mostly done on `main`: `pclone` copies only non-zero 4 KiB pages (256 MiB with 8 MiB written: FILL_D9_SHORT). Left: A keep that / B also skip ranges known to be free (needs D1 B) |
 
 Shared memory across areas: the threads session confirmed the switch notice, the futex key
 hook and the task count (D6). Copy at switches (D6 C) holds only under green threads, and
@@ -44,10 +45,10 @@ a bound on shared segment memory is open for the owners.
 
 | Call (Linux generic number) | State | Notes |
 |---|---|---|
-| `madvise` (233) | built | DONTNEED zeroes; FREE and the hints succeed; REMOVE, WIPEONFORK, the guard pages, HWPOISON and SOFT_OFFLINE are EINVAL (section 2) |
+| `madvise` (233) | built | DONTNEED zeroes only the non-zero 4 KiB pages and yields on long ranges; locked pages refuse DONTNEED, FREE, COLD and PAGEOUT; FREE and the hints succeed; REMOVE, WIPEONFORK, the guard pages, HWPOISON and SOFT_OFFLINE are EINVAL (section 2) |
 | `mincore` (232) | built | every page of memory reports resident |
-| `msync` (227) | built | checks and errors as Linux; nothing to write back (no file mappings) |
-| `mlock`, `munlock` (228, 229), `mlock2` (284), `mlockall`, `munlockall` (230, 231) | built | no swap: always locked; RLIMIT_MEMLOCK not checked (no resource limits yet) |
+| `msync` (227) | built | checks and errors as Linux, EBUSY for MS_INVALIDATE on a locked page; nothing to write back (no file mappings) |
+| `mlock`, `munlock` (228, 229), `mlock2` (284), `mlockall`, `munlockall` (230, 231) | built | locks recorded per process; no swap, so a lock moves nothing; RLIMIT_MEMLOCK not checked (no resource limits yet) |
 | `membarrier` (283) | built | QUERY offers GLOBAL; GLOBAL returns 0 (one thread per process) |
 | `posix_madvise` (libc) | built | DONTNEED accepted and ignored, as glibc |
 | `brk` (214) | blocked: D1, D2 | ENOSYS |
@@ -69,29 +70,48 @@ the kernel source in this session.
 ## 2. What was built
 
 Model: the current design (ARCHITECTURE.md section 6) without any new decision. A
-process's whole wasm memory, from address 0 to its current size, is one private
-anonymous mapping. A range is "mapped" when it lies inside the memory. A page is the
+process's wasm memory, from 64 KiB to its current size, is one private anonymous mapping.
+The lowest page, [0, 64 KiB), counts as never mapped, as on Linux, which keeps its lowest
+pages unmapped (`mmap_min_addr`): every call answers ENOMEM there, as Linux does for a hole.
+That page is the deepest part of the 1 MiB stack (`--stack-first`); a program can still use
+it, only these calls treat it as a hole. A range is "mapped" when it lies inside
+[64 KiB, size). A page is the
 size the C library already reports (`getpagesize()` and `sysconf(_SC_PAGESIZE)`: 65536,
 `libc/src/posix.c`). When D1 to D3 are decided, these calls consult the new map instead;
 their checks stay.
 
-Files: `kernel/mm.c` (new), one dispatch group in `kernel/syscall.c`, one prototype in
-`kernel/kernel.h`, numbers and constants appended to `abi/abi.h`, `libc/include/sys/mman.h`
+Files: `kernel/mm.c` (new), one dispatch group in `kernel/syscall.c`, prototypes and the
+lock and progress fields of `struct proc` in `kernel/kernel.h`, the shim's `z()` in
+`boot/host.mjs` (with `proc_attach` taking it, `kernel/proc.c`), lock cleanup at exit and exec
+(`kernel/proc.c`, `kernel/fork.c`), a count of handlers run in `sigtake` (`kernel/signal.c`), numbers and constants appended to `abi/abi.h`, `libc/include/sys/mman.h`
 and `libc/src/mman.c` (new), `bin/mmtest.c` (new suite, in `tools/test.sh`), an opt-in
 `mm` mode in `bin/kfuzz.c`.
 
 Every check follows Linux's order and error codes on a 32-bit machine (lengths are
 rounded up in 32 bits, as there):
 
-- **madvise** (DONTNEED writes zeros: that commits pages the program never touched, the
-  opposite of giving memory back, and a 1 GiB range is zeroed in one kernel entry, about
-  30 ms, with no yield. It is still the only way to give DONTNEED its Linux meaning, that
-  the range reads as zero, without page tables. A map of touched pages (D2) removes the
-  first cost; D4 is what gives memory back.) Unknown advice EINVAL, then an unaligned start EINVAL, then a length that
+- **madvise** (DONTNEED gives the range its Linux meaning, that it reads as zero, but frees
+  nothing: D4 is what gives memory back. It zeroes through the copy shim's `z(udst, len)`,
+  which reads each 4 KiB page and writes zeros only over a page that holds a non-zero
+  byte, so pages the program never touched are not committed (3.12). A range longer than
+  1 MiB looks at the clock after each MiB; when the process's 8 ms slice is over, the call
+  yields like a preempted call (`-ERESTARTSYS`, one turn of the event loop) and records how
+  far it got; the retry goes on from there. If a signal handler ran in between (it may have
+  written into the part already done), the retry starts again from the beginning but does
+  not yield before it passes the point reached, so it always progresses.) Unknown advice EINVAL, then an unaligned start EINVAL, then a length that
   rounds up past 4 GiB or a range that wraps EINVAL, then length 0 returns 0. A range that
-  runs past the end of memory gets the advice on the part inside, then ENOMEM, as Linux
-  does at a hole. DONTNEED and DONTNEED_LOCKED write zeros over the range (copied
-  from a 64 KiB kernel buffer that is never written, so it costs the browser nothing).
+  covers a hole (the low page, or past the end of memory) gets the advice on the part inside,
+  then ENOMEM, as Linux does. A length is rounded up to whole 64 KiB pages, so
+  `madvise(p, 4096, MADV_DONTNEED)` on a 64 KiB-aligned `p` zeroes the whole 64 KiB page,
+  exactly as Linux does on a kernel with 64 KiB pages (arm64, ppc64le); software that assumes
+  4096 and passes a 4 KiB-aligned address gets EINVAL 15 times in 16 and loses up to 60 KiB
+  the 16th (D3). DONTNEED, FREE, COLD and PAGEOUT on a locked page (mlock) answer EINVAL;
+  the pages before the first locked one get the advice first, as Linux's walk does
+  (`mm/madvise.c`, checked against Linux 7.3.3). DONTNEED and DONTNEED_LOCKED zero the
+  range; DONTNEED_LOCKED also zeroes locked pages. Over initialised data (`.data`), Linux
+  gives back the values from the program file (a private file mapping); here there is no
+  file mapping, so those pages read as zero. A program that does this to its own C library
+  data breaks (the reviewer's probe ended).
   FREE does nothing, which Linux's definition allows (the contents may stay until the page
   is written again). NORMAL, RANDOM, SEQUENTIAL, WILLNEED, DONTFORK, DOFORK, KEEPONFORK,
   MERGEABLE, UNMERGEABLE, HUGEPAGE, NOHUGEPAGE, COLLAPSE, DONTDUMP, DODUMP, COLD, PAGEOUT,
@@ -106,8 +126,9 @@ rounded up in 32 bits, as there):
   Assumed: DONTFORK is accepted although the child does get the range. A child that has
   memory Linux would have left out behaves the same unless it touches that range expecting
   a fault. To reverse: move DONTFORK to the EINVAL group in `sys_madvise`.
-- **mincore**: unaligned start EINVAL, length 0 returns 0, a range that starts outside
-  memory ENOMEM, a vector outside memory EFAULT; one byte per page, value 1. A range that
+- **mincore**: unaligned start EINVAL, a range past 4 GiB ENOMEM and a vector past 4 GiB
+  EFAULT (Linux's `access_ok`, before anything is written), length 0 returns 0, a range that
+  starts in a hole (the low page or past the end) ENOMEM, a vector outside memory EFAULT; one byte per page, value 1. A range that
   runs past the end fills the vector for the pages inside, then returns ENOMEM, as Linux
   does at a hole. When both the range and the vector are bad the answer is ENOMEM: Linux
   gives EFAULT first only for a vector above the user address limit (`access_ok`), and
@@ -116,10 +137,18 @@ rounded up in 32 bits, as there):
   page cannot be seen. Every page can be read without waiting, which is what resident
   promises.
 - **msync**: unknown flags EINVAL, unaligned start EINVAL, MS_ASYNC with MS_SYNC EINVAL,
-  a wrapping range ENOMEM, outside memory ENOMEM. A length that rounds up to 0 succeeds,
+  a wrapping range ENOMEM, a hole ENOMEM, MS_INVALIDATE on a locked page EBUSY (before the
+  ENOMEM of a hole, as `mm/msync.c`). A length that rounds up to 0 succeeds,
   as on 32-bit Linux.
 - **mlock family**: `mlock` rounds the start down instead of refusing it (as Linux);
-  wrapping range EINVAL; outside memory ENOMEM. `mlock2` refuses flags other than
+  wrapping range EINVAL; a range that starts in a hole ENOMEM with nothing changed; one that
+  runs into a hole changes the mapped part, then ENOMEM (`apply_vma_lock_flags`). Locks are
+  recorded: a sorted list of page ranges per process (kmalloc, merged and split as needed,
+  at most 4,096 ranges, then ENOMEM, the answer Linux gives past `max_map_count`), dropped at
+  exit and exec, not inherited by a fork child. `mlockall(MCL_FUTURE)` locks the pages grown
+  later; each `mlockall` replaces the MCL_FUTURE setting, and `munlockall` clears everything,
+  as in Linux's `apply_mlockall_flags`. Nothing is swapped, so a lock moves no page: it
+  stops DONTNEED and the others above. `mlock2` refuses flags other than
   MLOCK_ONFAULT. `mlockall` refuses 0, unknown bits and MCL_ONFAULT alone.
 - **membarrier**: QUERY with flags 0 returns `MEMBARRIER_CMD_GLOBAL`; GLOBAL returns 0;
   every other command, and any flags, EINVAL. With one thread per process and one process
@@ -200,19 +229,30 @@ gives the memory back only when its garbage collector decides to run. Under Node
 pressure on the JavaScript heap, it did not within 10 seconds. Whether Chromium's idle-time
 collection is more eager was not measured.
 
-### 3.4 Fork copies all of memory, including what was never touched
+### 3.4 Fork copies only the pages that hold data
 
-The clone primitive (`host.clone` in `boot/host.mjs`) copies the parent's whole memory
-with one `memory.copy`. Copying a 256 MiB memory with 8 MiB touched into a fresh one
-(the same operation, in `wasm-memory.mjs`):
+The clone primitive (`host.clone` in `boot/host.mjs`) does not copy the whole memory with
+one `memory.copy`. Since #40 it runs `ZCOPY`, a small wasm module that reads each 4 KiB
+page of the parent and copies it only if it holds a non-zero byte; the child's fresh
+memory is already zero. Untouched pages of the parent are only read, so nothing is
+committed for them in the child. (The first version of this study measured a plain
+`memory.copy` and said `pclone` costs the whole size; that was wrong.)
+
+A 256 MiB memory with 8 MiB written, copied into a fresh one (`wasm-memory.mjs` section 3,
+Node 26, FILL_LOAD_WM):
 
 | Copy | Time | Resident memory added |
 |---|---|---|
-| all 256 MiB (as `pclone` does) | 24 to 75 ms | 256 MiB |
-| only the 8 MiB touched | 1.2 to 4.1 ms | 8 MiB |
+| skipping zero pages, as `pclone` does (`ZCOPY`) | FILL_ZC | FILL_ZCM |
+| one plain `memory.copy` of all of it (before #40) | FILL_PC | FILL_PCM |
+| only the 8 MiB written | FILL_LC | FILL_LCM |
 
-Writing the zeros of the untouched pages into the child commits them (3.1). A child of a
-process with a big, mostly empty memory costs the whole size.
+In UC.OS (`mmtest bench fork 256 8`: a 256 MiB memory, 8 MiB written, `fork_call`, the
+child alive while the resident memory of the Node process is read; three runs):
+FILL_FORK_UCOS
+
+So a child costs about what its parent has written, plus the time to read the parent's
+whole size (the reads of untouched pages are what remain of the cost).
 
 ### 3.5 What the engine offers for releasing pages
 
@@ -342,7 +382,7 @@ refused for a process with green threads (threads doc section 5.8, below in D6).
 | Proposal | What it would buy | Chromium | Node | Firefox |
 |---|---|---|---|---|
 | Memory control (phase 3), its `memory.discard` | `MADV_DONTNEED` and `munmap` that release pages for real, with no migration and no pause; the range reads as zero afterwards, as Linux requires | not shipped. A V8 prototype exists behind `--experimental-wasm-memory-control`; in Node 26 the flag is accepted but neither a `discard` method nor an instruction was found (3.5) | same engine as Chromium, same state | implemented in Firefox 112 (bug 1804310); whether it is on by default was not checked |
-| Multi-memory (shipped) | a second memory can be dropped as a whole, so kernel-owned buffers or file data could live in memories of their own. C cannot point into a second memory (clang stops on address space 1, checked by the IPC session), so it does not help a program's own `mmap` | since 120 | yes (UC.OS already needs it) | since 125 |
+| Multi-memory (shipped) | a second memory can be dropped as a whole, so kernel-owned buffers or file data can live in memories of their own: since #73 large files do (arenas, ARCHITECTURE.md section 18). C cannot point into a second memory (clang stops on address space 1, checked by the IPC session), so it does not help a program's own `mmap` | since 120 | yes (UC.OS already needs it) | since 125 |
 | Memory64 (shipped in Chrome and Firefox) | more than 4 GiB per process; nothing for giving memory back | | | |
 
 Sources: the WebAssembly proposals list and the memory-control repository on GitHub, the
@@ -373,7 +413,27 @@ wasm loads and stores never fault. What it could mean here:
   `mmap`;
 - a future engine feature mapping a buffer into a memory: not in any proposal I found.
 
+### 3.12 MADV_DONTNEED without committing untouched pages
 
+The copy shim's `z(udst, len)` (`boot/host.mjs`) reads each 4 KiB page of the range and
+writes zeros only over a page that holds a non-zero byte. Reading an untouched page
+commits nothing (3.1), so the zeroed range costs only what the program had written. The
+same technique as `ZCOPY` (3.4).
+
+`wasm-memory.mjs` section 5, Node 26 (FILL_LOAD_WM):
+
+FILL_Z_TABLE
+
+In UC.OS (`mmtest bench dontneed 256`, a 256 MiB range grown and never touched, the
+resident memory of the Node process read before and after; three runs each):
+
+FILL_DN_TABLE
+
+The kernel calls `z()` once per MiB. A range longer than 1 MiB looks at the clock between
+calls, and yields when the process's 8 ms time slice is over (section 2), so one call
+cannot hold the tab: FILL_GAP.
+
+## 4. Decisions for the owners
 
 No recommendation is made. Each decision lists the options with what was measured. D1 to
 D3 block `mmap`, `munmap`, `mremap` and `brk`.
@@ -389,6 +449,29 @@ today.
 | B. The kernel | the kernel keeps a list of regions per process; the per-process copy shim gains two functions (grow the process memory, fill a range) so the kernel can do it; the libc's `mmap` is the syscall | The real Linux signature at the syscall level. Visible in `/proc`, usable for limits, fork (D9), migration (D4) and shared mappings (D6). Costs a syscall per call (tens of ns, 3.7), a few dozen bytes of kernel memory per region, a change to the hand-assembled `SHIM` in `boot/host.mjs`, and `malloc` must grow through the kernel or the kernel must notice growth it did not make (it can read the memory size with the shim's `s()`) |
 | C. Both | the libc keeps a cache of free regions and asks the kernel in batches | Fewer syscalls than B, more code than either, two copies of the truth to keep consistent |
 
+**Limits (RLIMIT_AS, RLIMIT_DATA): what can enforce them.** Checked 2026-12-04 under Node 26
+with three hand-made modules:
+- Every program defines its own memory today (the link has no `--import-memory`) with no
+  maximum. The host can read such a memory but has no way to give it a maximum: `memory.grow`
+  of 1,000 pages succeeded.
+- A memory the host makes and the program imports can have a maximum. With a maximum of 16
+  pages, growing 15 succeeded and one more returned -1, the ordinary failure `malloc` already
+  handles (ENOMEM). A memory smaller than the module's declared minimum is refused at
+  instantiation (`LinkError`).
+- So the kernel can enforce RLIMIT_AS only through the declared maximum: the host would make
+  each process's memory with the limit as its maximum at spawn, exec, clone and migration
+  (as `arenaNew` already does for arenas). Routing growth through a system call (D1 B) is
+  cooperative only: the `memory.grow` instruction stays available to every program, and
+  wasm cannot take it away. A lower limit set later could only apply from the next exec,
+  because a memory's maximum cannot change after it is made.
+- Costs and side effects, from `MEMORY-RESEARCH.md` sections 2 and 6: on desktop Chromium
+  the declared maximum changes nothing (V8 reserves 8 GiB per memory anyway); on Chromium for
+  Android and Windows ARM64 the maximum is what gets reserved (from V8's source, no device
+  tested). Importing the memory is also what shared memory and Workers need.
+- Programs importing their memory is an open owner choice already (`MEMORY-RESEARCH.md`
+  section 7, "the pool"), and the kernel has no `prlimit64` yet (processes area). This branch
+  therefore enforces nothing and only records the facts.
+
 ### D2. How the address space is laid out and allocated
 
 Memory grows only at the top. The stack is at the bottom (`--stack-first`, 1 MiB), then
@@ -397,14 +480,16 @@ data, then the heap.
 | Option | Facts and trade-offs |
 |---|---|
 | A. Grow on demand; free regions reused first (first fit or best fit on a sorted list); `brk` succeeds only while nothing is mapped above the break, else fails as Linux does when it is out of room (the allocators that use brk fall back to mmap then) | Memory size equals the high-water mark; nothing untouched is ever grown. Fork, migration and `ps` see the real size. Small `mmap` and `malloc` share the top, so they interleave |
-| B. Reserve a big zone up front by growing without touching (as `lx` does with its 1 GiB window), mmap top-down inside it, brk bottom-up | Growing untouched pages is free in resident memory (3.1), but today's fork copies the whole size and commits it (3.4: 256 MiB reserved costs 256 MiB per fork child), migration allocates the same size, and `ps` shows the reservation. Only sensible together with D9 B |
+| B. Reserve a big zone up front by growing without touching (as `lx` does with its 1 GiB window), mmap top-down inside it, brk bottom-up | Growing untouched pages is free in resident memory (3.1). Fork does not commit the untouched part: `host.clone` copies only non-zero 4 KiB pages (3.4: FILL_D2_FORK), so the reservation costs a fork child only the time to read it. Migration allocates the same size (untouched, so free until written), and `ps` shows the reservation. Not blocked by D9 any more |
 
 Measured candidates for the allocator itself are in 3.8. And the bookkeeping structure, for either: a sorted region array (a few dozen entries in
 practice; O(n) insert, about 16 to 24 bytes per region), or a byte per page up to the
 current size (O(1) lookup; 16 bytes per MiB at 64 KiB pages, 256 bytes per MiB at 4 KiB
-pages), as `lx` does with one byte per page. Each page or region also needs a "touched
-since grown" bit: zero-filling an untouched page commits it (3.1), so reuse must zero
-only pages that were handed out before.
+pages), as `lx` does with one byte per page. A "touched since grown" bit per page
+cannot be kept: programs write their memory without the kernel, so nothing can see a first
+touch. It is not needed either: zeroing through the shim's `z()` reads a page first and
+writes only where a byte is not zero, so zeroing a page that was never touched commits
+nothing (3.12). Reuse can zero any page that way.
 
 ### D3. The page size programs are told
 
@@ -605,13 +690,14 @@ new wasm module through the host.
 
 ### D9. Fork copying only live memory
 
-Not strictly a memory call, but the map from D1 B and D2 makes it possible. Today
-`host.clone` copies the whole memory (3.4: 256 MiB with 8 MiB live takes 24 to 75 ms and
-commits 256 MiB in the child; copying only the live part takes 1.2 to 4.1 ms and commits
-8 MiB). Options: A leave it; B copy only the mapped regions plus the stack and data (the
-host already does this for `pmigrate`, range by range); C copy only what is mapped and was
-touched since it was handed out. Belongs with whoever owns `kernel/fork.c` and
-`boot/host.mjs`; the processes area was not given fork itself.
+Mostly answered by what `main` already does. `host.clone` copies only the 4 KiB pages that
+hold a non-zero byte (`ZCOPY`, since #40; 3.4): FILL_D9. What is left is the time to read
+the parent's untouched pages, and the pages that hold data but are free in `malloc` (they
+are copied too). Options that remain: A keep `ZCOPY` as it is; B also leave out ranges the
+kernel knows are not mapped or are free (needs the map of D1 B, and `pclone` would take a
+list of ranges, as `pmigrate` already does); with B, `MADV_DONTFORK` and
+`MADV_WIPEONFORK` could get a real effect (10.5). Belongs with whoever owns
+`kernel/fork.c` and `boot/host.mjs`.
 
 ### Linux behaviours the design must keep
 
@@ -653,7 +739,7 @@ Not tried.
   `madvise` races, and D6 D. A shared-memory model would also change D1 (several threads
   growing one memory) and D9.
 - **processes**: RLIMIT_MEMLOCK for the mlock family, RLIMIT_AS and RLIMIT_DATA for `mmap`
-  and `brk` (both need D1 B to be enforced by the kernel); `/proc/PID/maps` and
+  and `brk` (enforceable only through a memory's declared maximum, D1 "Limits"); `/proc/PID/maps` and
   `/proc/PID/smaps` content.
 - **ipc**: `shmat` and `shm_open` with MAP_SHARED are D6; System V shared memory attaches
   through the same address space allocator (D2).
@@ -665,9 +751,9 @@ Not tried.
 
 - Chromium and Firefox: every number in section 3 is from Node. Browser garbage
   collection timing (3.3) is the one most likely to differ.
-- `madvise(MADV_DONTNEED)` over very large ranges: zeroing 1 GiB would take about 30 ms in
-  one system call with no chance to yield, and would commit any untouched page of the
-  range. Not measured beyond 64 KiB in UC.OS (section 3.2 measures the fill alone).
+- `madvise(MADV_DONTNEED)` beyond 256 MiB in UC.OS, and in a browser (3.12 is Node only).
+- `RLIMIT_AS` through a declared maximum: only checked with hand-made modules under Node
+  (D1); nothing is built.
 - The allocator prototype in real programs (only ubench and memuse used it), its
   behaviour when another part of the program grows memory too (the path exists, it was not
   exercised), and its code size.
@@ -680,11 +766,13 @@ Not tried.
 ## 8. How to repeat the measurements
 
 ```sh
-node --expose-gc tools/bench/wasm-memory.mjs                                 # section 3.1, 3.2, 3.4
+node --expose-gc tools/bench/wasm-memory.mjs                                 # section 3.1, 3.2, 3.4, 3.12
 node tools/run.mjs --build=B --init=/bin/clonetest --args="migrate 128 4 2"   # 3.3; sample the node process's VmRSS
 node tools/run.mjs --build=B --init=/bin/clonetest --args="migrate 128 4 2 nomig"
 node tools/run.mjs --build=B --init=/bin/mmtest                               # the checks
 node tools/run.mjs --build=B --init=/bin/mmtest --args=bench                  # mlock and DONTNEED cost
+node tools/run.mjs --build=B --init=/bin/mmtest --args="bench dontneed 256"   # 3.12; read the Node process's VmRSS at each MARK line
+node tools/run.mjs --build=B --init=/bin/mmtest --args="bench fork 256 8"     # 3.4; the same
 node tools/run.mjs --build=B --init=/bin/kfuzz --args="SEED 20000 p=4 mm noktest"
 sh tools/bench/malloc/run.sh B                                                # 3.6: stress test, ubench, memuse
 node tools/bench/ab.mjs --a=BASE_TREE:BASE_BUILD --b=.:B --runs=12 \
@@ -745,6 +833,11 @@ address.
     which is the Linux meaning exactly;
   - long ranges split across kernel entries (`-ERESTARTSYS` with progress), so one call
     cannot hold the tab.
+- **Done on this branch (review of 2026-12-04):** the zeroing goes through the shim's
+  `z()`, which writes only non-zero 4 KiB pages, and long ranges are split across kernel
+  entries (3.12). Untouched pages are no longer committed. A "touched since grown" bit is
+  not possible (programs write without the kernel) and no longer needed. DONTNEED still
+  frees nothing: that is D4.
 
 ### 10.2 Zeros come from a kernel buffer instead of memory.fill
 
@@ -764,6 +857,8 @@ address.
 - **Wasm-first version:** a fill function in the per-process shim (the same change D1 B
   already lists for growing memory), so a range is zeroed with one `memory.fill` on the
   program's own memory.
+- **Done on this branch (review of 2026-12-04):** the shim has `z()` (3.12); the 64 KiB
+  kernel buffer is gone.
 
 ### 10.3 MADV_FREE does nothing
 
@@ -812,8 +907,9 @@ address.
 - **Why it does not fit wasm:** the clone primitive (`boot/host.mjs`, `kernel/fork.c`)
   copies the whole memory with one `memory.copy`. So DONTFORK returns 0 while the child
   still gets the range: success is reported for something that does not happen.
-- **Cost, measured:** fork copies everything. For 256 MiB with 8 MiB used, that is 24 to
-  75 ms and 256 MiB in the child, against 1.2 to 4.1 ms for the live part only (3.4).
+- **Cost, measured:** fork reads everything and copies the non-zero 4 KiB pages (`ZCOPY`,
+  since #40; 3.4). The first version of this entry said it copies everything and costs
+  256 MiB per child; that was measured on a plain `memory.copy`, not on `pclone`.
 - **Wasm-first version:** pclone takes a list of ranges to copy (D9 B). DONTFORK and
   WIPEONFORK then become entries left out of the list, or zeroed in it, so both advice
   values gain a real effect and fork gets cheaper.
@@ -829,9 +925,10 @@ address.
   without waiting". A program that uses mincore to estimate its footprint, or to find
   pages it never touched, gets a wrong picture.
 - **Cost:** one copy per 256 pages of vector. Not measured on its own.
-- **Wasm-first version:** answer from a "touched since grown" map (D2). Under 3.1 that map
-  matches resident memory exactly, as long as only the kernel and the C library grow
-  memory. Alternatively, keep the current answer and document its meaning.
+- **Wasm-first version:** a "touched since grown" map cannot be kept: programs write their
+  memory without the kernel, so no first touch is ever seen. The answer stays "every page
+  resident", which here means "can be used without waiting" (decided in the review of
+  2026-12-04: kept and documented).
 
 ### 10.7 The mlock family only checks its arguments
 
@@ -844,9 +941,13 @@ address.
   its arguments and returns 0. MCL_FUTURE and MLOCK_ONFAULT change nothing, and
   RLIMIT_MEMLOCK is not counted.
 - **Cost, measured:** 15.7 to 18.6 ns per call (section 2).
+- **Done on this branch (review of 2026-12-04):** locks are recorded per process, so
+  `MADV_DONTNEED`, `MADV_FREE`, `MADV_COLD` and `MADV_PAGEOUT` refuse locked pages (EINVAL)
+  and `msync(MS_INVALIDATE)` answers EBUSY, as on Linux. MCL_FUTURE and MLOCK_ONFAULT are
+  recorded as locks too.
 - **Wasm-first version, possible shapes:**
   - give it the one meaning wasm can use: these pages must not be moved, left out or
-    released by a trim, migration or discard (D4);
+    released by a trim, migration or discard (D4); the record now exists for that;
   - if it stays without a meaning, answer it in the C library with no system call;
   - count RLIMIT_MEMLOCK once the processes area has limits.
 
@@ -915,6 +1016,10 @@ address.
 - **Cost:** a call that Linux refuses changes memory here. No program is known to do this.
 - **Wasm-first version:** a layout where the low addresses are reserved and refused (D2),
   or memory calls that check through `user_ok`.
+- **Done on this branch (review of 2026-12-04):** the lowest page, [0, 64 KiB), counts as a
+  hole for every call in `kernel/mm.c`: ENOMEM, as on Linux. The reading above was also
+  wrong in one point: `madvise(0, 65536, MADV_DONTNEED)` gave EFAULT (the shim refuses
+  address 0), not a zeroed stack; the other calls at 0 returned 0.
 
 ### 10.12 The whole memory counts as one mapping
 
@@ -970,3 +1075,39 @@ address.
 - **Reviewed, nothing to list:** the tests (`bin/mmtest.c`, the `mm` mode in `bin/kfuzz.c`)
   check the Linux behaviours above. They are correct for that purpose and would follow any
   change made to the calls.
+
+## 11. Review of 2026-12-04: what changed, and D1 to D9 seen from wasm
+
+Two reviews of this branch (correctness, and fit with wasm as the machine) found the bugs
+below; each is fixed and has checks in `mmtest` that fail on the branch before the fix
+(FILL_FAILS_BASE). Measurements are in 3.4 and 3.12.
+
+| Finding | What changed |
+|---|---|
+| The fork cost in this study was wrong: `pclone` skips zero pages since #40 | 3.4, D2, D9, 10.5, `STATUS.md` and `wasm-memory.mjs` corrected |
+| DONTNEED committed untouched pages and held the tab on long ranges | the shim's `z()` and splitting across kernel entries (3.12) |
+| `RLIMIT_AS` | only the memory's declared maximum can enforce it; nothing built (D1, "Limits") |
+| Address 0 counted as mapped | the lowest page is a hole for every call (10.11) |
+| A 4 KiB length advises 64 KiB | kept: it is Linux's behaviour with 64 KiB pages; documented (section 2, D3) |
+| DONTNEED ignored `mlock` | locks are recorded; DONTNEED, FREE, COLD, PAGEOUT give EINVAL, `msync(MS_INVALIDATE)` EBUSY (10.7) |
+| `mincore` past 4 GiB | ENOMEM or EFAULT first, as Linux's `access_ok`; the vector can no longer wrap |
+| DONTNEED over `.data` gives zeros | documented (section 2); Linux restores the file's values, there is no file mapping here |
+| kfuzz's `mincore` vector could run past its buffer | a 64 KiB vector of its own |
+| `malloc-bins.c`: the end of memory wrapped at 4 GiB, `calloc` wrote zeros over fresh memory | the last page is never taken; `calloc` skips 4 KiB pages that are already zero |
+
+The decisions, seen from wasm. No choice is made here; each line gives the facts and what
+this branch did.
+
+| Decision | Facts from the review | Done on this branch |
+|---|---|---|
+| D1 | The kernel can enforce `RLIMIT_AS` only through a declared maximum, which needs programs that import their memory (an open choice, `MEMORY-RESEARCH.md` 7). A map in the kernel (B) gives `/proc`, fork ranges and migration ranges, not enforcement | Facts recorded under D1. Nothing built: there is no `mmap` and no `prlimit64` |
+| D2 | A buddy allocator rounds to powers of two, and in wasm the high-water mark never comes down (1.73 to 1.83 times the live size, 3.8); free list and segfit stay at 1.11 to 1.13. A reservation (B) no longer costs a fork child its size (3.4). A "touched since grown" bit cannot be kept and is not needed (3.12) | D2 text corrected. Nothing built |
+| D3 | 64 KiB is the grow unit and the size Linux uses on some arm64 and ppc64le kernels; every call on this branch already counts in it | Kept as it is (it is the current state); the 4 KiB-length behaviour is documented |
+| D4 | The lock record now says which pages must stay; DONTNEED and FREE could mark pages for a later trim by migration (3.9). `memory.discard` is still in no browser by default | Nothing built: a trim needs the map of D1 and D2 |
+| D5 to D8 | No change in the facts; they wait for `mmap` and a new `malloc` | Nothing built |
+| D9 | `ZCOPY` already copies only non-zero pages; what is left is reading the whole size, and copying pages that are free in `malloc` | Text corrected. Nothing built |
+
+How to reverse the code changes: the shim's `z()` (`SHIM_Z` in `boot/host.mjs`) and the
+fourth argument of `proc_attach` go together with `dontneed()` in `kernel/mm.c`; the lock
+record is `lk_set`, `lk_first` and `mm_proc_reset` in `kernel/mm.c` with the `mm_` fields of
+`struct proc`; the low page is `MM_LOW` in `kernel/mm.c` (0 brings back the old model).

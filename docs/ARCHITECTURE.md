@@ -116,9 +116,9 @@ When the kernel calls `host.spawn(pid, ptr, len, cacheable)`:
 3. Instantiate the program with `{ host: { syscall: trampoline.c, block } }`.
    `block` is a `WebAssembly.Suspending` function created for this process.
 4. Instantiate a `SHIM` with the kernel's memory and the program's exported memory, put
-   its three functions into the kernel's function table (three slots, recycled), and
-   tell the kernel with `proc_attach(pid, slot, slot+1, slot+2)`. When the process exits
-   (or a clone fails), `freeSlot()` empties the three entries before the slot goes back on
+   its four functions into the kernel's function table (four slots, recycled), and
+   tell the kernel with `proc_attach(pid, slot, slot+1, slot+2, slot+3)`. When the process exits
+   (or a clone fails), `freeSlot()` empties the four entries before the slot goes back on
    the free list, so the dead process's memory is no longer reachable and can be collected.
    An exec or a migrate hands the slot straight to the new instance.
 5. Call `WebAssembly.promising(program._start)()`.
@@ -276,7 +276,7 @@ The host tells the kernel how long a process ran each time it parks
   session it did not join. If every free slot is such a number, the lowest free slot is
   used anyway.
 - `struct proc`: state, pid, ppid, pgid, sid, exit code, 64 file descriptors (`NFD`) with
-  close-on-exec flags, cwd, the three shim function pointers, the argument blob, wait
+  close-on-exec flags, cwd, the four shim function pointers, the argument blob, wait
   bookkeeping, counters.
 - **spawn**: the path must be a regular file starting with the wasm magic (`-ENOEXEC`
   otherwise). The child inherits cwd, pgid, sid and every descriptor not marked
@@ -415,9 +415,11 @@ migration keeping 2 MiB of an 11 MiB memory paused the program for about 2 ms.
   wallpaper). Allocating first would leave both sizes claimed for good.
 - **User memory access.** The kernel cannot address another instance's memory directly.
   Per process, the host instantiates `SHIM`, a module that imports two memories (kernel
-  `k`, process `p`) and exports `i(kdst, usrc, len)`, `o(udst, ksrc, len)` and `s()`
-  (process size in pages). The kernel calls them through function pointers. `i` and `o`
-  check the process-side range themselves (address not 0, address plus length within the
+  `k`, process `p`) and exports `i(kdst, usrc, len)`, `o(udst, ksrc, len)`, `s()`
+  (process size in pages) and `z(udst, len)` (zero a range for `MADV_DONTNEED`: it reads
+  each 4 KiB page and writes zeros only over a page that holds a non-zero byte, so a page
+  the program never touched stays uncommitted). The kernel calls them through function
+  pointers. `i`, `o` and `z` check the process-side range themselves (address not 0, address plus length within the
   process memory, computed in 64 bits) and return 0, or `-EFAULT` (-14) without copying.
   `copy_from_user` and `copy_to_user` in `kernel/proc.c` return the shim's result, so a
   copy is one call into the shim. A bad range must never trap inside the kernel, which
@@ -427,10 +429,14 @@ migration keeping 2 MiB of an 11 MiB memory paused the program for about 2 ms.
 - A buggy program cannot corrupt the kernel or another program. Hostile code is not a
   design goal; nobody has audited it for that.
 - **Memory calls** (`kernel/mm.c`): `madvise`, `mincore`, `msync`, the `mlock` family and
-  `membarrier` treat the whole memory as one private anonymous mapping with 64 KiB pages
-  (the size `getpagesize()` reports). `MADV_DONTNEED` writes zeros, copied from a kernel
-  buffer that is never written. There is no `brk`, `mmap`, `munmap`, `mremap` or `mprotect`
-  yet: their design is open (`docs/syscalls/memory.md`).
+  `membarrier` treat the memory from 64 KiB up to its size as one private anonymous mapping
+  with 64 KiB pages (the size `getpagesize()` reports); the lowest page counts as never
+  mapped, as on Linux. `MADV_DONTNEED` zeroes through the shim's `z()`, and a long range is
+  split across kernel entries when the time slice is over (the retry goes on where it
+  stopped, or starts again if a signal handler ran in between). Locked pages are recorded
+  per process (a list of ranges, dropped at exit and exec, not inherited by a fork child), so
+  `MADV_DONTNEED` refuses them as Linux does. There is no `brk`, `mmap`, `munmap`, `mremap`
+  or `mprotect` yet: their design is open (`docs/syscalls/memory.md`).
 - There is no shared memory between processes. Pixels and data move by copying through
   sockets and pipes.
 

@@ -15,18 +15,46 @@ const P_RUN = 1;
 // process "p") and exports:  i(kdst, usrc, len)  copy process -> kernel
 //                            o(udst, ksrc, len)  copy kernel -> process
 //                            s() -> pages        size of the process memory
+//                            z(udst, len)        zero a range of the process (MADV_DONTNEED)
 // This is what lets the kernel reach a program's buffers without JavaScript.
-// i and o check the process-side range themselves (address not 0, address + len within the
-// process memory) and return 0, or -14 (-EFAULT) without copying. So a copy costs the
+// i, o and z check the process-side range themselves (address not 0, address + len within
+// the process memory) and return 0, or -14 (-EFAULT) without copying. So a copy costs the
 // kernel one call into the shim, not two (size, then copy).
-const SHIM = new Uint8Array([
-  0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
-  0x01, 0x0c, 0x02, 0x60, 0x03, 0x7f, 0x7f, 0x7f, 0x01, 0x7f, 0x60, 0x00, 0x01, 0x7f, // types
-  0x02, 0x13, 0x02, 0x01, 0x6b, 0x03, 0x6d, 0x65, 0x6d, 0x02, 0x00, 0x00,             // import k.mem
-  0x01, 0x70, 0x03, 0x6d, 0x65, 0x6d, 0x02, 0x00, 0x00,                               // import p.mem
-  0x03, 0x04, 0x03, 0x00, 0x00, 0x01,                                                 // functions
-  0x07, 0x0d, 0x03, 0x01, 0x69, 0x00, 0x00, 0x01, 0x6f, 0x00, 0x01, 0x01, 0x73, 0x00, 0x02, // exports
-  0x0a, 0x5e, 0x03,
+// z works in 4 KiB pages (udst and len multiples of 4096, else -22, -EINVAL): it reads each
+// page and writes zeros only over a page that holds a non-zero byte. A page the program
+// never touched is only read, which commits nothing, so zeroing it costs the browser no
+// memory (writing zeros over it would commit it: docs/syscalls/memory.md section 3.1).
+const SHIM_Z = [
+  0x01, 0x01, 0x7f,                                                 // one local: q
+  0x20, 0x00, 0x45, 0x04, 0x40, 0x41, 0x72, 0x0f, 0x0b,             // if (udst == 0) return -14
+  0x20, 0x00, 0x20, 0x01, 0x72, 0x41, 0xff, 0x1f, 0x71,             // (udst | len) & 4095
+  0x04, 0x40, 0x41, 0x6a, 0x0f, 0x0b,                               //   if not 0: return -22
+  0x20, 0x00, 0xad, 0x20, 0x01, 0xad, 0x7c,                         // (i64)udst + (i64)len
+  0x3f, 0x01, 0xad, 0x42, 0x10, 0x86,                               // (i64)memory.size(p) << 16
+  0x56, 0x04, 0x40, 0x41, 0x72, 0x0f, 0x0b,                         // if (end > size) return -14
+  0x02, 0x40,                                                       // block done
+  0x20, 0x01, 0x45, 0x0d, 0x00,                                     //  len == 0: br done
+  0x03, 0x40,                                                       //  loop pages
+  0x02, 0x40,                                                       //   block zero
+  0x02, 0x40,                                                       //    block nonzero
+  0x20, 0x00, 0x21, 0x02,                                           //     q = udst
+  0x03, 0x40,                                                       //     loop words
+  0x20, 0x02, 0x29, 0x43, 0x01, 0x00, 0x20, 0x02, 0x29, 0x43, 0x01, 0x08, 0x84, // p[q] | p[q+8]
+  0x20, 0x02, 0x29, 0x43, 0x01, 0x10, 0x84, 0x20, 0x02, 0x29, 0x43, 0x01, 0x18, 0x84, // | p[q+16] | p[q+24]
+  0x50, 0x45, 0x0d, 0x01,                                           //      non-zero: br nonzero
+  0x20, 0x02, 0x41, 0x20, 0x6a, 0x22, 0x02,                         //      q += 32
+  0x20, 0x00, 0x6b, 0x41, 0x80, 0x20, 0x49, 0x0d, 0x00,             //      q - udst < 4096: again
+  0x0b, 0x0c, 0x01,                                                 //     all zero: br zero
+  0x0b,
+  0x20, 0x00, 0x41, 0x00, 0x41, 0x80, 0x20, 0xfc, 0x0b, 0x01,       //    memory.fill p[udst], 0, 4096
+  0x0b,
+  0x20, 0x00, 0x41, 0x80, 0x20, 0x6a, 0x21, 0x00,                   //   udst += 4096
+  0x20, 0x01, 0x41, 0x80, 0x20, 0x6b, 0x22, 0x01, 0x0d, 0x00,       //   len -= 4096; not 0: again
+  0x0b, 0x0b,
+  0x41, 0x00, 0x0b,                                                 // return 0
+];
+const uleb2 = (n) => (n < 128 ? [n] : [(n & 0x7f) | 0x80, n >> 7]); // sizes below 16384
+const SHIM_CODE = [0x04, // i, o and s, then z
   0x2b, 0x00,                                                                         // i(kdst, usrc, len):
   0x20, 0x01, 0x45, 0x04, 0x40, 0x41, 0x72, 0x0f, 0x0b,                               //   if (usrc == 0) return -14
   0x20, 0x01, 0xad, 0x20, 0x02, 0xad, 0x7c,                                           //   (i64)usrc + (i64)len
@@ -42,6 +70,18 @@ const SHIM = new Uint8Array([
   0x20, 0x00, 0x20, 0x01, 0x20, 0x02, 0xfc, 0x0a, 0x01, 0x00,                         //   memory.copy p <- k
   0x41, 0x00, 0x0b,                                                                   //   return 0
   0x04, 0x00, 0x3f, 0x01, 0x0b,                                                       // s: memory.size p
+  ...uleb2(SHIM_Z.length), ...SHIM_Z,
+];
+export const SHIM = new Uint8Array([
+  0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+  0x01, 0x12, 0x03, 0x60, 0x03, 0x7f, 0x7f, 0x7f, 0x01, 0x7f, 0x60, 0x00, 0x01, 0x7f, // types (3 ints) -> int, () -> int,
+  0x60, 0x02, 0x7f, 0x7f, 0x01, 0x7f,                                                 //   (2 ints) -> int
+  0x02, 0x13, 0x02, 0x01, 0x6b, 0x03, 0x6d, 0x65, 0x6d, 0x02, 0x00, 0x00,             // import k.mem
+  0x01, 0x70, 0x03, 0x6d, 0x65, 0x6d, 0x02, 0x00, 0x00,                               // import p.mem
+  0x03, 0x05, 0x04, 0x00, 0x00, 0x01, 0x02,                                           // functions
+  0x07, 0x11, 0x04, 0x01, 0x69, 0x00, 0x00, 0x01, 0x6f, 0x00, 0x01, 0x01, 0x73, 0x00, 0x02, // exports i o s
+  0x01, 0x7a, 0x00, 0x03,                                                             //   and z
+  0x0a, ...uleb2(SHIM_CODE.length), ...SHIM_CODE,
 ]);
 
 // Per-process syscall trampoline, hand-assembled. It imports the kernel's entry
@@ -91,7 +131,7 @@ const ZCOPY_BODY = [
   0x20, 0x00, 0x49, 0x0d, 0x00,                                     //  p < bytes: again
   0x0b, 0x0b,
 ];
-const ZCOPY = new Uint8Array([
+export const ZCOPY = new Uint8Array([
   0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
   0x01, 0x05, 0x01, 0x60, 0x01, 0x7f, 0x00,                                           // type (i32) -> ()
   0x02, 0x13, 0x02, 0x01, 0x73, 0x03, 0x6d, 0x65, 0x6d, 0x02, 0x00, 0x00,             // import s.mem
@@ -234,7 +274,7 @@ export async function boot({ kernel, initrd, cmdline = '', screen = null, log = 
   // memory reachable, and the engine cannot collect it until another process takes the slot.
   function freeSlot(P) {
     if (P.slot === undefined) return;
-    table.set(P.slot, null); table.set(P.slot + 1, null); table.set(P.slot + 2, null);
+    for (let j = 0; j < 4; j++) table.set(P.slot + j, null);
     freeSlots.push(P.slot);
     P.slot = undefined;
   }
@@ -440,12 +480,13 @@ export async function boot({ kernel, initrd, cmdline = '', screen = null, log = 
   // The copy shim, in the kernel's table (an exec reuses the slots of the program it replaces).
   function attach(P) {
     const shim = new WebAssembly.Instance(shimModule, { k: { mem: k.memory }, p: { mem: P.inst.exports.memory } });
-    const slot = P.slot !== undefined ? P.slot : freeSlots.length ? freeSlots.pop() : table.grow(3);
+    const slot = P.slot !== undefined ? P.slot : freeSlots.length ? freeSlots.pop() : table.grow(4);
     P.slot = slot;
     table.set(slot, shim.exports.i);
     table.set(slot + 1, shim.exports.o);
     table.set(slot + 2, shim.exports.s);
-    k.proc_attach(P.pid, slot, slot + 1, slot + 2);
+    table.set(slot + 3, shim.exports.z);
+    k.proc_attach(P.pid, slot, slot + 1, slot + 2, slot + 3);
   }
   async function start(P, mod) {
     if (P.dead) return;

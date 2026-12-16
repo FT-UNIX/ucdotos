@@ -4,6 +4,7 @@
 //   node --expose-gc tools/bench/wasm-memory.mjs
 // Linux only (reads /proc). Chromium uses the same engine; it was not measured there.
 import fs from 'node:fs';
+import { SHIM, ZCOPY } from '../../boot/host.mjs';
 
 if (typeof globalThis.gc !== 'function') { console.error('run with node --expose-gc'); process.exit(2); }
 const rss = () => +/VmRSS:\s+(\d+)/.exec(fs.readFileSync('/proc/self/status', 'utf8'))[1] / 1024;
@@ -17,7 +18,8 @@ const touch = (u8, from, to) => { for (let i = from; i < to; i += 4096) u8[i] = 
 const fillMod = new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 1, 6, 1, 96, 2, 127, 127, 0, 3, 2, 1, 0,
   5, 6, 1, 1, 1, 128, 128, 4, 7, 9, 2, 1, 109, 2, 0, 1, 102, 0, 0, 10, 13, 1, 11, 0, 32, 0, 65, 0, 32, 1, 252, 11, 0, 11]));
 // (module (import "s" "mem" (memory 0)) (import "d" "mem" (memory 0)) (func (export "c") (param i32)
-//   i32.const 0 i32.const 0 local.get 0 memory.copy 1 0)): what the clone primitive does
+//   i32.const 0 i32.const 0 local.get 0 memory.copy 1 0)): one plain copy of all of memory, what
+//   the clone primitive did before it skipped zero pages (ZCOPY in boot/host.mjs, since #40)
 const copyMod = new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 1, 5, 1, 96, 1, 127, 0,
   2, 19, 2, 1, 115, 3, 109, 101, 109, 2, 0, 0, 1, 100, 3, 109, 101, 109, 2, 0, 0, 3, 2, 1, 0, 7, 5, 1, 1, 99, 0, 0,
   10, 14, 1, 12, 0, 65, 0, 65, 0, 32, 0, 252, 10, 1, 0, 11]));
@@ -52,13 +54,16 @@ console.log('3. Copying a memory of 256 MiB with 8 MiB touched into a fresh one'
 const src = new WebAssembly.Memory({ initial: 4096, maximum: 65536 });
 const su = new Uint8Array(src.buffer);
 touch(su, 0, 8 * MiB);
-for (const whole of [true, false]) {
+const zcopyMod = new WebAssembly.Module(ZCOPY);
+for (const how of ['zcopy', 'plain', 'live']) {
   const dst = new WebAssembly.Memory({ initial: 4096, maximum: 65536 });
   base = rss();
   const t = performance.now();
-  if (whole) new WebAssembly.Instance(copyMod, { s: { mem: src }, d: { mem: dst } }).exports.c(256 * MiB);
+  if (how === 'zcopy') new WebAssembly.Instance(zcopyMod, { s: { mem: src }, d: { mem: dst } }).exports.c(256 * MiB);
+  else if (how === 'plain') new WebAssembly.Instance(copyMod, { s: { mem: src }, d: { mem: dst } }).exports.c(256 * MiB);
   else new Uint8Array(dst.buffer).set(su.subarray(0, 8 * MiB));
-  console.log(`   ${whole ? 'all of it (as pclone does)' : 'only the 8 MiB touched '}  ${(performance.now() - t).toFixed(1).padStart(6)} ms, +${(rss() - base).toFixed(1)} MiB`);
+  const label = { zcopy: 'skipping zero pages (as pclone does)', plain: 'one plain memory.copy of all', live: 'only the 8 MiB touched' }[how];
+  console.log(`   ${label.padEnd(38)} ${(performance.now() - t).toFixed(1).padStart(6)} ms, +${(rss() - base).toFixed(1)} MiB`);
 }
 
 console.log('4. memory.grow');
@@ -68,3 +73,28 @@ for (let k = 0; k < 4096; k++) g.grow(1);
 console.log(`   one page at a time:    ${((performance.now() - t) * 1e3 / 4096).toFixed(2)} us per call`);
 t = performance.now(); g.grow(4096);
 console.log(`   4096 pages at once:    ${((performance.now() - t) * 1e3).toFixed(1)} us`);
+
+console.log('5. MADV_DONTNEED: the copy shim\'s z() (scan, then zero only non-zero 4 KiB pages) against memory.fill');
+{
+  const k = new WebAssembly.Memory({ initial: 1 });
+  const pm = new WebAssembly.Memory({ initial: 1, maximum: 65536 });
+  pm.grow(600 * MiB / PAGE - 1);
+  const { z } = new WebAssembly.Instance(new WebAssembly.Module(SHIM), { k: { mem: k }, p: { mem: pm } }).exports;
+  const { f: fill2 } = new WebAssembly.Instance(new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 1, 6, 1, 96, 2, 127, 127, 0,
+    2, 10, 1, 1, 112, 3, 109, 101, 109, 2, 0, 0, 3, 2, 1, 0, 7, 5, 1, 1, 102, 0, 0, 10, 13, 1, 11, 0, 32, 0, 65, 0, 32, 1, 252, 11, 0, 11])),
+  { p: { mem: pm } }).exports; // (import "p" "mem" (memory 0)) f(a, n) = memory.fill a, 0, n
+  const pu = new Uint8Array(pm.buffer);
+  base = rss(); let t = performance.now(); z(64 * MiB, 256 * MiB);
+  console.log(`   z() over 256 MiB never touched:       ${(performance.now() - t).toFixed(1).padStart(6)} ms, +${(rss() - base).toFixed(1)} MiB`);
+  base = rss(); t = performance.now(); fill2(320 * MiB, 256 * MiB);
+  console.log(`   memory.fill over 256 MiB never touched: ${(performance.now() - t).toFixed(1).padStart(6)} ms, +${(rss() - base).toFixed(1)} MiB`);
+  for (const size of [64 << 10, MiB, 16 * MiB]) {
+    let bz = 1e9, bd = 1e9, bf = 1e9;
+    for (let r = 0; r < 7; r++) {
+      t = performance.now(); z(320 * MiB, size); bz = Math.min(bz, performance.now() - t);
+      pu.fill(7, 320 * MiB, 320 * MiB + size); t = performance.now(); z(320 * MiB, size); bd = Math.min(bd, performance.now() - t);
+      pu.fill(7, 320 * MiB, 320 * MiB + size); t = performance.now(); fill2(320 * MiB, size); bf = Math.min(bf, performance.now() - t);
+    }
+    console.log(`   ${String(size >> 10).padStart(6)} KiB, best of 7: z() on zeros ${(bz * 1e3).toFixed(1)} us, z() on data ${(bd * 1e3).toFixed(1)} us, memory.fill ${(bf * 1e3).toFixed(1)} us`);
+  }
+}

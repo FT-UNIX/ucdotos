@@ -118,6 +118,7 @@ long sys_execve(u32 upath, u32 uargv, u32 uenvp) {
   const char *base = strrchr(path, '/');
   strlcpy(cur->name, base ? base + 1 : path, sizeof cur->name);
   sig_exec_reset(cur);
+  mm_proc_reset(cur); /* a new memory: no locked pages, no MCL_FUTURE, as on Linux */
   vfs_proc_exec(cur->pid, exe); /* file system: /proc/PID/exe */
   vfs_exec_ids(cur->pid, exe); /* set-user-ID programs, saved ids */
   cur->in_sigsuspend = 0;

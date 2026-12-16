@@ -19,7 +19,7 @@ sed -e 's/__builtin_wasm_memory_grow(0, pages)/fake_grow(pages)/' \
     -e 's/^void \*malloc/void *pm_malloc/;s/^void free(void \*p)/void pm_free(void *p)/;s/^void \*calloc/void *pm_calloc/;s/^void \*realloc/void *pm_realloc/' \
     -e 's/\bmalloc(/pm_malloc(/g;s/\bfree(/pm_free(/g' \
     -e 's/^extern unsigned char __heap_base;/#include "native-shim.h"/' -e 's/^void pm_free(void \*);/void pm_free(void *);/' \
-    -e 's/u32 old = /unsigned old = /' "$D/malloc-bins.c" > "$T/native-bins.c"
+    -e 's/u32 old = /unsigned old = /' -e 's/__builtin_wasm_memory_size(0)/arena_pages/' "$D/malloc-bins.c" > "$T/native-bins.c"
 sed -i 's/void \*pm_pm_malloc/void *pm_malloc/;s/void pm_pm_free/void pm_free/' "$T/native-bins.c"
 clang -m32 -O1 -g -fsanitize=address,undefined -w -I"$D" -o "$T/stress" "$D/stress.c" "$T/native-bins.c"
 for s in 1 2 3; do "$T/stress" $s; done
