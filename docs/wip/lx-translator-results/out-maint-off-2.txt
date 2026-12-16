@@ -1,0 +1,43 @@
+[store] 6315 records applied in 3.19 ms
+[kernel] UC.OS 0.1.0 (wasm32), initrd 48000 KiB, 455 files, up in 6.85 ms
+=== /tmp/out/etc
+total 26
+drwxr-xr-x 12 root  root   460 .
+drwxr-xr-x 14 root  root   340 ..
+drwxr-xr-x  2 user  user   140 alternatives
+drwxr-xr-x  2 root  root    60 apt
+-rw-r--r--  1 user  user  1997 bash.bashrc
+-rw-r--r--  1 user  user   367 bindresvport.blacklist
+drwxr-xr-x  2 user  user    60 cron.daily
+-rw-r--r--  1 user  user     5 debian_version
+drwxr-xr-x  2 user  user    60 default
+drwxr-xr-x  4 user  user   100 dpkg
+-rw-r--r--  1 user  user  2584 gai.conf
+-rw-r--r--  1 user  user     9 host.conf
+-rw-r--r--  1 user  user    27 issue
+-rw-r--r--  1 user  user    20 issue.net
+-rw-r--r--  1 user  user    34 ld.so.conf
+drwxr-xr-x  2 user  user    80 ld.so.conf.d
+drwxr-xr-x  2 user  user    80 logrotate.d
+lrwxrwxrwx  1 user  user    21 os-release -> ../usr/lib/os-release
+drwxr-xr-x  2 user  user    80 profile.d
+lrwxrwxrwx  1 user  user    13 rmt -> /usr/sbin/rmt
+drwxr-xr-x  2 user  user   100 skel
+drwxr-xr-x  2 user  user    60 update-motd.d
+-rw-r--r--  1 user  user   681 xattr.conf
+=== /tmp/out/group
+cat: /debian/etc/group: No such file or directory
+=== /tmp/out/notii
+=== /tmp/out/passwd
+cat: /debian/etc/passwd: No such file or directory
+=== /tmp/out/shells
+cat: /debian/etc/shells: No such file or directory
+=== /tmp/out/status
+REINSTALL mawk exit 0
+REINSTALL coreutils exit 0
+REINSTALL sed exit 0
+REINSTALL grep exit 0
+REINSTALL findutils exit 0
+REINSTALL diffutils exit 0
+@@HOST attached=3 loads=0 bytes=0 ms=0.00 failed=0 wall=9988.6
+exit 0 wall 10305 ms load 3.90

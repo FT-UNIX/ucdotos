@@ -1,0 +1,3 @@
+[store] 6315 records applied in 4.95 ms
+[kernel] UC.OS 0.1.0 (wasm32), initrd 48000 KiB, 454 files, up in 9.50 ms
+exit 0 wall 10209 ms load 3.80

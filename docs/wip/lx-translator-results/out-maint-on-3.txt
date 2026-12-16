@@ -1,0 +1,57 @@
+[store] 6315 records applied in 3.38 ms
+[kernel] UC.OS 0.1.0 (wasm32), initrd 48000 KiB, 455 files, up in 7.50 ms
+=== /tmp/out/etc
+total 30
+drwxr-xr-x 12 root  root   500 .
+drwxr-xr-x 14 root  root   340 ..
+drwxr-xr-x  2 user  user   120 alternatives
+drwxr-xr-x  2 root  root    60 apt
+-rw-r--r--  1 user  user  1997 bash.bashrc
+-rw-r--r--  1 user  user   367 bindresvport.blacklist
+drwxr-xr-x  2 user  user    60 cron.daily
+-rw-r--r--  1 user  user     5 debian_version
+drwxr-xr-x  2 user  user    60 default
+drwxr-xr-x  4 user  user   100 dpkg
+-rw-r--r--  1 user  user  2584 gai.conf
+-rw-r--r--  1 user  user     9 host.conf
+-rw-r--r--  1 user  user    27 issue
+-rw-r--r--  1 user  user    20 issue.net
+-rw-r--r--  1 user  user  2983 ld.so.cache
+-rw-r--r--  1 user  user    34 ld.so.conf
+drwxr-xr-x  2 user  user    80 ld.so.conf.d
+drwxr-xr-x  2 user  user    80 logrotate.d
+lrwxrwxrwx  1 user  user    21 os-release -> ../usr/lib/os-release
+drwxr-xr-x  2 user  user    80 profile.d
+lrwxrwxrwx  1 user  user    13 rmt -> /usr/sbin/rmt
+-rw-r--r--  1 user  user   129 shells
+drwxr-xr-x  2 user  user   100 skel
+drwxr-xr-x  2 user  user    60 update-motd.d
+-rw-r--r--  1 user  user   681 xattr.conf
+=== /tmp/out/group
+cat: /debian/etc/group: No such file or directory
+=== /tmp/out/notii
+=== /tmp/out/passwd
+cat: /debian/etc/passwd: No such file or directory
+=== /tmp/out/shells
+# /etc/shells: valid login shells
+/bin/sh
+/sh
+/bin/bash
+/bash
+/bin/rbash
+/rbash
+/usr/bin/bash
+/usr/bin/rbash
+/usr/bin/dash
+/dash
+=== /tmp/out/status
+REINSTALL gzip exit 0
+REINSTALL tar exit 0
+REINSTALL bash exit 0
+REINSTALL libc-bin exit 0
+REINSTALL dpkg exit 0
+/var/lib/dpkg/info/dpkg.postinst: 52: deb-systemd-helper: not found
+/var/lib/dpkg/info/dpkg.postinst: 55: deb-systemd-helper: not found
+/var/lib/dpkg/info/dpkg.postinst: 62: deb-systemd-helper: not found
+@@HOST attached=48 loads=4250 bytes=89833504 ms=1040.40 failed=0 wall=12723.5
+exit 0 wall 13205 ms load 5.12

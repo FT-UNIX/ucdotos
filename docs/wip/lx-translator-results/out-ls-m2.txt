@@ -1,0 +1,10 @@
+[store] 6315 records applied in 3.79 ms
+[kernel] UC.OS 0.1.0 (wasm32), initrd 48000 KiB, 453 files, up in 8.27 ms
+m2: 37 checks, 37 passed, 0 failed
+m2 exit 0
+m34: 10 checks, 10 passed, 0 failed
+m34 exit 0
+=== /tmp/out/*
+cat: /tmp/out/*: No such file or directory
+@@HOST attached=64 loads=3740 bytes=10760961 ms=407.72 failed=0 wall=4585.6
+exit 0 wall 5133 ms load 4.39

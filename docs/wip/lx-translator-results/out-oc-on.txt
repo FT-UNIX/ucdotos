@@ -1,0 +1,21 @@
+[store] 6315 records applied in 4.12 ms
+[kernel] UC.OS 0.1.0 (wasm32), initrd 48020 KiB, 458 files, up in 7.94 ms
+=== /tmp/out/sums
+hello 14 d9014c4624844aa5
+lsR 165811 fe2348b458dede8f
+bbtrue 2 9a271f2a916b0b6e
+dpkgl 5630 ac373fb0f1aa5471
+sha256 77 5cef0d598e298d02
+gzip 2338911 399dbe5fbed4e2c2
+xz 7557120 bd465d808e6c7a68
+perl 14 ec634117dbf946fa
+sort 1777797 302d6238217d42cd
+mawk 19 5ad7e638bf46aea1
+Desired=Unknown/Install/Remove/Purge/Hold
+| Status=Not/Inst/Conf-files/Unpacked/halF-conf/Half-inst/trig-aWait/Trig-pend
+|/ Err?=(none)/Reinst-required (Status,Err: uppercase=bad)
+   4104 /debian/tmp/o/lsR
+     50 /debian/tmp/o/dpkgl
+   4154 total
+@@HOST attached=23 loads=1390 bytes=37899477 ms=666.42 failed=0 wall=23524.4
+exit 0 wall 23866 ms load 4.12

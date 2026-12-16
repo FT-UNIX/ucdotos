@@ -1,0 +1,117 @@
+[store] 6315 records applied in 3.60 ms
+[kernel] UC.OS 0.1.0 (wasm32), initrd 48020 KiB, 458 files, up in 7.47 ms
+hello 0
+m2 0
+m34 0
+mawk 0
+dash 0
+ls 0
+sort 0
+sha 0
+perl 0
+gzip 0
+xz 0
+dpkg-deb 0
+bash 0
+=== /tmp/out/bash
+one 3
+three 1
+two 2
+=== /tmp/out/dash
+/bin/dash: 1: Cannot fork
+/bin/dash: 1: Cannot fork
+/bin/dash: 1: Cannot fork
+n 3 
+n 2 
+n 1 
+lines 4
+=== /tmp/out/debinfo
+ new Debian package, version 2.0.
+ size 53088 bytes: control archive=1872 bytes.
+     759 bytes,    20 lines      control
+    3601 bytes,    49 lines      md5sums
+ Package: hello
+ Version: 2.10-5
+ Architecture: riscv64
+ Maintainer: Santiago Vila <sanvila@debian.org>
+ Installed-Size: 272
+ Depends: libc6 (>= 2.38)
+ Conflicts: hello-traditional
+ Breaks: hello-debhelper (<< 2.9)
+ Replaces: hello-debhelper (<< 2.9), hello-traditional
+ Section: devel
+ Priority: optional
+ Homepage: https://www.gnu.org/software/hello/
+ Description: example package based on GNU hello
+  The GNU hello program produces a familiar, friendly greeting.  It
+  allows non-programmers to use a classic computer science tool which
+  would otherwise be unavailable to them.
+  .
+  Seriously, though: this is an example of how to do a Debian package.
+  It is the Debian version of the GNU Project's `hello world' program
+  (which is itself an example for the GNU Project).
+=== /tmp/out/gzip
+sha256sum: /tmp/w/b.gz: No such file or directory
+e26ee37dc3e874898e4d50cadb5fc5713e6d21efbbe8771a66816b5c0ac191de  /tmp/w/b
+=== /tmp/out/hello
+Hello, world!
+=== /tmp/out/lsR
+/usr/lib/riscv64-linux-gnu/perl-base/File:
+total 117
+-rw-r--r-- 1 1000 1000  5429 Aug 30 08:53 Basename.pm
+-rw-r--r-- 1 1000 1000  1540 Aug 30 08:53 Glob.pm
+-rw-r--r-- 1 1000 1000 20724 Aug 30 08:53 Path.pm
+drwxr-xr-x 2 1000 1000    60 Nov 26 11:14 Spec
+-rw-r--r-- 1 1000 1000   643 Aug 30 08:53 Spec.pm
+-rw-r--r-- 1 1000 1000 85190 Aug 30 08:53 Temp.pm
+
+/usr/lib/riscv64-linux-gnu/perl-base/File/Spec:
+total 10
+-rw-r--r-- 1 1000 1000 9299 Aug 30 08:53 Unix.pm
+
+/usr/share/doc/hello:
+total 10
+-rw-r--r-- 1 1000 1000 1868 Nov 16  2014 NEWS.gz
+-rw-r--r-- 1 1000 1000  977 Apr 16  2025 changelog.Debian.gz
+-rw-r--r-- 1 1000 1000 4493 Nov 16  2014 changelog.gz
+-rw-r--r-- 1 1000 1000 2264 Apr 16  2025 copyright
+=== /tmp/out/m2
+m2: 37 checks, 37 passed, 0 failed
+=== /tmp/out/m34
+m34: 10 checks, 10 passed, 0 failed
+=== /tmp/out/mawk
+z y x 1
+=== /tmp/out/mawk2
+a 1
+b 11
+c 3
+=== /tmp/out/perl
+0=28578571,1=28581429,2=28564286,3=28567143,4=28570000,5=28572857,6=28575714
+3.141593
+=== /tmp/out/sha
+69f7543969168c68740fa4d89009472c5585f4bae0892f7855866665c6c8667c  /usr/bin/perl
+e26ee37dc3e874898e4d50cadb5fc5713e6d21efbbe8771a66816b5c0ac191de  /usr/bin/bash
+=== /tmp/out/sort
+a 1
+b 2
+c 3
+b 9
+=== /tmp/out/status
+hello 0
+m2 0
+m34 0
+mawk 0
+dash 0
+ls 0
+sort 0
+sha 0
+perl 0
+gzip 0
+xz 0
+dpkg-deb 0
+bash 0
+=== /tmp/out/xz
+f5764aa032afac87464029ff33035683b2e4ffc0733f129e2eea8a353ef79ca7  /tmp/w/P
+1588 /tmp/w/P
+@@HOST attached=87 loads=5566 bytes=32067642 ms=813.54 failed=0 wall=5171.1 rss_mib=223.1 peak_rss_mib=421.7
+exit 0 wall 5540 ms load 3.60

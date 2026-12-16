@@ -1,0 +1,33 @@
+--- a/boot/host.mjs	2026-11-26 10:54:09.703709359 +0000
++++ b/boot/host.mjs	2026-11-26 10:54:09.732907833 +0000
+@@ -116,6 +116,9 @@
+   const yieldTask = (f) => { if (port.ref) port.ref(); yieldQueue.push(f); yieldChannel.port2.postMessage(0); };
+   const shimModule = await WebAssembly.compile(SHIM);
+   const trampModule = await WebAssembly.compile(TRAMPOLINE);
++  // (func (import "j" "load") (param i32 i32) (result i32)), re-exported as a wasm function "f"
++  const jitWrapModule = await WebAssembly.compile(new Uint8Array([0, 0x61, 0x73, 0x6d, 1, 0, 0, 0, 1, 7, 1, 0x60, 2, 0x7f, 0x7f, 1, 0x7f, 2, 10, 1, 1, 0x6a, 4, 0x6c, 0x6f, 0x61, 0x64, 0, 0,
++    3, 2, 1, 0, 7, 5, 1, 1, 0x66, 0, 1, 10, 10, 1, 8, 0, 0x20, 0, 0x20, 1, 0x10, 0, 0x0b]));
+   const zcopyModule = await WebAssembly.compile(ZCOPY);
+   const procs = new Map();        // pid -> { pid, dead, wake, timer, slot }
+   const modules = new Map();      // cache of compiled programs
+@@ -278,6 +281,20 @@
+   function instantiate(P, mod, tramp) {
+     P.mod = mod;
+     P.inst = new WebAssembly.Instance(mod, { host: { syscall: tramp.exports.c, block: makeBlock(P) } });
++    if (typeof P.inst.exports.jit_attach === 'function') attachJit(P.inst.exports);
++  }
++  // Generated code (the binary translator, docs/BINARY-TRANSLATION.md section 6): a program
++  // that exports jit_attach gets load(ptr, len), which compiles bytes from ITS OWN memory and
++  // instantiates them against ITS OWN exports only; the function goes into its own table.
++  function attachJit(ex) {
++    const load = (p, n) => {
++      if (n > 4 << 20) return -2;
++      try { new WebAssembly.Instance(new WebAssembly.Module(new Uint8Array(ex.memory.buffer, p, n)), { e: ex }); return 0; } catch { return -1; }
++    };
++    const w = new WebAssembly.Instance(jitWrapModule, { j: { load } });
++    const slot = ex.__indirect_function_table.grow(1);
++    ex.__indirect_function_table.set(slot, w.exports.f);
++    ex.jit_attach(slot);
+   }
+   // The copy shim, in the kernel's table (an exec reuses the slots of the program it replaces).
+   function attach(P) {
