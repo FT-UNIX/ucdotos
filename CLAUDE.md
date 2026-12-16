@@ -112,6 +112,7 @@ Component suites (terminal, window manager, editor, htop, fetch, Doom) are liste
 | `libc/` | our C library: `include/`, `src/`, `crt/crt0.c` | 2,860 |
 | `libgfx/` | `ttf.c` TrueType rasterizer, `gfx.c` 2D drawing | 1,830 |
 | `libui/` | `ui.c` window protocol client, `theme.c`, `uiproto.h` wire format | 600 |
+| `libarc/` | gzip, xz and zstd decoders, a deflate encoder, tar and ar, checksums; programs opt in with `USE_ARC` | 3,500 |
 | `bin/` | programs: single files `bin/NAME.c` or directories `bin/NAME/` | 16,700 + Doom |
 | `rootfs/` | files copied into the image: dotfiles, themes, fonts, man pages, club pages | |
 | `tools/` | `run.mjs`, `shot.mjs`, `browser.mjs`, `tests/`, `ttftest.c` | 960 |
