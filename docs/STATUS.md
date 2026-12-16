@@ -21,6 +21,8 @@ in Chromium to a tiling desktop.
 | Doom | runs full-screen and in a window, 35 fps, saves and loads | needs a WAD: none is in the image |
 | Club content | the intro deck as files in `~/unix_club`, `man unix-club`, commented dotfiles | |
 | Licence | GPL-2.0-or-later: `LICENSE`, `README.md`, SPDX tags | |
+| Package manager (`dpkg`, `dpkg-deb`, `dpkg-query`, `apt`, `apt-get`, `apt-cache`) | `libpkg/` on the real `libarc`: .deb reading, the dpkg database and states, install, upgrade, remove and purge with shared directories, file conflicts, Replaces, conffiles, maintainer scripts and triggers; `apt update` from `file:` repositories (and `http:` through curl or wget, tested only with a fake downloader), SHA-256 checks from Release down, a CDCL dependency solver. Inside UC.OS, from a `file:` repository with `Packages.xz`, `apt update` then `apt install -y hello` installs four real Debian 13 packages (hello, libc6, libgcc-s1, gcc-14-base; 3.0 MB download, 14.1 MB installed) and `dpkg -l` lists them as installed (2026-11-26). Nothing installed can run yet (see section 2) | native: 272 of 272 (`libpkg/tests/run.sh`); in UC.OS: 37 of 37 (`libpkg/tests/os-test.sh`, compressed members and indexes); real repositories: 6 updates and 48 resolutions on Debian 13 and Ubuntu 26.04 for amd64, arm64 and riscv64, none failed (`real-repos.sh`). All on `main` with the change, 2026-11-26 |
+| Archives and compression (`libarc`) | Decompresses gzip, zlib, deflate, xz (LZMA2, delta) and zstd; compresses gzip; reads and writes tar and ar; MD5, SHA-256, SHA-512, CRC32, CRC64, XXH64. Tools: `gzip gunzip zcat`, `xz unxz xzcat` and `zstd unzstd zstdcat` (decompress only), `tar`, `ar`, `sha256sum sha512sum md5sum`. Natively it lists and extracts 8 real Debian and Ubuntu packages exactly as GNU tar and bsdtar do; inside UC.OS, 7 real packages (Debian hello, zlib1g, busybox-static, coreutils as xz; Ubuntu hello, busybox-static, coreutils as zstd) extract with `ar x` and `tar xf` to the same file contents as GNU tar on the host (2026-11-26, on `main` with the change) | `bash libarc/tests/run.sh` with `ARC_DEBS` set to the 8 packages: 899 checks, 0 failed; `arc-tests.sh` in the OS: 52 of 52; `libarc/tests/os-debs.sh`: 7 of 7 packages identical; fuzzing (`libarc/tests/fuzz.c`) 4 runs of 55 s, about 1.15 million inputs, no errors. All on 2026-11-26 on `main` with the change |
 
 Committed: one commit on `main` (the first), pushed by an owner. Everything after it is uncommitted in the working tree: time slicing, `intr`, the process CPU clock, new `sysinfo` meaning, the browser test driver, the `crt0` argument fix, round 2 of the shell and the apps, and the context files.
 
@@ -52,6 +54,12 @@ Committed: one commit on `main` (the first), pushed by an owner. Everything afte
 | Safari is untested | JSPI support there rests on other projects' reports. |
 | Firefox is untested | Only Chromium and Node were run. |
 | Test scripts for vi, htop, fetch are not in the repo | They were written in a scratch directory. |
+| tar cannot restore symbolic links, hard links, owners or special permission bits in the OS | The kernel answers `ENOSYS` for `symlink`, `link`, `chmod`, `chown`, `mknod`. tar warns once per kind and goes on (exit 0; `--strict` makes it 2); hard links become copies. |
+| tar cannot restore file times in the OS | The kernel's `utimensat` ignores the times it is given and sets "now", and returns success, so tar cannot even tell. |
+| Long names in packages | The kernel's file system takes path components of at most 63 bytes and paths of at most 255. tar reads longer names fine but creating such files fails with an error per file. In the 8 packages checked the longest component is 28 bytes and the longest path 68, so they fit; other packages may not. |
+| Package manager: no signature checks | `apt update` checks SHA-256 sums from Release down but not the OpenPGP signature on `InRelease`. It warns on every update and no option silences it. |
+| Package manager: nothing installed can run | Debian programs are Linux machine code; they wait for the binary engine. Maintainer scripts that need it are not run: installing `hello` skips libc6's preinst and postinst (with `--force-unrunnable-scripts`). Most scripts call Debian programs (`update-alternatives`, `dpkg-maintscript-helper`, debconf, `deb-systemd-helper`). |
+| Package manager: what the kernel cannot do yet | No file modes, symbolic links, hard links or `fsync`: the tools warn once per kind and continue (symbolic links to files become copies; one link to a directory in libc6 is missing; hard links become copies). Installed files have mode 0600 and the install time as their time. Installing `hello` ends with "914 file operations were skipped". File names over 63 bytes fail with a message that gives the length and the limit, and the package is left not installed: `apt update` from Debian's updates and security suites and from any Ubuntu suite fails for that reason (apt's index file names are 67 to 85 bytes). |
 | Stray build directories | `build-*` directories in the working tree are git-ignored and can be deleted by an owner. |
 
 ## 3. Not built
@@ -65,7 +73,12 @@ Committed: one commit on `main` (the first), pushed by an owner. Everything afte
 - `/proc` contents, users and permissions, time zones, a clipboard.
 - The minishell port (waiting for the repo from an owner).
 - Running Linux programs: no libc port for recompiling them, no binary emulation.
+- Package manager pieces: OpenPGP signature checks, `dpkg-deb --build`, apt pinning
+  (`preferences`), dpkg's `updates/` journal, diversions and statoverrides, awaited
+  triggers, debconf, an on-disk index cache.
 - A compressed image for hosting (the 7.3 MB initrd gzips to roughly half; not wired in).
+- libarc: xz and zstd compression, bzip2, LZMA-alone (`.lzma`), xz BCJ filters, zstd
+  dictionaries, sparse and multi-volume tar. Each is refused with a clear error.
 
 ## 4. Waiting for an owner
 
