@@ -36,7 +36,7 @@ void wq_wake(waitq *q) {
   for (int pid = 0; m; pid++, m >>= 1) if (m & 1) host_wake(pid);
 }
 long block_raw(double timeout_ms) {
-  cur->nvcsw++; /* the time slice path (preempt) moves it to nivcsw */
+  /* the switch is counted when the host really parks the process: block_timeout */
   cur->block_ms = timeout_ms;
   cur->sleeping = 1;
   cur->slice_start = 0;
@@ -112,6 +112,7 @@ int proc_spawn(struct proc *parent, const char *path, u8 *args, u32 args_len, co
   p->state = P_RUN;
   p->ppid = parent ? parent->pid : 0;
   res_inherit(p, parent); /* limits, priority, prctl state (kernel/resource.c); before vfs_exec_ids reads no_new_privs */
+  res_program(p, image ? image : exe->data, exe->size); /* RLIMIT_STACK: the stack this program was linked with */
   p->cwd = parent ? parent->cwd : vfs_root;
   inode_get(p->cwd);
   vfs_proc_start(pid, parent ? parent->pid : 0, exe); /* file system: credentials, umask, chroot */
@@ -164,8 +165,16 @@ void proc_exit(struct proc *p, int code) {
   if (p == cur && p->resumed_at > 0) { p->cpu_ms += host_now() - p->resumed_at; p->resumed_at = 0; }
   p->exit_code = code;
   p->state = P_ZOMBIE;
-  int heir = res_heir(p); /* the nearest live subreaper ancestor (prctl), else init, else nobody */
-  for (int i = 1; i < NPROC; i++) { /* orphans go to the heir; dead orphans are reaped, unless a subreaper takes them */
+  /* Orphans go to the heir: the nearest live subreaper ancestor (prctl), else init, else
+   * nobody. Two passes. Every orphan is handed over first, and only then are parent-death
+   * signals sent: a signal is delivered at once, a fatal one runs proc_exit of that child,
+   * and that exit can kill other processes (a terminal hangup), the heir among them. The
+   * heir's own exit then passes on the orphans it already holds, so none is left with a
+   * dead or freed parent. Nothing in the first pass can kill anyone: a dead orphan is
+   * freed, or the heir gets a wake-up and SIGCHLD, which is never fatal. */
+  int heir = res_heir(p);
+  u64 deathsig = 0; /* running orphans that asked for a parent-death signal */
+  for (int i = 1; i < NPROC; i++) {
     struct proc *c = &procs[i];
     if (c->state == P_FREE || c->ppid != p->pid) continue;
     c->ppid = heir;
@@ -174,8 +183,10 @@ void proc_exit(struct proc *p, int code) {
       /* init frees dead orphans itself (as before subreapers); so does a subreaper that ignores SIGCHLD or set SA_NOCLDWAIT */
       if (heir > 1 && h->sa[SIGCHLD].handler != 1 && !(h->sa[SIGCHLD].flags & SA_NOCLDWAIT)) { wq_wake(&h->child_wq); sig_child_exited(c); }
       else proc_free(c);
-    } else if (c->pdeathsig) sig_send(c, c->pdeathsig, 0, p->pid, 0); /* prctl(PR_SET_PDEATHSIG), after the new parent is set */
+    } else if (c->pdeathsig) deathsig |= 1ull << i;
   }
+  for (int i = 1; i < NPROC && deathsig; i++) /* prctl(PR_SET_PDEATHSIG), after every new parent is set */
+    if ((deathsig >> i & 1) && procs[i].state == P_RUN && procs[i].pdeathsig) sig_send(&procs[i], procs[i].pdeathsig, 0, p->pid, 0);
   for (int i = 0; i < NFD; i++) if (p->fd[i]) { struct file *f = p->fd[i]; p->fd[i] = NULL; file_put(f); }
   locks_proc_end(); /* file system: its record locks go with it, and waiters wake */
   if (p->state != P_ZOMBIE) return; /* its parent died meanwhile and it was reaped */
@@ -213,6 +224,9 @@ static long wait_common(int idtype, int id, int options, u32 ustatus, u32 usi, u
     struct proc *c = &procs[i];
     if (c->state == P_FREE || c->ppid != cur->pid) continue;
     if (idtype == P_PID ? c->pid != id : idtype == P_PGID ? c->pgid != id : 0) continue;
+    /* as Linux's wait_consider_task: a dead child counts only for a wait that takes
+     * WEXITED; a live one counts for any (it can still stop, continue or exit) */
+    if (c->state == P_ZOMBIE && !(options & WEXITED)) continue;
     have = 1;
     if (c->state == P_RUN && c->wait_report && (options & (c->wait_report == 1 ? WSTOPPED : WCONTINUED))) {
       int stop = c->wait_report == 1;
@@ -269,9 +283,15 @@ EXPORT(proc_attach) void proc_attach(int pid, copy_fn in, copy_fn out, size_fn p
 /* the host reports how long the process ran since it was last resumed */
 EXPORT(proc_account) void proc_account(int pid, double ms) { procs[pid].cpu_ms += ms; procs[pid].resumed_at = 0; /* parked: not running */ }
 EXPORT(proc_resumed) void proc_resumed(int pid, double now) { procs[pid].resumed_at = now; }
+/* The host calls this when it is about to park the process, so this is where a context
+ * switch is counted (getrusage): voluntary for a wait (sleeping), involuntary for the time
+ * slice (preempt clears sleeping). -2 means the host does not wait at all (a signal handler
+ * is to run): no switch, as on Linux, which counts only real sleeps. */
 EXPORT(block_timeout) double block_timeout(int pid) {
-  double t = procs[pid].block_ms;
-  procs[pid].block_ms = -1;
+  struct proc *p = &procs[pid];
+  double t = p->block_ms;
+  p->block_ms = -1;
+  if (t != -2) { if (p->sleeping) p->nvcsw++; else p->nivcsw++; }
   return t > 2147483647.0 ? 2147483647.0 : t; /* the host's timers cannot wait longer */
 }
 /* the program trapped (out-of-bounds access, unreachable, stack overflow) or failed to load */

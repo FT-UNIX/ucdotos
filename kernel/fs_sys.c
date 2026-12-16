@@ -555,6 +555,28 @@ static long set1(int gid, u32 v) {
   if (privileged()) return setres(gid, v, v, v);
   return setres(gid, (u32)-1, v, (u32)-1);
 }
+static long set_ids1(long nr, u32 a, u32 b, u32 c) {
+  switch (nr) {
+  case SYS_setuid: return set1(0, a);
+  case SYS_setgid: return set1(1, a);
+  case SYS_setreuid: return setre(0, a, b);
+  case SYS_setregid: return setre(1, a, b);
+  case SYS_setresuid: return setres(0, a, b, c);
+  case SYS_setresgid: return setres(1, a, b, c);
+  case SYS_setfsuid: { u32 old = cred()->fsuid; if (privileged() || a == cred()->uid || a == cred()->euid || a == cred()->suid) cred()->fsuid = a; return old; }
+  case SYS_setfsgid: { u32 old = cred()->fsgid; if (privileged() || a == cred()->gid || a == cred()->egid || a == cred()->sgid) cred()->fsgid = a; return old; }
+  }
+  return -ENOSYS;
+}
+/* As Linux's commit_creds: when the effective or file system ids change, the process loses
+ * its parent-death signal and is no longer dumpable (kernel/resource.c). */
+static long set_ids(long nr, u32 a, u32 b, u32 c) {
+  struct fscred *f = cred();
+  u32 e = f->euid, eg = f->egid, fs = f->fsuid, fg = f->fsgid;
+  long r = set_ids1(nr, a, b, c);
+  if (e != f->euid || eg != f->egid || fs != f->fsuid || fg != f->fsgid) res_creds_changed(cur);
+  return r;
+}
 static long fs_setgroups(u32 n, u32 ulist) {
   if (!privileged()) return -EPERM;
   if (n > 16) return -EINVAL;
@@ -855,16 +877,11 @@ long fs_syscall(long nr, long a, long b, long c, long d, long e) {
   case SYS_geteuid: return cred()->euid;
   case SYS_getgid: return cred()->gid;
   case SYS_getegid: return cred()->egid;
-  case SYS_setuid: return set1(0, a);
-  case SYS_setgid: return set1(1, a);
-  case SYS_setreuid: return setre(0, a, b);
-  case SYS_setregid: return setre(1, a, b);
-  case SYS_setresuid: return setres(0, a, b, c);
-  case SYS_setresgid: return setres(1, a, b, c);
+  case SYS_setuid: case SYS_setgid: case SYS_setreuid: case SYS_setregid: case SYS_setresuid:
+  case SYS_setresgid: case SYS_setfsuid: case SYS_setfsgid:
+    return set_ids(nr, a, b, c);
   case SYS_getresuid: return put3(cred()->uid, cred()->euid, cred()->suid, a, b, c);
   case SYS_getresgid: return put3(cred()->gid, cred()->egid, cred()->sgid, a, b, c);
-  case SYS_setfsuid: { u32 old = cred()->fsuid; if (privileged() || (u32)a == cred()->uid || (u32)a == cred()->euid || (u32)a == cred()->suid) cred()->fsuid = a; return old; }
-  case SYS_setfsgid: { u32 old = cred()->fsgid; if (privileged() || (u32)a == cred()->gid || (u32)a == cred()->egid || (u32)a == cred()->sgid) cred()->fsgid = a; return old; }
   case SYS_getgroups: return fs_getgroups(a, b);
   case SYS_setgroups: return fs_setgroups(a, b);
   case SYS_flock: return fs_flock(a, b);

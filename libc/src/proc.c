@@ -76,12 +76,10 @@ int sched_get_priority_min(int p) { return __sysret(__syscall1(SYS_sched_get_pri
 int sched_getparam(pid_t pid, struct sched_param *sp) { return __sysret(__syscall2(SYS_sched_getparam, pid, sp)); }
 int sched_setparam(pid_t pid, const struct sched_param *sp) { return __sysret(__syscall2(SYS_sched_setparam, pid, sp)); }
 int sched_getscheduler(pid_t pid) { return __sysret(__syscall1(SYS_sched_getscheduler, pid)); }
+/* 0 on success, as Linux and glibc (POSIX asks for the previous policy, but programs
+ * written for Linux test the result with if (sched_setscheduler(...))). */
 int sched_setscheduler(pid_t pid, int pol, const struct sched_param *sp) {
-  /* POSIX returns the previous policy; Linux's call returns 0 */
-  long old = __syscall1(SYS_sched_getscheduler, pid);
-  if (old < 0) return __sysret(old);
-  long r = __syscall3(SYS_sched_setscheduler, pid, pol, sp);
-  return r < 0 ? __sysret(r) : (int)(old & ~SCHED_RESET_ON_FORK);
+  return __sysret(__syscall3(SYS_sched_setscheduler, pid, pol, sp));
 }
 int sched_rr_get_interval(pid_t pid, struct timespec *ts) { return __sysret(__syscall2(SYS_sched_rr_get_interval, pid, ts)); }
 /* glibc's convention: 0 on success, and the bytes the kernel did not fill are zeroed */

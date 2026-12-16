@@ -350,8 +350,7 @@ static __attribute__((noinline)) long preempt(void) {
   if (cur->kick_ret) { long k = cur->kick_ret; cur->kick_ret = 0; return k; } /* set by sig_kicked */
   cur->nsys--; /* the call will be made again */
   long r = block_raw(0);
-  cur->sleeping = 0; /* preempted, not sleeping */
-  cur->nvcsw--; cur->nivcsw++; /* an involuntary switch (getrusage) */
+  cur->sleeping = 0; /* preempted, not sleeping: block_timeout counts an involuntary switch (getrusage) */
   return r;
 }
 

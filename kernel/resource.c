@@ -8,13 +8,16 @@
  *   and real-time priorities are kept, inherited and reported as Linux does, and change
  *   nothing yet.
  * - Limits are kept, inherited and reported with Linux's rules. The defaults tell the truth
- *   about the machine (64 descriptors, 63 processes, a 1 MiB stack). They are not enforced
- *   beyond what the tables already enforce; whether to enforce them is an owner's choice.
+ *   about the machine (64 descriptors, 63 processes, the program's own stack). They are not
+ *   enforced beyond what the tables already enforce; whether to enforce them is an owner's
+ *   choice. They are kept in 32 bits, as on 32-bit Linux: wasm32 is a 32-bit machine.
  * - CPU time is measured by the host around each run of a process, kernel time included,
  *   so it is all reported as user time. */
 #include "kernel.h"
 
-#define INF (~0ull)
+#define INF 0xffffffffu /* RLIM_INFINITY in the 32-bit limits kept here */
+#define INF64 (~0ull)    /* RLIM64_INFINITY, in prlimit64 */
+#define STACK_DEFAULT (1u << 20) /* -z stack-size in the Makefile and bin/ld */
 #define NR_OPEN NFD /* Linux's fs.nr_open: no descriptor limit can be raised past the table */
 
 static int may_admin(void) { return vfs_enforce < 2 || fscred[cur->pid].euid == 0; }
@@ -32,7 +35,7 @@ static struct proc *find_live(int pid) {
 void res_inherit(struct proc *c, struct proc *par) {
   if (!par) { /* the first process: the machine's real limits */
     for (int i = 0; i < RLIMIT_NLIMITS; i++) c->rlim[i].cur = c->rlim[i].max = INF;
-    c->rlim[RLIMIT_STACK].cur = 1u << 20;               /* the program stack: -z stack-size in the Makefile */
+    c->rlim[RLIMIT_STACK].cur = STACK_DEFAULT;          /* until res_program reads the program's own */
     c->rlim[RLIMIT_CORE].cur = 0;                       /* there are no core dumps */
     c->rlim[RLIMIT_NPROC].cur = c->rlim[RLIMIT_NPROC].max = NPROC - 1;
     c->rlim[RLIMIT_NOFILE].cur = c->rlim[RLIMIT_NOFILE].max = NFD;
@@ -54,11 +57,149 @@ void res_inherit(struct proc *c, struct proc *par) {
   /* not inherited: pdeathsig, subreaper, usage counters (the struct starts zeroed) */
 }
 
-/* exec: as Linux, a program that changed the effective ids gets no parent-death signal
- * and is not dumpable (fs.suid_dumpable = 0); any other exec is dumpable again */
+/* exec: as Linux, an exec that changed the effective ids clears the parent-death signal
+ * (commit_creds). The new program is dumpable only if its effective ids are its real ids
+ * (begin_new_exec; otherwise fs.suid_dumpable, which is 0). */
 void res_exec(struct proc *p, int ids_changed) {
-  if (ids_changed) { p->pdeathsig = 0; p->dumpable = 0; }
-  else p->dumpable = 1;
+  struct fscred *c = &fscred[p->pid];
+  if (ids_changed) p->pdeathsig = 0;
+  p->dumpable = c->euid == c->uid && c->egid == c->gid;
+}
+/* setuid, setresuid, setfsuid and the gid calls: as Linux's commit_creds, a change of the
+ * effective or file system ids clears the parent-death signal and makes the process not
+ * dumpable (fs.suid_dumpable = 0). kernel/fs_sys.c calls this after the change. */
+void res_creds_changed(struct proc *p) { p->pdeathsig = 0; p->dumpable = 0; }
+
+/* ---- the program's stack ---- */
+/* Programs are linked with --stack-first (the Makefile, bin/ld): the stack is the bottom of
+ * linear memory, from 0 up to the initial value of __stack_pointer, and the data starts at
+ * or above it. So that initial value is the stack size, fixed at link time
+ * (-z stack-size=N). It is read from the binary at spawn and exec: a section walk, no copy.
+ * Returns 0 when the layout is not the one described (then the size is not known). */
+static int leb(const u8 *b, u32 n, u32 *i, u32 *v) { /* unsigned LEB128, 32 bits */
+  u32 r = 0;
+  for (int sh = 0; sh < 35; sh += 7) {
+    if (*i >= n) return -1;
+    u8 c = b[(*i)++];
+    r |= (u32)(c & 0x7f) << sh;
+    if (!(c & 0x80)) { *v = r; return 0; }
+  }
+  return -1;
+}
+static int sleb(const u8 *b, u32 n, u32 *i, s64 *v) { /* signed LEB128, up to 64 bits */
+  u64 r = 0;
+  int sh = 0;
+  u8 c;
+  do {
+    if (*i >= n || sh > 63) return -1;
+    c = b[(*i)++];
+    r |= (u64)(c & 0x7f) << sh;
+    sh += 7;
+  } while (c & 0x80);
+  if (sh < 64 && (c & 0x40)) r |= ~0ull << sh;
+  *v = (s64)r;
+  return 0;
+}
+static int skip(u32 *i, u32 n, u32 len) { if (len > n - *i) return -1; *i += len; return 0; }
+static int skip_name(const u8 *b, u32 n, u32 *i) { u32 l; return leb(b, n, i, &l) || skip(i, n, l); }
+/* A constant expression. Sets *val for i32.const; any other form leaves *is_i32 at 0. */
+static int const_expr(const u8 *b, u32 n, u32 *i, s64 *val, int *is_i32) {
+  *is_i32 = 0;
+  for (int first = 1;; first = 0) {
+    if (*i >= n) return -1;
+    u8 op = b[(*i)++];
+    u32 u;
+    s64 s;
+    if (op == 0x0b) return 0;                                     /* end */
+    if (op == 0x41) { if (sleb(b, n, i, &s)) return -1; if (first) { *val = s; *is_i32 = 1; } else *is_i32 = 0; }
+    else if (op == 0x42) { if (sleb(b, n, i, &s)) return -1; *is_i32 = 0; }   /* i64.const */
+    else if (op == 0x43) { if (skip(i, n, 4)) return -1; *is_i32 = 0; }     /* f32.const */
+    else if (op == 0x44) { if (skip(i, n, 8)) return -1; *is_i32 = 0; }     /* f64.const */
+    else if (op == 0x23 || op == 0xd2) { if (leb(b, n, i, &u)) return -1; *is_i32 = 0; } /* global.get, ref.func */
+    else if (op == 0xd0) { if (skip(i, n, 1)) return -1; *is_i32 = 0; }     /* ref.null */
+    else return -1;                                               /* anything else: give up */
+  }
+}
+static u32 stack_size(const u8 *b, u32 n) {
+  if (!b || n < 8 || memcmp(b, "\0asm", 4)) return 0;
+  u32 i = 8, nimp = 0, globals = 0, sp_index = 0;
+  u64 data_low = ~0ull;
+  int have_globals = 0, sp_exported = 0;
+  while (i < n) {
+    u8 id = b[i++];
+    u32 len;
+    if (leb(b, n, &i, &len) || len > n - i) return 0;
+    u32 end = i + len, cnt, j = i;
+    if (id == 2 || id == 6 || id == 7 || id == 11) { if (leb(b, end, &j, &cnt)) return 0; }
+    if (id == 2) { /* imports: count the imported globals, which come first in the index space */
+      for (u32 k = 0; k < cnt; k++) {
+        u32 v;
+        if (skip_name(b, end, &j) || skip_name(b, end, &j) || j >= end) return 0;
+        u8 kind = b[j++];
+        if (kind == 0 || kind == 4) { if (kind == 4 && skip(&j, end, 1)) return 0; if (leb(b, end, &j, &v)) return 0; }
+        else if (kind == 1 || kind == 2) {
+          u32 flags;
+          if (kind == 1 && skip(&j, end, 1)) return 0;
+          if (leb(b, end, &j, &flags) || leb(b, end, &j, &v) || ((flags & 1) && leb(b, end, &j, &v))) return 0;
+        } else if (kind == 3) { if (skip(&j, end, 2)) return 0; nimp++; }
+        else return 0;
+      }
+    } else if (id == 6) { globals = i; have_globals = 1; } /* from the count */
+    else if (id == 7) { /* exports: __stack_pointer by name, when the program exports it */
+      for (u32 k = 0; k < cnt; k++) {
+        u32 l, idx;
+        if (leb(b, end, &j, &l) || l > end - j) return 0;
+        int is_sp = l == 15 && !memcmp(b + j, "__stack_pointer", 15);
+        j += l;
+        if (j >= end) return 0;
+        u8 kind = b[j++];
+        if (leb(b, end, &j, &idx)) return 0;
+        if (is_sp && kind == 3) { sp_index = idx; sp_exported = 1; }
+      }
+    } else if (id == 11) { /* data: the lowest address an active segment writes */
+      for (u32 k = 0; k < cnt; k++) {
+        u32 flags, mem, sz;
+        s64 off;
+        int is_i32;
+        if (leb(b, end, &j, &flags)) return 0;
+        if (flags == 1) { if (leb(b, end, &j, &sz) || skip(&j, end, sz)) return 0; continue; } /* passive */
+        if (flags == 2 && leb(b, end, &j, &mem)) return 0;
+        if (flags > 2 || const_expr(b, end, &j, &off, &is_i32) || !is_i32) return 0;
+        if ((u32)off < data_low) data_low = (u32)off;
+        if (leb(b, end, &j, &sz) || skip(&j, end, sz)) return 0;
+      }
+    }
+    i = end;
+  }
+  /* the stack pointer: the exported one, else the first global the module defines (the
+   * linkers put it there: wasm-ld, and bin/ld/ld.c by construction) */
+  if (!have_globals) return 0;
+  if (!sp_exported) sp_index = nimp;
+  else if (sp_index < nimp) return 0; /* imported: its value is not in the binary */
+  u32 j = globals, cnt;
+  if (leb(b, n, &j, &cnt) || sp_index - nimp >= cnt) return 0;
+  for (u32 k = 0;; k++) {
+    if (j + 2 > n) return 0;
+    u8 type = b[j], mut = b[j + 1];
+    j += 2;
+    s64 v = 0;
+    int is_i32;
+    if (const_expr(b, n, &j, &v, &is_i32)) return 0;
+    if (k < sp_index - nimp) continue;
+    if (type != 0x7f || mut != 1 || !is_i32 || v <= 0 || (v & 15)) return 0;
+    /* stack-first is shown by the active data starting at or above the stack top; with no
+     * active segment at all the layout cannot be told, so nothing is claimed */
+    if (data_low == ~0ull || data_low < (u64)v) return 0;
+    return (u32)v;
+  }
+}
+/* spawn and exec: the soft RLIMIT_STACK is the stack the program really has, but never
+ * above the hard limit (Linux never raises a hard limit without privilege, and soft <= hard
+ * must hold). A program of another layout keeps the limit it inherited. */
+void res_program(struct proc *p, const u8 *img, u32 size) {
+  u32 s = stack_size(img, size);
+  if (!s) return;
+  p->rlim[RLIMIT_STACK].cur = s > p->rlim[RLIMIT_STACK].max ? p->rlim[RLIMIT_STACK].max : s;
 }
 
 /* ---- orphans ---- */
@@ -115,10 +256,11 @@ static long sys_getrusage(int who, u32 ubuf) {
   return copy_to_user(ubuf, &r, sizeof r);
 }
 static long sys_times(u32 ubuf) {
-  /* No clock read (it comes from JavaScript, 60 to 100 ns): the time this process last
-   * started running. A run lasts at most one 8 ms slice before the process parks or is
-   * preempted, so this is less than one 10 ms tick behind, and it never goes back. */
-  double now = cur->resumed_at > 0 ? cur->resumed_at : host_now();
+  /* One clock read, for the return value and the run in progress. The time the process
+   * last started running is not enough: a run is not bounded by the 8 ms slice, because
+   * the slice is checked only every 256th system call, and a loop with no calls is never
+   * checked. A benchmark that times itself with times() would read 0. */
+  double now = host_now();
   if (ubuf) {
     struct k_tms t = {(s32)(cpu_at(cur, now) / 10.0), 0, (s32)(cur->cu_cpu_ms / 10.0), 0};
     if (copy_to_user(ubuf, &t, sizeof t)) return -EFAULT;
@@ -135,9 +277,12 @@ static int may_touch_limits(struct proc *p) {
   return me->uid == t->uid && me->uid == t->euid && me->uid == t->suid &&
          me->gid == t->gid && me->gid == t->egid && me->gid == t->sgid;
 }
-static long do_prlimit(struct proc *p, unsigned res, const struct k_rlimit64 *nw, struct k_rlimit64 *old) {
+/* 64 to 32 bits as 32-bit Linux's rlim64_to_rlim: 0xffffffff and above are infinity */
+static u32 narrow(u64 v) { return v >= INF ? INF : (u32)v; }
+static u64 widen(u32 v) { return v == INF ? INF64 : v; }
+static long do_prlimit(struct proc *p, unsigned res, const struct k_rlimit *nw, struct k_rlimit *old) {
   if (res >= RLIMIT_NLIMITS) return -EINVAL;
-  struct k_rlimit64 *l = &p->rlim[res];
+  struct k_rlimit *l = &p->rlim[res];
   if (nw) {
     if (nw->cur > nw->max) return -EINVAL;
     if (res == RLIMIT_NOFILE && nw->max > NR_OPEN) return -EPERM;
@@ -151,26 +296,28 @@ static long sys_prlimit64(int pid, unsigned res, u32 unew, u32 uold) {
   struct proc *p = find_live(pid);
   if (!p) return -ESRCH;
   if (!may_touch_limits(p)) return -EPERM;
-  struct k_rlimit64 nw, old;
-  if (unew && copy_from_user(&nw, unew, sizeof nw)) return -EFAULT;
+  struct k_rlimit64 nw64, old64;
+  struct k_rlimit nw, old;
+  if (unew) {
+    if (copy_from_user(&nw64, unew, sizeof nw64)) return -EFAULT;
+    if (nw64.cur > nw64.max) return -EINVAL;   /* checked on the 64-bit values, as 64-bit Linux does */
+    nw.cur = narrow(nw64.cur); nw.max = narrow(nw64.max);
+  }
   long r = do_prlimit(p, res, unew ? &nw : NULL, &old);
   if (r) return r;
-  return uold ? copy_to_user(uold, &old, sizeof old) : 0;
+  old64.cur = widen(old.cur); old64.max = widen(old.max);
+  return uold ? copy_to_user(uold, &old64, sizeof old64) : 0;
 }
-static u64 widen(u32 v) { return v == 0xffffffffu ? INF : v; }
-static u32 narrow(u64 v) { return v > 0xffffffffull ? 0xffffffffu : (u32)v; }
 static long sys_getrlimit(unsigned res, u32 uold) {
-  struct k_rlimit64 old;
+  struct k_rlimit old;
   long r = do_prlimit(cur, res, NULL, &old);
   if (r) return r;
-  struct k_rlimit o = {narrow(old.cur), narrow(old.max)};
-  return copy_to_user(uold, &o, sizeof o);
+  return copy_to_user(uold, &old, sizeof old);
 }
 static long sys_setrlimit(unsigned res, u32 unew) {
   struct k_rlimit n;
   if (copy_from_user(&n, unew, sizeof n)) return -EFAULT;
-  struct k_rlimit64 nw = {widen(n.cur), widen(n.max)};
-  return do_prlimit(cur, res, &nw, NULL);
+  return do_prlimit(cur, res, &n, NULL);
 }
 
 /* ---- priorities and policies ---- */
@@ -181,7 +328,8 @@ static int same_owner(struct proc *p) {
   u32 e = fscred[cur->pid].euid;
   return e == fscred[p->pid].uid || e == fscred[p->pid].euid;
 }
-static int can_nice(struct proc *p, int nice) { return 20 - nice <= (s64)p->rlim[RLIMIT_NICE].cur || may_admin(); }
+/* Linux's can_nice: the limit is unsigned, and infinity allows every value */
+static int can_nice(struct proc *p, int nice) { return (u32)(20 - nice) <= p->rlim[RLIMIT_NICE].cur || may_admin(); }
 static int prio_match(struct proc *p, int which, int who) {
   if (p->state != P_RUN) return 0;
   if (which == PRIO_PROCESS) return p->pid == who;
@@ -237,9 +385,9 @@ static long sys_sched_setscheduler(int pid, int policy, u32 uparam, int keep_pol
   if (!may_admin()) {
     if (!same_owner(p)) return -EPERM;
     if (rt(policy)) { /* Linux's __sched_setscheduler */
-      u64 lim = p->rlim[RLIMIT_RTPRIO].cur;
+      u32 lim = p->rlim[RLIMIT_RTPRIO].cur;
       if (policy != p->policy && !lim) return -EPERM;               /* no change of real-time policy */
-      if ((u32)prio > p->rtprio && (u64)prio > lim) return -EPERM;  /* no raise past the limit */
+      if ((u32)prio > p->rtprio && (u32)prio > lim) return -EPERM;  /* no raise past the limit */
     }
     if (p->policy == SCHED_IDLE && policy != SCHED_IDLE && !can_nice(p, p->nice)) return -EPERM;
     if (p->reset_on_fork && !reset) return -EPERM;
@@ -260,6 +408,10 @@ static long sys_sched_getparam(int pid, u32 uparam) {
   int prio = p->rtprio;
   return copy_to_user(uparam, &prio, 4);
 }
+/* SLICE_MS is the least a run lasts before the kernel takes the CPU back, not the most:
+ * the slice is checked at every 256th system call, so a run ends at the first check after
+ * 8 ms, and code that makes few calls runs longer, without bound (docs/syscalls/processes.md
+ * section 5.4). Nothing shorter or more exact exists to report. */
 static long sys_sched_rr_get_interval(int pid, u32 uts) {
   if (pid < 0) return -EINVAL;
   struct proc *p = find_live(pid);

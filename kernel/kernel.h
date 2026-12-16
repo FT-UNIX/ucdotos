@@ -283,7 +283,7 @@ struct proc {
   u8 in_delivery, want_eintr, eintr_next, in_sigsuspend;
   double alarm_at, alarm_ival; /* ITIMER_REAL, host clock in ms; 0 = off */
   /* processes and resources (kernel/resource.c) */
-  struct k_rlimit64 rlim[RLIMIT_NLIMITS];
+  struct k_rlimit rlim[RLIMIT_NLIMITS]; /* 32 bits as on 32-bit Linux: 0xffffffff is infinity */
   double cu_cpu_ms;             /* CPU time of the children it waited for, and of theirs */
   u32 peak_pages, cpeak_pages;  /* most memory seen (64 KiB pages): its own, its waited-for children's */
   u32 nvcsw, nivcsw, cnvcsw, cnivcsw; /* blocked (voluntary) and time slice (involuntary) switches; c = children */
@@ -344,6 +344,8 @@ long sys_kill2(int pid, int sig);
 /* processes and resources (kernel/resource.c) */
 void res_inherit(struct proc *child, struct proc *parent); /* spawn and clone: limits, priority, prctl state */
 void res_exec(struct proc *p, int ids_changed); /* exec: reset pdeathsig and dumpable as Linux */
+void res_program(struct proc *p, const u8 *img, u32 size); /* spawn and exec: RLIMIT_STACK from the program's own stack */
+void res_creds_changed(struct proc *p); /* setuid and friends changed the effective or fs ids */
 int res_heir(struct proc *p);       /* who adopts p's orphans: the nearest live subreaper ancestor, else init (or 0) */
 void res_reaped(struct proc *c);    /* wait collected c: add its usage to its parent's children totals */
 void res_fill_rusage(struct proc *p, int who, struct k_rusage *r); /* who: RUSAGE_SELF, RUSAGE_CHILDREN, or 2 = both */

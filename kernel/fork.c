@@ -123,6 +123,7 @@ long sys_execve(u32 upath, u32 uargv, u32 uenvp) {
   { u32 eu = fscred[cur->pid].euid, eg = fscred[cur->pid].egid;
     vfs_exec_ids(cur->pid, exe); /* set-user-ID programs, saved ids */
     res_exec(cur, eu != fscred[cur->pid].euid || eg != fscred[cur->pid].egid); }
+  res_program(cur, image ? image : exe->data, exe->size); /* RLIMIT_STACK: the stack the new program was linked with */
   cur->in_sigsuspend = 0;
   cur->sleep_until = 0;
   cur->block_ms = -1;

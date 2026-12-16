@@ -19,11 +19,16 @@
 #include <sys/prctl.h>
 #include <sys/personality.h>
 #include <sys/stat.h>
+#include <sys/ioctl.h>
+#include <sys/uio.h>
 #include <ulimit.h>
 
 static int fails, checks;
 #define CHECK(name, cond) do { checks++; if (cond) printf("  ok    %s\n", name); else { fails++; printf("  FAIL  %s (errno %d: %s)\n", name, errno, strerror(errno)); } } while (0)
 
+static double wall_ms(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1e3 + t.tv_nsec / 1e6; }
+static volatile unsigned nsink;
+static __attribute__((noinline)) void no_calls(unsigned long long n) { for (unsigned long long i = 0; i < n; i++) nsink += (unsigned)i * 2654435761u; }
 static double cpu_ms(void) { struct timespec t; clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &t); return t.tv_sec * 1e3 + t.tv_nsec / 1e6; }
 static void spin(double ms) { double end = cpu_ms() + ms; while (cpu_ms() < end) getppid(); }
 static pid_t run(const char *mode, const char *arg) {
@@ -143,6 +148,70 @@ static int child(int argc, char **argv) {
     return 0;
   }
   if (!strcmp(m, "sr-b")) { usleep(n * 1000); return 5; }
+  /* review findings on the first version of this branch, one helper each */
+  if (!strcmp(m, "hs")) { /* a subreaper in its own group; starts hp, then waits to be killed by the hangup */
+    setpgid(0, 0);
+    prctl(PR_SET_CHILD_SUBREAPER, 1);
+    char g[16];
+    snprintf(g, sizeof g, "%d", getpid());
+    run("child-hp", g);
+    for (;;) pause();
+  }
+  if (!strcmp(m, "hp")) { /* in its own group: starts C, a dead child Z and a sleeping child L, reports them, exits */
+    setpgid(0, 0);
+    pid_t c = run("child-hc", argv[2]);
+    usleep(100 * 1000);
+    pid_t z = run("child-exit", "0"), l = run("child-sleep", "700");
+    usleep(150 * 1000);
+    printf("%d %d %d\n", c, z, l);
+    fflush(stdout);
+    return 0;
+  }
+  if (!strcmp(m, "hc")) { /* holds a pty master whose foreground group is the subreaper's; SIGKILL when its parent dies */
+    int fd = open("/dev/ptmx", O_RDWR), g = n;
+    if (fd < 0 || ioctl(fd, TIOCSPGRP, &g)) return 1;
+    prctl(PR_SET_PDEATHSIG, SIGKILL);
+    for (;;) pause();
+  }
+  if (!strcmp(m, "creds")) { /* bits: what survived a change of ids that Linux clears */
+    int bad = 0, s = 0;
+    prctl(PR_SET_PDEATHSIG, SIGTERM);
+    if (setuid(0)) return 255;                        /* the same ids: nothing changes */
+    prctl(PR_GET_PDEATHSIG, &s);
+    if (s != SIGTERM || prctl(PR_GET_DUMPABLE) != 1) bad |= 1;
+    if (setresuid(0, 1000, 0)) return 254;            /* the effective uid changes */
+    prctl(PR_GET_PDEATHSIG, &s);
+    if (s) bad |= 2;
+    if (prctl(PR_GET_DUMPABLE) != 0) bad |= 4;
+    if (setresuid(0, 0, 0)) return 253;
+    prctl(PR_SET_PDEATHSIG, SIGTERM);
+    prctl(PR_SET_DUMPABLE, 1);
+    if (setgid(1000) || setuid(1000)) return 252;     /* the usual drop of privileges */
+    prctl(PR_GET_PDEATHSIG, &s);
+    if (s || prctl(PR_GET_DUMPABLE) != 0) bad |= 8;
+    return bad;
+  }
+  if (!strcmp(m, "seteuid")) { /* uid 0, euid 1000, then exec: not dumpable (euid != uid) */
+    if (seteuid(1000)) return 255;
+    char *av[] = {"proctest", "child-euid", 0};
+    execve("/bin/proctest", av, environ);
+    return 254;
+  }
+  if (!strcmp(m, "niceinf")) { /* RLIMIT_NICE unlimited lets uid 1000 lower its nice value */
+    struct rlimit r = {RLIM_INFINITY, RLIM_INFINITY};
+    if (setrlimit(RLIMIT_NICE, &r)) return 255;
+    if (setgid(1000) || setuid(1000)) return 254;
+    return setpriority(PRIO_PROCESS, 0, -5) == 0 && getpriority(PRIO_PROCESS, 0) == -5 ? 0 : 1;
+  }
+  if (!strcmp(m, "stack")) { struct rlimit r; getrlimit(RLIMIT_STACK, &r); return (int)(r.rlim_cur >> 16) | (r.rlim_max == RLIM_INFINITY ? 0 : 128); }
+  if (!strcmp(m, "execstack")) { char *av[] = {"proctest", "child-stack", 0}; execve(argv[2], av, environ); return 255; }
+  if (!strcmp(m, "stacklow")) { /* a hard limit below the next program's stack */
+    struct rlimit r = {256 << 10, 256 << 10};
+    if (setrlimit(RLIMIT_STACK, &r)) return 255;
+    char *av[] = {"proctest", "child-stack", 0};
+    execve("/bin/proctest", av, environ);
+    return 254;
+  }
   return 99;
 }
 
@@ -170,7 +239,17 @@ static void t_waitid(void) {
   siginfo_t si;
   errno = 0;
   CHECK("waitid with no children: ECHILD", waitid(P_ALL, 0, &si, WEXITED) < 0 && errno == ECHILD);
-  pid_t c = run("child-exit", "7");
+  pid_t c = run("child-exit", "0");
+  usleep(100 * 1000);
+  errno = 0;
+  CHECK("waitid(WSTOPPED | WNOHANG) with only a dead child: ECHILD, as Linux", waitid(P_ALL, 0, &si, WSTOPPED | WNOHANG) < 0 && errno == ECHILD);
+  errno = 0;
+  CHECK("  the same with WCONTINUED", waitid(P_ALL, 0, &si, WCONTINUED | WNOHANG) < 0 && errno == ECHILD);
+  waitpid(c, 0, 0);
+  c = run("child-sleep", "200");
+  CHECK("  a live child does count: 0", waitid(P_ALL, 0, &si, WSTOPPED | WNOHANG) == 0);
+  waitpid(c, 0, 0);
+  c = run("child-exit", "7");
   memset(&si, 0x55, sizeof si);
   CHECK("waitid(P_PID, WEXITED) returns 0", waitid(P_PID, c, &si, WEXITED) == 0);
   CHECK("  siginfo: SIGCHLD, CLD_EXITED, the pid, status 7", si.si_signo == SIGCHLD && si.si_code == CLD_EXITED && si.si_pid == c && si.si_status == 7 && si.si_errno == 0);
@@ -256,6 +335,40 @@ static void t_usage(void) {
   CHECK("times: system time is 0, the return value positive", t1.tms_stime == 0 && e > 0);
   usleep(60 * 1000);
   CHECK("times: the return value counts 100 per second", times(0) - e >= 5 && times(0) - e < 100);
+
+  /* work with no system call at all: times() must still see the time pass */
+  double w = 0;
+  clock_t k0 = 0, k1 = 0;
+  for (unsigned long long n = 1ull << 20; n <= (1ull << 34); n *= 2) {
+    k0 = times(&t0);
+    double w0 = wall_ms();
+    no_calls(n);
+    w = wall_ms() - w0;
+    k1 = times(&t1);
+    if (w >= 60) break;
+  }
+  CHECK("times: the return value moves during work with no system calls", (k1 - k0) * 10 >= w - 20);
+  CHECK("times: tms_utime counts that work", (t1.tms_utime - t0.tms_utime) * 10 >= w - 20);
+  if ((k1 - k0) * 10 < w - 20 || (t1.tms_utime - t0.tms_utime) * 10 < w - 20)
+    printf("        %.1f ms of work: return value %ld ticks, tms_utime %ld ticks\n", w, (long)(k1 - k0), (long)(t1.tms_utime - t0.tms_utime));
+
+  /* a call that sets up a wait and then does not wait is no context switch */
+  int p[2];
+  pipe(p);
+  fcntl(p[1], F_SETFL, O_NONBLOCK);
+  char buf[512];
+  memset(buf, 'x', sizeof buf);
+  while (write(p[1], buf, sizeof buf) > 0) {}
+  while (write(p[1], buf, 1) > 0) {}
+  read(p[0], buf, 10);
+  fcntl(p[1], F_SETFL, 0);
+  struct iovec iv[2] = {{buf, 10}, {buf, 10}};
+  getrusage(RUSAGE_SELF, &ru0);
+  long wr = writev(p[1], iv, 2); /* the first 10 bytes fit; the second piece would wait, so writev returns 10 */
+  getrusage(RUSAGE_SELF, &ru);
+  CHECK("ru_nvcsw: a writev that returns part instead of waiting counts no switch", wr == 10 && ru.ru_nvcsw == ru0.ru_nvcsw);
+  if (!(wr == 10 && ru.ru_nvcsw == ru0.ru_nvcsw)) printf("        writev %ld, nvcsw %ld to %ld\n", wr, ru0.ru_nvcsw, ru.ru_nvcsw);
+  close(p[0]); close(p[1]);
 }
 
 static void t_limits(void) {
@@ -266,6 +379,18 @@ static void t_limits(void) {
   CHECK("RLIMIT_NPROC is the process table: 63", getrlimit(RLIMIT_NPROC, &r) == 0 && r.rlim_cur == 63);
   CHECK("RLIMIT_CORE: 0 (no core dumps)", getrlimit(RLIMIT_CORE, &r) == 0 && r.rlim_cur == 0);
   CHECK("RLIMIT_AS: infinity", getrlimit(RLIMIT_AS, &r) == 0 && r.rlim_cur == RLIM_INFINITY);
+  r.rlim_cur = 3ull << 30; r.rlim_max = RLIM_INFINITY;
+  CHECK("prlimit64: 3 GiB is kept", setrlimit(RLIMIT_FSIZE, &r) == 0 && getrlimit(RLIMIT_FSIZE, &o) == 0 && o.rlim_cur == 3ull << 30);
+  r.rlim_cur = 5ull << 30;
+  CHECK("prlimit64: 4 GiB and above is infinity, as on 32-bit Linux", setrlimit(RLIMIT_FSIZE, &r) == 0 && getrlimit(RLIMIT_FSIZE, &o) == 0 && o.rlim_cur == RLIM_INFINITY);
+  r.rlim_cur = 5ull << 30; r.rlim_max = 3ull << 30;
+  errno = 0;
+  CHECK("  5 GiB soft over a 3 GiB hard limit: EINVAL", setrlimit(RLIMIT_FSIZE, &r) < 0 && errno == EINVAL);
+  r.rlim_cur = 1ull << 33; r.rlim_max = 1ull << 32;
+  errno = 0;
+  CHECK("  8 GiB soft over a 4 GiB hard limit: EINVAL, checked before 32-bit storage", setrlimit(RLIMIT_FSIZE, &r) < 0 && errno == EINVAL);
+  r.rlim_cur = r.rlim_max = RLIM_INFINITY;
+  setrlimit(RLIMIT_FSIZE, &r);
   r.rlim_cur = 32; r.rlim_max = 64;
   CHECK("lower RLIMIT_NOFILE's soft limit to 32", setrlimit(RLIMIT_NOFILE, &r) == 0 && getrlimit(RLIMIT_NOFILE, &o) == 0 && o.rlim_cur == 32);
   CHECK("a spawned child inherits it", exit_of(run("child-rlim", 0)) == 32);
@@ -295,6 +420,46 @@ static void t_limits(void) {
   ulimit(UL_SETFSIZE, 0x7fffffffL);
 }
 
+/* A copy of this program with a 512 KiB stack instead of 1 MiB: the initial value of
+ * __stack_pointer (i32.const 1048576 = 80 80 c0 00) becomes 524288 (80 80 a0 00). The data
+ * stays at 1 MiB, so the copy runs as before with a smaller stack. */
+static int make_small_stack_copy(const char *to) {
+  int in = open("/bin/proctest", O_RDONLY);
+  if (in < 0) return -1;
+  struct stat st;
+  fstat(in, &st);
+  unsigned char *b = malloc(st.st_size);
+  long got = 0, k;
+  while (b && got < st.st_size && (k = read(in, b + got, st.st_size - got)) > 0) got += k;
+  close(in);
+  static const unsigned char pat[] = {0x7f, 0x01, 0x41, 0x80, 0x80, 0xc0, 0x00, 0x0b};
+  long at = -1;
+  for (long i = 0; b && i + (long)sizeof pat <= got; i++) if (!memcmp(b + i, pat, sizeof pat)) { at = i; break; }
+  if (at < 0) { free(b); return -1; }
+  b[at + 5] = 0xa0;
+  int out = open(to, O_WRONLY | O_CREAT | O_TRUNC, 0755);
+  int ok = out >= 0 && write(out, b, got) == got;
+  close(out);
+  free(b);
+  return ok ? 0 : -1;
+}
+static void t_stack(void) {
+  printf("RLIMIT_STACK: the program's own stack\n");
+  int made = make_small_stack_copy("/tmp/proctest-stack") == 0;
+  CHECK("a copy of proctest with a 512 KiB stack", made);
+  if (!made) return;
+  char *av[] = {"proctest", "child-stack", 0};
+  int v[4] = {exit_of(spawn("/tmp/proctest-stack", av, 0, 0)), exit_of(run("child-execstack", "/tmp/proctest-stack")),
+              exit_of(spawn("/tmp/proctest-stack", (char *[]){"proctest", "child-execstack", "/bin/proctest", 0}, 0, 0)),
+              exit_of(run("child-stacklow", 0))};
+  CHECK("spawn: RLIMIT_STACK is the new program's stack, 512 KiB", v[0] == 8);
+  CHECK("exec: the same, read from the program exec loads", v[1] == 8);
+  CHECK("exec back to a 1 MiB program: 1 MiB", v[2] == 16);
+  CHECK("a hard limit below the stack stays; the soft limit is clamped to it", v[3] == (4 | 128));
+  if (v[0] != 8 || v[1] != 8 || v[2] != 16 || v[3] != 132) printf("        64 KiB units (128 = hard limit set): %d %d %d %d\n", v[0], v[1], v[2], v[3]);
+  unlink("/tmp/proctest-stack");
+}
+
 static void t_prio(void) {
   printf("priorities and scheduling\n");
   errno = 0;
@@ -316,7 +481,7 @@ static void t_prio(void) {
   errno = 0;
   CHECK("an unknown policy: EINVAL", sched_get_priority_max(42) < 0 && errno == EINVAL);
   struct sched_param sp = {10};
-  CHECK("root sets SCHED_FIFO 10; the old policy comes back", sched_setscheduler(0, SCHED_FIFO, &sp) == SCHED_OTHER);
+  CHECK("root sets SCHED_FIFO 10; 0 comes back, as Linux and glibc", sched_setscheduler(0, SCHED_FIFO, &sp) == 0);
   sp.sched_priority = 0;
   CHECK("  sched_getscheduler and sched_getparam agree", sched_getscheduler(0) == SCHED_FIFO && sched_getparam(0, &sp) == 0 && sp.sched_priority == 10);
   struct timespec ts = {1, 1};
@@ -329,9 +494,9 @@ static void t_prio(void) {
   sp.sched_priority = 1;
   sched_setscheduler(0, SCHED_RR | SCHED_RESET_ON_FORK, &sp);
   CHECK("SCHED_RESET_ON_FORK: the child starts as SCHED_OTHER", exit_of(run("child-sched", 0)) == SCHED_OTHER);
-  CHECK("SCHED_RR's time slice is the kernel's 8 ms", sched_rr_get_interval(0, &ts) == 0 && ts.tv_sec == 0 && ts.tv_nsec == 8000000);
+  CHECK("SCHED_RR's time slice: the kernel's 8 ms, the least a run lasts", sched_rr_get_interval(0, &ts) == 0 && ts.tv_sec == 0 && ts.tv_nsec == 8000000);
   sp.sched_priority = 0;
-  CHECK("back to SCHED_OTHER", sched_setscheduler(0, SCHED_OTHER, &sp) == SCHED_RR && sched_getscheduler(0) == SCHED_OTHER);
+  CHECK("back to SCHED_OTHER from SCHED_RR: 0, not the old policy", sched_setscheduler(0, SCHED_OTHER, &sp) == 0 && sched_getscheduler(0) == SCHED_OTHER);
 
   cpu_set_t set;
   CPU_ZERO(&set);
@@ -347,6 +512,7 @@ static void t_prio(void) {
 
   CHECK("sched_setscheduler copies the parameter before the lookup: EFAULT", __syscall3(SYS_sched_setscheduler, 61, SCHED_OTHER, 0xfffffff0) == -EFAULT);
   CHECK("as uid 1000 with RLIMIT_RTPRIO 0: no FIFO to RR, lower only", exit_of(run("child-rtswitch", 0)) == 0);
+  CHECK("RLIMIT_NICE unlimited: uid 1000 may lower its nice value", exit_of(run("child-niceinf", 0)) == 0);
   int bad = exit_of(run("child-nonroot", 0));
   CHECK("as uid 1000: Linux's permission rules (limits, nice, policy)", bad == 0);
   if (bad) printf("        failure mask %d\n", bad);
@@ -361,6 +527,7 @@ static void t_prctl(void) {
   if (fd >= 0) { int k = read(fd, comm, sizeof comm - 1); comm[k > 0 ? k : 0] = 0; close(fd); }
   CHECK("  /proc/self/comm shows the new name", !strncmp(comm, "proctest-rename", 15));
   prctl(PR_SET_NAME, "proctest");
+  int bad;
   CHECK("PR_GET_DUMPABLE is 1, PR_SET_DUMPABLE 0 sticks", prctl(PR_GET_DUMPABLE) == 1 && prctl(PR_SET_DUMPABLE, 0) == 0 && prctl(PR_GET_DUMPABLE) == 0);
   prctl(PR_SET_DUMPABLE, 1);
   errno = 0;
@@ -391,6 +558,32 @@ static void t_prctl(void) {
   CHECK("PR_SET_CHILD_SUBREAPER: an orphan that already died is adopted", exit_of(run("child-sr-mid", "early")) == 0);
   CHECK("PR_SET_CHILD_SUBREAPER ignoring SIGCHLD: a dead orphan is freed, not kept", exit_of(run("child-sr-ign", 0)) == 0);
   CHECK("PR_SET_NO_NEW_PRIVS with its four arguments", exit_of(run("child-nnpset", 0)) == 0);
+  bad = exit_of(run("child-creds", 0));
+  CHECK("a change of effective ids clears the parent-death signal and dumpable, as Linux", bad == 0);
+  if (bad) printf("        failure mask %d\n", bad);
+  CHECK("exec with uid 0 and euid 1000: not dumpable (euid is not uid)", exit_of(run("child-seteuid", 0)) == 1);
+
+  /* An orphan's new parent dies while the orphans are handed over (a parent-death signal
+   * kills one of them, and its pty hangup kills the subreaper): the others must pass on
+   * to init, not keep the dead subreaper's pid. */
+  int hp[2];
+  pipe(hp);
+  pid_t hs = spawn("/bin/proctest", (char *[]){"proctest", "child-hs", 0}, 0, (int[3]){-1, hp[1], -1});
+  close(hp[1]);
+  char hb[64] = "";
+  int hk = read(hp[0], hb, sizeof hb - 1);
+  hb[hk > 0 ? hk : 0] = 0;
+  close(hp[0]);
+  int hc = 0, hz = 0, hl = 0, hst = 0;
+  sscanf(hb, "%d %d %d", &hc, &hz, &hl);
+  pid_t hw = 0;
+  for (int i = 0; i < 200 && (hw = waitpid(hs, &hst, WNOHANG)) == 0; i++) usleep(10 * 1000);
+  if (hw == 0) { kill(hs, SIGKILL); waitpid(hs, &hst, 0); }
+  CHECK("  setup: the hangup killed the subreaper", hz > 0 && hw == hs && WIFSIGNALED(hst) && WTERMSIG(hst) == SIGHUP);
+  usleep(50 * 1000);
+  errno = 0;
+  CHECK("  the dead orphan is not left behind as a zombie", hz > 0 && getpgid(hz) < 0 && errno == ESRCH);
+  CHECK("  the live orphan's parent is now init: it can be waited for", hl > 0 && waitpid(hl, &hst, 0) == hl && WIFEXITED(hst));
 
   CHECK("personality(0xffffffff) asks: PER_LINUX", personality(0xffffffff) == PER_LINUX);
   CHECK("personality sets and returns the old value", personality(0x0040000) == 0 && personality(0xffffffff) == 0x0040000);
@@ -436,7 +629,6 @@ static void t_misc(void) {
 }
 
 /* ---- "proctest bench": ns per call, best batch and the cold first batch (docs/PERFORMANCE.md section 14) ---- */
-static double wall_ms(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1e3 + t.tv_nsec / 1e6; }
 static volatile long sink;
 #define BATCH 20000
 #define BENCH(name, expr) static __attribute__((noinline)) double b_##name(int n) { double t = wall_ms(); for (int i = 0; i < n; i++) sink += (long)(expr); return wall_ms() - t; }
@@ -471,6 +663,7 @@ int main(int argc, char **argv) {
   t_waitid();
   t_usage();
   t_limits();
+  t_stack();
   t_prio();
   t_prctl();
   t_misc();
