@@ -16,9 +16,13 @@ NATIVE(g_parse_int) {
   if (!s) return -1;
   s = str_flat(rt, s);
   int32_t radix;
-  if (to_int32(rt, A(1), &radix) < 0) return -1;
+  tmp_push(rt, V_STR(s));   /* converting the radix may run script code */
+  int re = to_int32(rt, A(1), &radix);
+  tmp_pop(rt, 1);
+  if (re < 0) return -1;
   uint32_t i = 0, n = s->len;
   while (i < n && is_space16(s->p[i])) i++;
+  if (i >= 256) native_work(rt, i >> 4);
   int neg = 0;
   if (i < n && (s->p[i] == '+' || s->p[i] == '-')) neg = s->p[i++] == '-';
   int strip = 1;
@@ -29,6 +33,7 @@ NATIVE(g_parse_int) {
   uint32_t start = i;
   for (; i < n; i++) {
     int c = s->p[i], d;
+    if (POLL_CHARS(rt, i - start)) return -1;   /* s is still the caller's argument or its conversion, unused after this */
     if (c >= '0' && c <= '9') d = c - '0';
     else if ((c | 32) >= 'a' && (c | 32) <= 'z') d = (c | 32) - 'a' + 10;
     else break;
@@ -75,12 +80,14 @@ static int uri_encode(js_rt *rt, jsval v, const char *keep, jsval *ret) {
   if (!s) return -1;
   s = str_flat(rt, s);
   sb b; sb_init(&b);
+  tmp_push(rt, V_STR(s));
   for (uint32_t i = 0; i < s->len; i++) {
     uint32_t c = s->p[i];
-    if (c < 128 && (((c | 32) >= 'a' && (c | 32) <= 'z') || (c >= '0' && c <= '9') || strchr(keep, (int)c))) { sb_unit(&b, c); continue; }
-    if (c >= 0xdc00 && c <= 0xdfff) { sb_free(&b); return throw_err(rt, E_URI, "URI malformed"); }
+    if (POLL_CHARS(rt, i)) { sb_free(&b); tmp_pop(rt, 1); return -1; }
+    if (c < 128 && (((c | 32) >= 'a' && (c | 32) <= 'z') || (c >= '0' && c <= '9') || (c && strchr(keep, (int)c)))) { sb_unit(&b, c); continue; }
+    if (c >= 0xdc00 && c <= 0xdfff) { sb_free(&b); tmp_pop(rt, 1); return throw_err(rt, E_URI, "URI malformed"); }
     if (c >= 0xd800 && c <= 0xdbff) {
-      if (i + 1 >= s->len || s->p[i + 1] < 0xdc00 || s->p[i + 1] > 0xdfff) { sb_free(&b); return throw_err(rt, E_URI, "URI malformed"); }
+      if (i + 1 >= s->len || s->p[i + 1] < 0xdc00 || s->p[i + 1] > 0xdfff) { sb_free(&b); tmp_pop(rt, 1); return throw_err(rt, E_URI, "URI malformed"); }
       c = 0x10000 + ((c - 0xd800) << 10) + (s->p[++i] - 0xdc00);
     }
     unsigned char u[4]; int n;
@@ -90,8 +97,8 @@ static int uri_encode(js_rt *rt, jsval v, const char *keep, jsval *ret) {
     else { u[0] = 0xf0 | (c >> 18); u[1] = 0x80 | ((c >> 12) & 0x3f); u[2] = 0x80 | ((c >> 6) & 0x3f); u[3] = 0x80 | (c & 0x3f); n = 4; }
     for (int k = 0; k < n; k++) { char h[4]; snprintf(h, sizeof h, "%%%02X", u[k]); sb_ascii(&b, h); }
   }
-  *ret = V_STR(sb_done(rt, &b));
-  return 0;
+  tmp_pop(rt, 1);
+  return sb_finish(rt, &b, ret);
 }
 
 static int hexd(int c) { if (c >= '0' && c <= '9') return c - '0'; c |= 32; if (c >= 'a' && c <= 'f') return c - 'a' + 10; return -1; }
@@ -101,8 +108,10 @@ static int uri_decode(js_rt *rt, jsval v, const char *reserved, jsval *ret) {
   if (!s) return -1;
   s = str_flat(rt, s);
   sb b; sb_init(&b);
+  tmp_push(rt, V_STR(s));
   for (uint32_t i = 0; i < s->len; i++) {
     uint16_t c = s->p[i];
+    if (POLL_CHARS(rt, i)) { sb_free(&b); tmp_pop(rt, 1); return -1; }
     if (c != '%') { sb_unit(&b, c); continue; }
     if (i + 2 >= s->len || hexd(s->p[i + 1]) < 0 || hexd(s->p[i + 2]) < 0) goto bad;
     unsigned u = hexd(s->p[i + 1]) * 16 + hexd(s->p[i + 2]);
@@ -126,9 +135,10 @@ static int uri_decode(js_rt *rt, jsval v, const char *reserved, jsval *ret) {
     sb_putc(&b, cp);
     i = j - 1;
   }
-  *ret = V_STR(sb_done(rt, &b));
-  return 0;
+  tmp_pop(rt, 1);
+  return sb_finish(rt, &b, ret);
 bad:
+  tmp_pop(rt, 1);
   sb_free(&b);
   return throw_err(rt, E_URI, "URI malformed");
 }
@@ -139,19 +149,34 @@ NATIVE(g_decode_uri_component) { return uri_decode(rt, A(0), "", ret); }
 NATIVE(g_decode_uri) { return uri_decode(rt, A(0), ";/?:@&=+$,#", ret); }
 
 NATIVE(g_eval) {
-  /* indirect eval: global scope */
+  /* Indirect eval: the code sees the global scope only. Its var and
+   * function declarations become globals (in sloppy code); its let, const
+   * and class declarations stay inside it, as the standard says, so two
+   * evals may each declare the same class. */
   if (!V_ISSTR(A(0))) { *ret = A(0); return 0; }
+  uint32_t m = TMP_MARK(rt);
+  jobj *rec = arr_new(rt, 2);   /* the record of a call site with no scopes around it (see eval_record) */
+  arr_push(rt, rec, V_NUM(0)); arr_push(rt, rec, V_NUM(0));
+  tmp_push(rt, V_OBJ(rec));
   size_t n;
   char *u = str_to_utf8(rt, S(A(0)), &n);
-  char err[256]; int line;
-  funcbc *fb = js_compile(rt, u, n, "<eval>", 0, err, sizeof err, &line);
+  char err[256]; int line = 0;
+  err[0] = 0;
+  funcbc *fb = js_compile_eval(rt, u, n, rec, err, sizeof err, &line);
   free(u);
-  if (!fb) return throw_err(rt, E_SYNTAX, "%s", err);
+  if (!fb) { TMP_RESET(rt, m); return throw_err(rt, E_SYNTAX, "%s", err); }
   tmp_push(rt, V_P(fb));
-  int r = vm_run_top(rt, fb, ret);
-  tmp_pop(rt, 1);
+  jobj *fo = closure_new(rt, fb, NULL, NULL);
+  fo->u.fn.thisv = V_OBJ(rt->global);
+  fo->u.fn.newtarget = V_UNDEF;
+  fo->u.fn.home = V_UNDEF;
+  tmp_push(rt, V_OBJ(fo));
+  int r = vm_call(rt, V_OBJ(fo), V_UNDEF, 0, NULL, ret);
+  TMP_RESET(rt, m);
   return r;
 }
+
+int is_eval_fn(jsval v) { return V_ISOBJ(v) && O(v)->cls == JC_NATIVE && O(v)->u.nat.f == g_eval; }
 
 NATIVE(g_queue_microtask) {
   if (!obj_is_callable(A(0))) return THROW_TYPE("queueMicrotask requires a function");
@@ -237,19 +262,21 @@ static void inspect(js_rt *rt, sb *b, jsval v, int depth, jobj **seen, int nseen
   case JC_ERROR: {
     int i = shape_find(o->sh, rt->a_stack);
     if (i >= 0 && V_ISSTR(o->slots[i])) { sb_str(rt, b, S(o->slots[i])); return; }
+    /* No getter and no method is called anywhere in inspect: it walks
+     * shapes, arrays and maps in place, and script code could change or
+     * free them under it. */
     jsval m = V_UNDEF;
-    get_prop(rt, v, rt->a_message, &m);
-    rt->has_exc = 0;
+    for (jobj *p = o; p; p = obj_proto(p)) {
+      int k = shape_find(p->sh, rt->a_message);
+      if (k >= 0) { if (!(p->sh->props[k].attrs & P_ACC)) m = p->slots[k]; break; }
+    }
     sb_ascii(b, "Error");
     if (V_ISSTR(m)) { sb_ascii(b, ": "); sb_str(rt, b, S(m)); }
     return;
   }
   case JC_DATE: case JC_REGEXP: {
-    jsval r;
-    int pend = rt->has_exc; jsval pe = rt->exc;
-    if (call_method(rt, v, o->cls == JC_DATE ? atom_cstr(rt, "toISOString") : rt->a_toString, 0, NULL, &r) == 0 && V_ISSTR(r)) sb_str(rt, b, S(r));
-    else sb_ascii(b, o->cls == JC_DATE ? "Invalid Date" : "/regexp/");
-    rt->has_exc = pend; rt->exc = pe;
+    jstr *t = o->cls == JC_DATE ? date_iso_text(rt, o) : regexp_text(rt, o);
+    if (t) sb_str(rt, b, t); else sb_ascii(b, "Invalid Date");
     return;
   }
   case JC_BOOLEAN: case JC_NUMBER: case JC_STRING: case JC_SYMBOL:
@@ -349,7 +376,7 @@ int format_values(js_rt *rt, int argc, const jsval *argv, jstr **out) {
     inspect(rt, &b, argv[i], 0, NULL, 0, 1);
     if (i + 1 < argc) sb_unit(&b, ' ');
   }
-  *out = sb_done(rt, &b);
+  *out = sb_take(rt, &b);
   return 0;
 }
 

@@ -16,7 +16,7 @@ DESCRIPTION
        scratch in C for this system: an HTML parser that follows
        the WHATWG standard, a CSS cascade, layout (blocks, lines,
        floats, lists, tables, flexbox, a grid subset, relative,
-       absolute and fixed positioning), PNG and JPEG images
+       absolute, fixed and sticky positioning), PNG and JPEG images
        (baseline and progressive), and page scripts on our own
        JavaScript engine.
 
@@ -30,7 +30,8 @@ DESCRIPTION
 
 KEYS
        Ctrl+L, F6       the address bar; Enter goes there
-       Alt+Left/Right   back and forward
+       Alt+Left/Right   back and forward (the window manager
+                        takes them when another window is open)
        Backspace        back (outside text fields)
        F5, Ctrl+R       reload
        Up, Down, Page Up, Page Down, Space, Home, End
@@ -38,11 +39,13 @@ KEYS
        Tab, Shift+Tab   next and previous link or form field;
                         Enter opens a focused link
        Ctrl+= Ctrl+-    zoom in and out (Ctrl+0: 100%)
+       Ctrl+Shift+C     copy the selected text to the clipboard
        Escape           leave the address bar or a text field
 
-       A middle click on a link opens it. Clicking a check box
+       Dragging over text selects it; a double click on plain text
+       selects a word. A middle click on a link opens it. Clicking a check box
        or radio button toggles it; clicking a selection list
-       picks its next option.
+       opens its options, and clicking one picks it.
 
 TEST MODES
        --dump-dom      the DOM tree, in the html5lib test format
@@ -63,7 +66,8 @@ FILES
                                    first time a page uses one)
 
 SEE ALSO
-       sh(1); the router is described in docs/NETWORKING.md of
-       the UC.OS sources
+       The router is described in docs/NETWORKING.md of the
+       UC.OS sources, the engines in docs/ARCHITECTURE.md
+       (section 19) and docs/JS.md.
 
 UC.OS                          December 2026                WEB(1)

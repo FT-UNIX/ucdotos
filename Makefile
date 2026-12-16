@@ -37,7 +37,8 @@ CLIP_SRC    := $(wildcard libclip/*.c)
 ARC_SRC     := $(wildcard libarc/*.c)
 ARC_HDR     := $(wildcard libarc/*.h)
 # A program directory containing a file named USE_WEB links libweb (the web engine:
-# HTML, CSS, layout, paint, page scripts) and with it libui and libgfx.
+# HTML, CSS, layout, paint, page scripts) and with it libui, libgfx, libarc and libjs
+# (page scripts need the JavaScript engine, so USE_WEB alone is enough).
 WEB_SRC     := $(wildcard libweb/*.c)
 WEB_HDR     := $(wildcard libweb/*.h)
 # A program directory containing a file named USE_PKG links libpkg (the package
@@ -124,8 +125,8 @@ gfx_lib = $(if $(wildcard bin/$(1)/USE_WEB),$(B)/libweb.a) $(if $(wildcard bin/$
 pkg_lib = $(if $(wildcard bin/$(1)/USE_PKG),$(B)/libpkg.a $(B)/libsig.a)
 arc_lib = $(if $(wildcard bin/$(1)/USE_ARC bin/$(1)/USE_PKG bin/$(1)/USE_WEB),$(B)/libarc.a)
 arc_hdr = $(if $(wildcard bin/$(1)/USE_ARC bin/$(1)/USE_PKG bin/$(1)/USE_WEB),$(ARC_HDR))
-js_lib  = $(if $(wildcard bin/$(1)/USE_JS),$(B)/libjs.a)
-js_hdr  = $(if $(wildcard bin/$(1)/USE_JS),$(JS_HDR))
+js_lib  = $(if $(wildcard bin/$(1)/USE_JS bin/$(1)/USE_WEB),$(B)/libjs.a)
+js_hdr  = $(if $(wildcard bin/$(1)/USE_JS bin/$(1)/USE_WEB),$(JS_HDR))
 # A program directory containing a file named USE_FORK goes through the stack transform
 # after linking, which makes fork() work in it (tools/wasmfork.c, ARCHITECTURE.md section 5).
 fork_tool = $(if $(wildcard bin/$(1)/USE_FORK),$(B)/wasmfork)
@@ -209,7 +210,8 @@ $(B)/initrd.tar: $(addprefix $(B)/bin/,$(PROGS)) $(shell find rootfs -type f 2>/
 
 test: all
 
-# Run the kernel, C library, shell, sound, network, router and platform suites against this build. Fails if any check fails.
+# Run the kernel, C library, uconf, shell, sound, network, router, platform, large files,
+# JavaScript and web engine suites against this build. Fails if any check fails.
 test: all
 	@sh tools/test.sh $(B)
 

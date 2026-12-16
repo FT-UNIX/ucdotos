@@ -9,7 +9,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 
-#define MAX_DEPTH 300
 /* backtracking keeps the arena: lookahead only lexes, but a new chunk must not be lost */
 #define RESTORE(ps) do { arena *a_ = p->ar; *p = (ps); p->ar = a_; } while (0)
 
@@ -40,8 +39,7 @@ void *pmalloc(parser *p, size_t n) {
   n = (n + 7) & ~(size_t)7;
   if (!p->ar || p->ar->used + n > p->ar->cap) {
     size_t cap = n > 65536 ? n : 65536;
-    arena *a = malloc(sizeof(arena) + cap);
-    if (!a) { fputs("libjs: out of memory\n", stderr); abort(); }
+    arena *a = jm_xmalloc(sizeof(arena) + cap);
     a->next = p->ar; a->used = 0; a->cap = cap;
     p->ar = a;
   }
@@ -118,7 +116,7 @@ static void skip_space(parser *p) {
 
 typedef struct { uint16_t *b; size_t n, cap; } u16buf;
 static void ub_put(u16buf *u, uint32_t c) {
-  if (u->n + 2 > u->cap) { u->cap = u->cap ? u->cap * 2 : 64; u->b = realloc(u->b, u->cap * 2); }
+  if (u->n + 2 > u->cap) { u->cap = u->cap ? u->cap * 2 : 64; u->b = jm_xrealloc(u->b, u->cap * 2); }
   if (c > 0xffff) { c -= 0x10000; u->b[u->n++] = 0xd800 + (c >> 10); u->b[u->n++] = 0xdc00 + (c & 0x3ff); }
   else u->b[u->n++] = c;
 }
@@ -481,10 +479,19 @@ static jatom ident_name(parser *p) {
   return a;
 }
 
+/* names that strict code may not declare */
+static int strict_reserved(parser *p, jatom a) {
+  static const char *const future[] = { "implements", "interface", "package", "private", "protected", "public" };
+  if (a == KW[K_LET] || a == KW[K_STATIC] || a == KW[K_YIELD] || a == KW[K_EVAL] || a == KW[K_ARGUMENTS]) return 1;
+  for (size_t i = 0; i < sizeof future / sizeof *future; i++) if (str_eq_ascii(p->rt, ATOM_STR(a), future[i])) return 1;
+  return 0;
+}
+
 static jatom binding_ident(parser *p) {
   if (p->tok != T_IDENT) { perr(p, "unexpected %s, expected an identifier", tokname(p)); return KW[K_NULL]; }
   jatom a = p->tatom;
   if (is_reserved(a) && !p->tesc) { perr(p, "unexpected reserved word %s", tokname(p)); return a; }
+  if (p->fn && p->fn->strict && strict_reserved(p, a)) { perr(p, "unexpected strict mode reserved word %s", tokname(p)); return a; }
   if ((a == KW[K_YIELD] && p->in_gen) || (a == KW[K_AWAIT] && p->in_async)) { perr(p, "unexpected %s", tokname(p)); return a; }
   next(p);
   return a;
@@ -508,16 +515,55 @@ static scope *push_scope(parser *p, int kind) {
 }
 static void pop_scope(parser *p) { p->sc = p->sc->parent; }
 
-static var *find_in(scope *s, jatom name) {
-  for (var *v = s->vars; v; v = v->next) if (v->name == name) return v;
-  return NULL;
+/* A scope keeps its variables in a list, in the order they were declared.
+ * A function can declare tens of thousands, and every declaration and every
+ * reference looks a name up: past SCOPE_LINEAR variables the scope gets a
+ * hash table from name to variable. A name appears once in a scope. */
+#define SCOPE_LINEAR 12
+static inline uint32_t name_hash(jatom a) {
+  uint32_t x = (uint32_t)((uintptr_t)a >> 3);
+  x ^= x >> 15; x *= 0x2c1b3c6du; x ^= x >> 12;
+  return x;
 }
+static void scope_hput(scope *s, var *v) {
+  uint32_t h = name_hash(v->name) & s->hmask;
+  while (s->htab[h]) h = (h + 1) & s->hmask;
+  s->htab[h] = v;
+}
+
+var *scope_find(scope *s, jatom name) {
+  if (!s->htab) {
+    for (var *v = s->vars; v; v = v->next) if (v->name == name) return v;
+    return NULL;
+  }
+  for (uint32_t h = name_hash(name) & s->hmask;; h = (h + 1) & s->hmask) {
+    var *v = s->htab[h];
+    if (!v) return NULL;
+    if (v->name == name) return v;
+  }
+}
+
+/* adds v to its scope: at the end of the list, or at its head */
+void scope_link(parser *p, scope *s, var *v, int at_head) {
+  if (at_head) { v->next = s->vars; s->vars = v; if (!s->last) s->last = v; }
+  else { if (s->last) s->last->next = v; else s->vars = v; s->last = v; }
+  s->nvars++;
+  if (s->nvars <= SCOPE_LINEAR) return;
+  if (!s->htab || s->nvars * 2 > s->hmask + 1) {
+    uint32_t sz = 64;
+    while (sz < s->nvars * 4) sz *= 2;
+    s->htab = pmalloc(p, sz * sizeof(var *));   /* the old table stays in the arena: the sizes double */
+    s->hmask = sz - 1;
+    for (var *w = s->vars; w; w = w->next) if (w->name) scope_hput(s, w);
+  } else if (v->name) scope_hput(s, v);
+}
+
+static var *find_in(scope *s, jatom name) { return scope_find(s, name); }
 
 static var *add_var(parser *p, scope *s, jatom name, int kind, int pos) {
   var *v = pmalloc(p, sizeof(var));
   v->name = name; v->kind = kind; v->pos = pos; v->sc = s; v->slot = -1;
-  if (s->last) s->last->next = v; else s->vars = v;
-  s->last = v;
+  scope_link(p, s, v, 0);
   return v;
 }
 
@@ -971,6 +1017,9 @@ static node *parse_lhs(parser *p, int allow_call) {
       c->a = n;
       c->b = parse_args(p);
       c->line = line;
+      node *callee = n;
+      while (callee->k == N_PAREN) callee = callee->a;
+      if (callee->k == N_IDENT && !callee->op && callee->atom == KW[K_EVAL]) { c->fl |= NF_EVAL; if (p->fn) p->fn->has_eval = 1; }
       n = c;
     } else if (p->tok == T_TEMPLATE) {
       if (in_chain) { perr(p, "tagged template in optional chain"); break; }
@@ -1008,6 +1057,11 @@ static node *parse_unary(parser *p) {
     next(p);
     n->a = parse_unary(p);
     if (n->op == 'd' && n->a->k == N_IDENT && p->fn && p->fn->strict) perr(p, "delete of an unqualified identifier in strict mode");
+    if (n->op == 'd') {
+      node *t = n->a;
+      while (t && (t->k == N_PAREN || t->k == N_OPTCHAIN)) t = t->a;
+      if (t && t->k == N_INDEX && t->b && t->b->k == N_IDENT && t->b->op == 1) perr(p, "Private fields can not be deleted");
+    }
   } else if (t == T_INC || t == T_DEC) {
     n = mk(p, N_UPDATE);
     n->op = t; n->fl |= NF_PREFIX;
@@ -1104,7 +1158,17 @@ static node *parse_yield(parser *p) {
   return n;
 }
 
+static node *parse_assign2(parser *p, int no_in);
+/* x = x = ..., a ? b : a ? b : ... and a => a => ... recurse here and nowhere
+ * else, so this is counted like the other levels. */
 static node *parse_assign(parser *p, int no_in) {
+  if (++p->depth > MAX_DEPTH) { perr(p, "expression nested too deeply"); p->depth--; return mk(p, N_NULL); }
+  node *n = parse_assign2(p, no_in);
+  p->depth--;
+  return n;
+}
+
+static node *parse_assign2(parser *p, int no_in) {
   if (p->in_gen && is_kw(p, K_YIELD)) return parse_yield(p);
   node *l = parse_cond(p, no_in);
   if (is_assign_op(p->tok)) {
@@ -1343,7 +1407,19 @@ static node *parse_function(parser *p, int flags, int is_decl, int is_expr_stmt)
   return f;
 }
 
+static node *parse_class_inner(parser *p, int is_decl);
+/* All of a class is strict code. The function around it is marked strict
+ * while the class is read, so that every function inside starts strict. */
 static node *parse_class(parser *p, int is_decl) {
+  funcinfo *fn = p->fn;
+  int ostrict = fn ? fn->strict : 0;
+  if (fn) fn->strict = 1;
+  node *c = parse_class_inner(p, is_decl);
+  if (fn) fn->strict = ostrict;
+  return c;
+}
+
+static node *parse_class_inner(parser *p, int is_decl) {
   node *c = mk(p, is_decl ? N_CLASSDECL : N_CLASS);
   int start = (int)p->tstart, line = p->tline;
   next(p); /* class */
@@ -1432,6 +1508,8 @@ static node *parse_class(parser *p, int is_decl) {
       /* field: name = value; */
       if (acc || is_gen || is_async) { perr(p, "unexpected %s in class body", tokname(p)); break; }
       m->op = PK_FIELD;
+      /* a computed key is evaluated once, when the class is: a nameless variable of the class scope keeps it */
+      if ((m->fl & NF_COMPUTED) && !(m->a->k == N_IDENT && m->a->op == 1)) m->v = add_var(p, c->sc, NULL, VK_HIDDEN, m->a->pos);
       if (p->tok == '=') {
         next(p);
         /* the initializer runs as part of a method: give it a function of its own */
@@ -1638,7 +1716,11 @@ static node *parse_statement(parser *p) {
       if (accept_kw(p, K_CATCH)) {
         node *cc = mk(p, N_BLOCK);
         cc->sc = push_scope(p, SC_CATCH);
-        if (accept(p, '(')) { cc->b = parse_binding_target(p, VK_CATCH); expect(p, ')'); }
+        if (accept(p, '(')) {
+          cc->b = parse_binding_target(p, VK_CATCH);
+          if (cc->b && cc->b->k == N_IDENT) { var *cv = scope_find(cc->sc, cc->b->atom); if (cv) cv->simple_catch = 1; }
+          expect(p, ')');
+        }
         cc->a = parse_block(p);
         pop_scope(p);
         n->b = cc;
@@ -1719,6 +1801,41 @@ static node *parse_stmt_list(parser *p, int end_tok, int top) {
   p->in_func = oin;
   (void)ostrict;
   return h;
+}
+
+/* The code of a direct eval: an arrow function without parameters, so
+ * that this, new.target and super are the caller's. outer is the caller's
+ * scope chain, rebuilt from the call site's record. Its let, const and
+ * class declarations live in a block of its own. So do its var and function
+ * declarations in strict code. In sloppy code those belong to the caller's
+ * var scope: one that names a var or parameter there is that variable, and
+ * a new name goes in the object the calling function keeps for its eval
+ * vars, or on the global object at the top level (compile.c,
+ * eval_bind_vars). */
+node *parse_eval(parser *p, scope *outer, int strict) {
+  for (int i = 0; i < K__COUNT; i++) KW[i] = atom_cstr(p->rt, kw_names[i]);
+  funcinfo *fi = pmalloc(p, sizeof(funcinfo));
+  fi->flags = FI_ARROW | FI_EVAL;
+  fi->src_start = 0;
+  fi->src_end = (int)p->len;
+  fi->line = 1;
+  fi->strict = strict;
+  fi->simple_params = 1;
+  p->fn = fi;
+  p->line = 1;
+  p->sc = outer;
+  fi->sc = push_scope(p, strict ? SC_FUNC : SC_SCRIPT);
+  fi->sc->fn = fi;
+  next(p);
+  node *blk = mk(p, N_BLOCK);
+  blk->sc = push_scope(p, SC_BLOCK);
+  blk->a = parse_stmt_list(p, T_EOF, 1);
+  pop_scope(p);
+  if (has_use_strict(p, blk->a)) { fi->strict = 1; fi->sc->kind = SC_FUNC; }   /* strict by its own directive: its vars are its own */
+  fi->body = blk;
+  node *f = mk(p, N_FUNC);
+  f->fn = fi;
+  return f;
 }
 
 node *parse_script(parser *p) {

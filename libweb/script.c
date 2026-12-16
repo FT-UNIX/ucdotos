@@ -94,6 +94,12 @@ typedef struct sstate {
    * go back from high addresses to low, so records are freed sorted. */
   wnode **pend; int npend, cpend;
   void **dead; int ndead, cdead;
+  /* Nodes that C code is holding across a call into JavaScript (an event's path, the
+   * node a click landed on). A handler may take such a node out of the document and
+   * drop its wrapper; after_gc leaves a detached subtree alone while one is in it. */
+  wnode **pins; int npins, cpins;
+  wnode **pset; int *pcnt; int pcap, pused;
+  char **muted; int nmuted;                   /* local files run as scripts (report) */   /* the pinned nodes as a set: node, times pinned */
   double task_start;      /* when the running task began, for the time limit */
   int stop_reported, host_depth;
 } sstate;
@@ -118,18 +124,6 @@ static void release(sstate *S, int n) { while (n-- && S->ntemp) S->temps[--S->nt
 
 /* ---------------------------------------------------------------- wrappers */
 static int connected(const wnode *n) { return (n->state & ST_CONNECTED) != 0; }
-static int subtree_wrapped(const wnode *n) {
-  /* iterative: a subtree can be deep */
-  const wnode *x = n;
-  while (x) {
-    if (x->js) return 1;
-    if (x->first) { x = x->first; continue; }
-    while (x && x != n && !x->next) x = x->parent;
-    if (!x || x == n) break;
-    x = x->next;
-  }
-  return 0;
-}
 static void set_rooted(sstate *S, wrap *w, int on) {
   if (on && !w->rooted) { js_root(S->rt, &w->obj); w->rooted = 1; }
   else if (!on && w->rooted) { js_unroot(S->rt, &w->obj); w->rooted = 0; }
@@ -200,6 +194,7 @@ static void node_finalize(js_rt *rt, void *ptr) {
   if (S->npend == S->cpend) { S->cpend = S->cpend ? S->cpend * 2 : 64; S->pend = realloc(S->pend, sizeof *S->pend * (size_t)S->cpend); if (!S->pend) abort(); }
   S->pend[S->npend++] = n;
 }
+static int subtree_kept(const sstate *S, const wnode *n);
 static void free_dead(sstate *S) {
   web_free_begin();
   for (int i = 0; i < S->ndead; i++) web_free(S->dead[i]);
@@ -228,13 +223,61 @@ static void after_gc(void *ctx) {
       x = x->parent;
     }
   }
-  S->npend = 0;
   for (int i = 0; i < nm; i++) marked[i]->state &= (unsigned char)~ST_MARK;
   free(marked);
+  S->npend = 0;
+  /* a top with a held node (a pin) in it is kept: the unpin puts it in the list again */
   for (int i = 0; i < nt; i++)
-    if (!subtree_wrapped(tops[i])) { forget_node_refs(S->doc, tops[i]); S->doc->gen++; dom_free(tops[i]); }
+    if (!subtree_kept(S, tops[i])) { forget_node_refs(S->doc, tops[i]); S->doc->gen++; dom_free(tops[i]); }
   free(tops);
   web_free_end();
+}
+/* The pinned nodes are also kept as a set (open addressing; an entry whose count fell to
+ * zero stays as a place holder until the table is rebuilt), so "is this node held" is
+ * one lookup however many are held. */
+static unsigned pslot(const sstate *S, const wnode *n) { return (unsigned)(((uintptr_t)n >> 4) * 2654435761u) & (unsigned)(S->pcap - 1); }
+static void pset_put(sstate *S, wnode *n) {
+  unsigned i = pslot(S, n);
+  while (S->pset[i] && S->pset[i] != n) i = (i + 1) & (unsigned)(S->pcap - 1);
+  if (!S->pset[i]) { S->pset[i] = n; S->pused++; }
+  S->pcnt[i]++;
+}
+static void pset_rebuild(sstate *S) {   /* from the list of pins, with room to spare */
+  int cap = 64;
+  while (cap < (S->npins + 1) * 4) cap *= 2;
+  free(S->pset); free(S->pcnt);
+  S->pset = calloc((size_t)cap, sizeof *S->pset); S->pcnt = calloc((size_t)cap, sizeof *S->pcnt);
+  if (!S->pset || !S->pcnt) abort();
+  S->pcap = cap; S->pused = 0;
+  for (int i = 0; i < S->npins; i++) pset_put(S, S->pins[i]);
+}
+static void pset_del(sstate *S, const wnode *n) {
+  unsigned i = pslot(S, n);
+  while (S->pset[i] && S->pset[i] != n) i = (i + 1) & (unsigned)(S->pcap - 1);
+  if (S->pset[i]) S->pcnt[i]--;
+}
+static int pinned(const sstate *S, const wnode *n) {
+  if (!S->npins) return 0;
+  unsigned i = pslot(S, n);
+  while (S->pset[i] && S->pset[i] != n) i = (i + 1) & (unsigned)(S->pcap - 1);
+  return S->pset[i] && S->pcnt[i] > 0;
+}
+static void pin(sstate *S, wnode *n) {
+  if (S->npins == S->cpins) { S->cpins = S->cpins ? S->cpins * 2 : 64; S->pins = realloc(S->pins, sizeof *S->pins * (size_t)S->cpins); if (!S->pins) abort(); }
+  S->pins[S->npins++] = n;
+  if (!S->pcap || (S->pused + 1) * 2 > S->pcap) pset_rebuild(S);   /* counts every pin in the list, this one too */
+  else pset_put(S, n);
+}
+/* Let go of the pins above `mark`. A node that is outside the document by now may be
+ * the last way to reach its subtree: the next collection looks at it again. */
+static void unpin_to(sstate *S, int mark) {
+  while (S->npins > mark) {
+    wnode *n = S->pins[--S->npins];
+    pset_del(S, n);
+    if (S->freeing || connected(n)) continue;
+    if (S->npend == S->cpend) { S->cpend = S->cpend ? S->cpend * 2 : 64; S->pend = realloc(S->pend, sizeof *S->pend * (size_t)S->cpend); if (!S->pend) abort(); }
+    S->pend[S->npend++] = n;
+  }
 }
 static jsval str(sstate *S, const char *s) { return js_cstring(S->rt, s ? s : ""); }
 /* a long string was built for it (innerHTML, textContent): count the work toward the time slice */
@@ -303,12 +346,35 @@ static int g_textContent(js_rt *rt, jsval this_, int argc, const jsval *argv, js
   wbuf_free(&b);
   return 0;
 }
+/* A subtree is kept (not freed at once) when a script can reach a node in it (a wrapper)
+ * or a node in it is held (a pin). One walk over the subtree, as freeing it would be. */
+static int subtree_kept(const sstate *S, const wnode *n) {
+  const wnode *x = n;
+  int pins = S->npins > 0;
+  while (x) {
+    if (x->js || (pins && pinned(S, x))) return 1;
+    if (x->first) { x = x->first; continue; }
+    while (x && x != n && !x->next) x = x->parent;
+    if (!x || x == n) break;
+    x = x->next;
+  }
+  return 0;
+}
+static void pend_add(sstate *S, wnode *n) {
+  if (S->npend == S->cpend) { S->cpend = S->cpend ? S->cpend * 2 : 64; S->pend = realloc(S->pend, sizeof *S->pend * (size_t)S->cpend); if (!S->pend) abort(); }
+  S->pend[S->npend++] = n;
+}
 static void remove_children(sstate *S, wnode *n) {
   while (n->first) {
     wnode *c = n->first;
+    web_poll();
     dom_remove(c);
-    if (!subtree_wrapped(c)) { forget_node_refs(S->doc, c); S->doc->gen++; dom_free(c); }   /* no script can reach it: free now */
-    else track(S, c);   /* the collector frees it once scripts let go */
+    /* No script can reach it: free it now, unless the list of nodes for the next
+     * collection has entries, which may point into this subtree (a node whose wrapper
+     * was just finalized). Then the collection frees it, after it has read the list. */
+    if (subtree_kept(S, c)) track(S, c);   /* the collector frees it once scripts let go */
+    else if (S->npend) pend_add(S, c);
+    else { forget_node_refs(S->doc, c); S->doc->gen++; dom_free(c); }
   }
 }
 static void set_text(sstate *S, wnode *n, const char *s) {
@@ -469,25 +535,52 @@ static int m_remove(js_rt *rt, jsval this_, int argc, const jsval *argv, jsval *
   if (n->parent) { dom_remove(n); track(S, n); dirty(S->doc); }
   return 0;
 }
-static int insert_nodes(sstate *S, wnode *parent, wnode *before, int argc, const jsval *argv) {
-  wnode **ins = malloc(sizeof *ins * (size_t)(argc ? argc : 1));
-  if (!ins) abort();
-  int n = 0;
+/* the first of x and its following siblings that is not being inserted: the place the
+ * new nodes go before, as the DOM standard picks it. The arguments that are nodes are
+ * marked for the walk (node_of runs no script), so it is one pass over each. */
+static wnode *viable(wnode *x, int argc, const jsval *argv) {
+  for (int i = 0; i < argc; i++) { wnode *a = node_of(argv[i]); if (a) a->state |= ST_MARK; }
+  while (x && (x->state & ST_MARK)) x = x->next;
+  for (int i = 0; i < argc; i++) { wnode *a = node_of(argv[i]); if (a) a->state &= (unsigned char)~ST_MARK; }
+  return x;
+}
+/* append, prepend, before, after, replaceWith, as the DOM standard orders them: first
+ * every argument becomes a node (a string becomes text; an object's toString runs here,
+ * and may do anything to the tree), then the whole list is checked, then it goes in. So
+ * an argument that throws, or a list that may not go there, leaves the tree as it was.
+ * Every node in hand is held (pinned) from the first toString to the end. */
+static int convert_args(sstate *S, int argc, const jsval *argv, wnode ***out) {
+  wnode **cs = malloc(sizeof *cs * (size_t)(argc ? argc : 1));
+  if (!cs) abort();
   for (int i = 0; i < argc; i++) {
-    /* node_or_text may run toString (JavaScript): no raw pointer is kept across it except
-     * parent (this_, rooted by the caller) and before (checked again below) */
     wnode *c = node_or_text(S, argv[i]);
-    if (!c) { free(ins); return -1; }
-    if (before && before->parent != parent) before = NULL;
-    if (check_insert(S->rt, parent, c)) { free(ins); return -1; }
+    if (!c) { free(cs); return -1; }
+    pin(S, c);   /* a new text node that is never put in is freed after the unpin */
+    cs[i] = c;
+  }
+  *out = cs;
+  return argc;
+}
+static int insert_converted(sstate *S, wnode *parent, wnode *before, wnode **cs, int nc) {
+  if (before && before->parent != parent) return js_throw_error(S->rt, "Error", "NotFoundError: the node to insert before is no longer a child");
+  for (int i = 0; i < nc; i++) if (check_insert(S->rt, parent, cs[i])) return -1;
+  wnode **ins = malloc(sizeof *ins * (size_t)(nc ? nc : 1));
+  if (!ins) abort();
+  int n = 0, cap = nc ? nc : 1;
+  for (int i = 0; i < nc; i++) {
+    wnode *c = cs[i];
     if (c->type == N_FRAG) {
       wnode *f = c->first;
       dom_insert_before(parent, c, before);
       int k; wnode **m = child_range(f, before, &k);
-      ins = realloc(ins, sizeof *ins * (size_t)(n + k + argc));
-      for (int j = 0; j < k; j++) ins[n++] = m[j];
+      if (n + k > cap) { cap = (n + k) * 2; ins = realloc(ins, sizeof *ins * (size_t)cap); if (!ins) abort(); }
+      for (int j = 0; j < k; j++) { pin(S, m[j]); ins[n++] = m[j]; }
       free(m);
-    } else { dom_insert_before(parent, c, before); ins[n++] = c; }
+    } else {
+      dom_insert_before(parent, c, before);
+      if (n == cap) { cap *= 2; ins = realloc(ins, sizeof *ins * (size_t)cap); if (!ins) abort(); }
+      ins[n++] = c;
+    }
   }
   for (int i = 0; i < n; i++) track(S, ins[i]);
   dirty(S->doc);
@@ -495,17 +588,51 @@ static int insert_nodes(sstate *S, wnode *parent, wnode *before, int argc, const
   free(ins);
   return 0;
 }
-static int m_append(js_rt *rt, jsval this_, int argc, const jsval *argv, jsval *ret, void *data) { (void)ret; (void)data; THIS_NODE(n); return insert_nodes(S, n, NULL, argc, argv); }
-static int m_prepend(js_rt *rt, jsval this_, int argc, const jsval *argv, jsval *ret, void *data) { (void)ret; (void)data; THIS_NODE(n); return insert_nodes(S, n, n->first, argc, argv); }
-static int m_before(js_rt *rt, jsval this_, int argc, const jsval *argv, jsval *ret, void *data) { (void)ret; (void)data; THIS_NODE(n); return n->parent ? insert_nodes(S, n->parent, n, argc, argv) : 0; }
-static int m_after(js_rt *rt, jsval this_, int argc, const jsval *argv, jsval *ret, void *data) { (void)ret; (void)data; THIS_NODE(n); return n->parent ? insert_nodes(S, n->parent, n->next, argc, argv) : 0; }
+/* how: 0 append, 1 prepend (before the first child that is not in the list, looked up
+ * after the arguments became nodes), 2 before the node `ref` picked by the caller */
+static int insert_nodes(sstate *S, wnode *parent, wnode *ref, int how, int argc, const jsval *argv) {
+  int mark = S->npins;
+  pin(S, parent);
+  if (ref) pin(S, ref);
+  wnode **cs = NULL;
+  int nc = convert_args(S, argc, argv, &cs), rc = -1;
+  if (nc >= 0) {
+    if (how == 1) ref = viable(parent->first, argc, argv);
+    rc = insert_converted(S, parent, ref, cs, nc);
+    free(cs);
+  }
+  unpin_to(S, mark);
+  return rc;
+}
+static int m_append(js_rt *rt, jsval this_, int argc, const jsval *argv, jsval *ret, void *data) { (void)ret; (void)data; THIS_NODE(n); return insert_nodes(S, n, NULL, 0, argc, argv); }
+static int m_prepend(js_rt *rt, jsval this_, int argc, const jsval *argv, jsval *ret, void *data) { (void)ret; (void)data; THIS_NODE(n); return insert_nodes(S, n, NULL, 1, argc, argv); }
+static int m_before(js_rt *rt, jsval this_, int argc, const jsval *argv, jsval *ret, void *data) { (void)ret; (void)data; THIS_NODE(n); return n->parent ? insert_nodes(S, n->parent, viable(n, argc, argv), 2, argc, argv) : 0; }
+static int m_after(js_rt *rt, jsval this_, int argc, const jsval *argv, jsval *ret, void *data) { (void)ret; (void)data; THIS_NODE(n); return n->parent ? insert_nodes(S, n->parent, viable(n->next, argc, argv), 2, argc, argv) : 0; }
 static int m_replaceWith(js_rt *rt, jsval this_, int argc, const jsval *argv, jsval *ret, void *data) {
   (void)ret; (void)data; THIS_NODE(n);
   if (!n->parent) return 0;
-  wnode *p = n->parent, *next = n->next;
-  dom_remove(n);
-  track(S, n);
-  return insert_nodes(S, p, next, argc, argv);
+  wnode *p = n->parent, *next = viable(n->next, argc, argv);
+  int mark = S->npins;
+  pin(S, p); pin(S, n);
+  if (next) pin(S, next);
+  wnode **cs = NULL;
+  int nc = convert_args(S, argc, argv, &cs), rc = -1;
+  if (nc >= 0) {
+    if (n->parent == p) {   /* still there: the list takes its place */
+      int self = 0;
+      for (int i = 0; i < nc; i++) if (cs[i] == n) self = 1;
+      next = viable(n->next, argc, argv);
+      rc = 0;
+      for (int i = 0; i < nc && !rc; i++) if (check_insert(S->rt, p, cs[i])) rc = -1;
+      if (!rc) {
+        if (!self) { dom_remove(n); track(S, n); }
+        rc = insert_converted(S, p, next, cs, nc);
+      }
+    } else rc = insert_converted(S, p, next, cs, nc);   /* moved away meanwhile: only the insert */
+    free(cs);
+  }
+  unpin_to(S, mark);
+  return rc;
 }
 static wnode *clone_one(wdoc *d, const wnode *n) {
   wnode *c = dom_new(d, n->type);
@@ -768,9 +895,12 @@ static int g_outerHTML(js_rt *rt, jsval this_, int argc, const jsval *argv, jsva
 }
 static int s_outerHTML(js_rt *rt, jsval this_, int argc, const jsval *argv, jsval *ret, void *data) {
   (void)ret; (void)data; THIS_NODE(e);
-  if (!e->parent) return 0;
+  /* the value becomes a string first (its toString may run script and move e), then the
+   * parent is looked at, as the standard orders it */
   char *v = arg_str(rt, argc, argv, 0);
   if (!v) return argc ? -1 : 0;
+  if (!e->parent) { free(v); return 0; }
+  if (e->parent->type == N_DOC) { free(v); return js_throw_error(rt, "Error", "NoModificationAllowedError: outerHTML of the document element"); }
   wnode *tmp = dom_new(S->doc, N_FRAG);
   wnode *ctx = dom_element(S->doc, e->parent->type == N_ELEM ? e->parent->tag : A_body, NS_HTML);
   html_parse_fragment(ctx, v, (int)strlen(v));
@@ -1226,7 +1356,18 @@ static jsval make_event(sstate *S, const char *type, int bubbles, int cancelable
   }
   return ev;
 }
+/* Is name one of the local files run as scripts? Their errors are muted wherever the
+ * code that throws is called from: an error's text can carry a piece of the file. */
+static int muted_name(const sstate *S, const char *name) {
+  if (!name) return 0;
+  for (int i = 0; i < S->nmuted; i++) if (!strcmp(S->muted[i], name)) return 1;
+  return 0;
+}
 static void report(sstate *S) {
+  char *f = js_exception_file(S->rt);
+  int mute = muted_name(S, f);
+  free(f);
+  if (mute) { js_exception(S->rt); if (S->print) S->print(S->print_ctx, 2, "Script error.", 13); return; }
   const char *m = js_exception_message(S->rt);
   if (S->print) S->print(S->print_ctx, 2, m, (int)strlen(m));
   js_exception(S->rt);
@@ -1338,6 +1479,9 @@ static int dispatch(sstate *S, wnode *target, jsval ev) {
   int bubbles = ev_flag(S, ev, "bubbles");
   wnode *path[512]; int np = 0;
   for (wnode *p = target; p && np < 512; p = p->parent) path[np++] = p;
+  /* a handler may move the target and drop an ancestor: the path's nodes stay until the end */
+  int pin0 = S->npins;
+  for (int i = 0; i < np; i++) pin(S, path[i]);
   js_set(S->rt, ev, "target", target ? wrap_node(S, target) : js_global(S->rt));
   S->running++;
   /* capture: window, then from the root down */
@@ -1351,6 +1495,7 @@ static int dispatch(sstate *S, wnode *target, jsval ev) {
   }
   S->running--;
   js_run_jobs(S->rt);
+  unpin_to(S, pin0);
   free(type);
   return ev_flag(S, ev, "defaultPrevented");
 }
@@ -1576,7 +1721,7 @@ static int w_fetch_sync(js_rt *rt, jsval this_, int argc, const jsval *argv, jsv
   char *url = doc_resolve_url(S->doc, u);
   free(u);
   wresp r;
-  int ok = net_fetch(url, &r) == 0;
+  int ok = net_read_for(S->doc->url, url, &r) == 0;
   jsval o = js_object_new(rt);
   jsval *k = keep(S, o);
   js_set(rt, o, "status", js_number(ok ? r.status : 0));
@@ -1921,7 +2066,7 @@ static void define_window(sstate *S) {
 /* Limits for page scripts. A task (a script, an event, a timer callback and
  * the promise jobs after it) that runs longer than TASK_MS, or a heap above
  * HEAP_MAX, is stopped with an exception no script can catch. The check runs
- * about every 65,536 VM steps; it also makes a system call, so that other
+ * about every 65,536 VM steps; it also yields (web_yield), so that other
  * UC.OS processes get their turn while a page computes. */
 #define TASK_MS 5000.0
 #define HEAP_MAX ((size_t)384 << 20)
@@ -1932,7 +2077,8 @@ static void define_window(sstate *S) {
 #define NODE_COST 1024
 static int interrupt_cb(void *ctx) {
   sstate *S = ctx;
-  (void)getpid();   /* a system call: the kernel may switch to another process here */
+  web_yield();   /* the window manager and the other programs get their turn */
+  if (web_stopped()) return 2;   /* the page is being left */
   double ran = web_now_ms() - S->task_start;
   size_t heap = js_heap_size(S->rt) + dom_live * NODE_COST;
   if (ran > TASK_MS || heap > HEAP_MAX) {
@@ -1958,6 +2104,7 @@ static void print_hook(void *ctx, int level, const char *s, size_t n) {
 }
 
 int script_init(wdoc *d, void (*print)(void *ctx, int level, const char *s, int n), void *ctx, float vw, float vh) {
+  if (d->noscript) return 0;   /* scripting off: the page gets no scripts (every script_ call is then a no-op) */
   if (d->script) return 0;
   sstate *S = calloc(1, sizeof *S);
   S->rt = js_new();
@@ -2015,10 +2162,22 @@ static int run_script_node(sstate *S, wnode *e) {
   const char *src = dom_attr(e, A_src);
   char *code = NULL; int len = 0;
   char *name = NULL;
+  int muted = 0;
   if (src) {
     char *u = doc_resolve_url(S->doc, src);
     wresp r;
-    if (net_fetch(u, &r) == 0 && r.status >= 200 && r.status < 300 && r.body) { code = r.body; len = r.len; r.body = NULL; }
+    /* A local file named as a script may be any file. If it does not run, its error
+     * would carry a piece of it ("TOKEN is not defined"), and reading the error's text
+     * runs the page's getters: so the page learns nothing but that it failed, as the
+     * browsers do for a script from elsewhere ("Script error."). */
+    muted = url_is_local(u);
+    if (muted && !muted_name(S, u)) {
+      char **nm = realloc(S->muted, sizeof *nm * (size_t)(S->nmuted + 1));
+      if (!nm) abort();
+      S->muted = nm;
+      S->muted[S->nmuted++] = wstrndup(u, (int)strlen(u));
+    }
+    if (net_fetch_for(S->doc->url, u, &r) == 0 && r.status >= 200 && r.status < 300 && r.body) { code = r.body; len = r.len; r.body = NULL; }
     else {
       char msg[600];
       snprintf(msg, sizeof msg, "script %s: %s", u, r.error ? r.error : "could not be loaded");
@@ -2039,7 +2198,10 @@ static int run_script_node(sstate *S, wnode *e) {
     wnode *prev_script = S->current_script;
     S->current_script = e;
     jsval r;
-    if (js_eval(S->rt, code, (size_t)len, name, &r) < 0) report(S);
+    if (js_eval(S->rt, code, (size_t)len, name, &r) < 0) {
+      if (muted) { js_exception(S->rt); if (S->print) S->print(S->print_ctx, 2, "Script error.", 13); }
+      else report(S);
+    }
     js_run_jobs(S->rt);
     S->current_script = prev_script;
     cur = prev;
@@ -2154,6 +2316,9 @@ int script_timers(wdoc *d, double now) {
     js_run_jobs(S->rt);
     host_leave(S);
     ran++;
+    /* slow callbacks: back to the window after 50 ms, so that it can draw and take a
+     * close request; what is still due runs on the next call */
+    if (web_now_ms() - now > 50) break;
   }
   /* drop dead timers */
   timer **pp = &S->timers;
@@ -2222,7 +2387,9 @@ void script_free(wdoc *d) {
   S->freeing = 1;
   js_free(S->rt);   /* finalizers drop every wrapper record */
   free_dead(S);
-  free(S->dead); free(S->pend);
+  free(S->dead); free(S->pend); free(S->pins); free(S->pset); free(S->pcnt);
+  for (int i = 0; i < S->nmuted; i++) free(S->muted[i]);
+  free(S->muted);
   free(S->nav);
   if (cur == S) cur = NULL;
   free(S);
@@ -2231,3 +2398,18 @@ void script_free(wdoc *d) {
   free(tops);
 }
 #endif
+
+/* The window holds a node across a dispatch (the element a click landed on, the field
+ * that gets the focus): it is not freed until the matching script_release, though a
+ * handler may still take it out of the document. Returns a mark for script_release. */
+int script_hold(wdoc *d, wnode *n) {
+  sstate *S = S_of(d);
+  if (!S) return 0;
+  int mark = S->npins;
+  if (n) pin(S, n);
+  return mark;
+}
+void script_release(wdoc *d, int mark) {
+  sstate *S = S_of(d);
+  if (S && mark <= S->npins) unpin_to(S, mark);
+}

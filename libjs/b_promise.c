@@ -9,8 +9,9 @@ void enqueue_job(js_rt *rt, int kind, jsval a, jsval b, jsval c, jsval d) {
   uint32_t next = (rt->jtail + 1) & (rt->jcap - 1);
   if (next == rt->jhead) {
     uint32_t nc = rt->jcap * 2;
-    job *nj = malloc(nc * sizeof(job));
-    if (!nj) { fputs("libjs: out of memory\n", stderr); abort(); }
+    uint64_t bytes = (uint64_t)nc * sizeof(job);   /* computed in 64 bits: the size must not wrap where size_t has 32 */
+    if (nc <= rt->jcap || bytes != (size_t)bytes) jm_oom();
+    job *nj = jm_xmalloc((size_t)bytes);
     uint32_t n = 0;
     for (uint32_t i = rt->jhead; i != rt->jtail; i = (i + 1) & (rt->jcap - 1)) nj[n++] = rt->jobs[i];
     free(rt->jobs);
@@ -33,7 +34,7 @@ jobj *promise_new(js_rt *rt) {
 static void unhandled_add(js_rt *rt, jobj *p) {
   if (rt->nunhandled == rt->unhcap) {
     rt->unhcap = rt->unhcap ? rt->unhcap * 2 : 16;
-    rt->unhandled = realloc(rt->unhandled, rt->unhcap * sizeof(jsval));
+    rt->unhandled = jm_xrealloc(rt->unhandled, rt->unhcap * sizeof(jsval));
   }
   rt->unhandled[rt->nunhandled++] = V_OBJ(p);
 }
@@ -60,10 +61,15 @@ void promise_settle(js_rt *rt, jobj *p, int rejected, jsval v) {
   if (rejected && !p->u.pr.handled) unhandled_add(rt, p);
 }
 
-/* resolving functions share a record: [promise, already resolved] */
-static jobj *resolving_record(js_rt *rt, jobj *p) {
-  jsval pair[2] = { V_OBJ(p), V_FALSE };
-  return arr_from(rt, pair, 2);
+/* Resolving functions share a record: the promise and "already resolved".
+ * It is an engine-private pair (a jacc: get holds the promise, set the
+ * flag), not an object, and it hangs off each function under a private
+ * symbol, so no script can reach it or change it. */
+static jacc *resolving_record(js_rt *rt, jobj *p) {
+  jacc *rec = gc_new(rt, sizeof(jacc), GT_ACC);
+  rec->get = V_OBJ(p);
+  rec->set = V_FALSE;
+  return rec;
 }
 
 static int resolving_fn(js_rt *rt, int argc, const jsval *argv, void *data, int rejected) {
@@ -71,10 +77,13 @@ static int resolving_fn(js_rt *rt, int argc, const jsval *argv, void *data, int 
   jobj *self = data;
   int i = shape_find(self->sh, &rt->s_priv->h);
   if (i < 0) return 0;
-  jobj *rec = O(self->slots[i]);
-  if (rec->u.arr.v[1] == V_TRUE) return 0;
-  rec->u.arr.v[1] = V_TRUE;
-  jobj *p = O(rec->u.arr.v[0]);
+  jsval rv = self->slots[i];
+  if (!V_ISPTR(rv) || ((gch *)V_PTR(rv))->type != GT_ACC) return 0;
+  jacc *rec = V_PTR(rv);
+  if (rec->set != V_FALSE) return 0;
+  rec->set = V_TRUE;
+  if (!V_ISOBJ(rec->get) || O(rec->get)->cls != JC_PROMISE) return 0;
+  jobj *p = O(rec->get);
   if (rejected) promise_settle(rt, p, 1, A(0));
   else return promise_resolve_fn(rt, p, A(0));
   return 0;
@@ -84,15 +93,15 @@ NATIVE(promise_reject_cb) { (void)this_; (void)ret; return resolving_fn(rt, argc
 
 static void make_resolvers(js_rt *rt, jobj *p, jsval *res, jsval *rej) {
   uint32_t m = TMP_MARK(rt);
-  jobj *rec = resolving_record(rt, p);
-  tmp_push(rt, V_OBJ(rec));
+  jacc *rec = resolving_record(rt, p);
+  tmp_push(rt, V_P(rec));
   jobj *a = native_new(rt, "", 1, promise_resolve_cb, NULL);
   a->u.nat.data = a;
-  obj_add(rt, a, &rt->s_priv->h, V_OBJ(rec), 0);
+  obj_add(rt, a, &rt->s_priv->h, V_P(rec), 0);
   tmp_push(rt, V_OBJ(a));
   jobj *b = native_new(rt, "", 1, promise_reject_cb, NULL);
   b->u.nat.data = b;
-  obj_add(rt, b, &rt->s_priv->h, V_OBJ(rec), 0);
+  obj_add(rt, b, &rt->s_priv->h, V_P(rec), 0);
   TMP_RESET(rt, m);
   *res = V_OBJ(a); *rej = V_OBJ(b);
 }
@@ -110,8 +119,10 @@ int promise_resolve_fn(js_rt *rt, jobj *p, jsval v) {
   return 0;
 }
 
-int promise_then_internal(js_rt *rt, jobj *p, jsval onful, jsval onrej, jobj *cap) {
-  jsval capv = cap ? V_OBJ(cap) : V_UNDEF;
+/* capv: the promise the reaction settles (a Promise of ours), a capability
+ * record for a promise that another constructor made (see new_capability),
+ * or undefined. */
+static int then_cap(js_rt *rt, jobj *p, jsval onful, jsval onrej, jsval capv) {
   if (p->u.pr.state == 2 && !p->u.pr.handled) unhandled_remove(rt, p);
   p->u.pr.handled = 1;
   if (p->u.pr.state == 0) {
@@ -123,6 +134,77 @@ int promise_then_internal(js_rt *rt, jobj *p, jsval onful, jsval onrej, jobj *ca
   }
   int rejected = p->u.pr.state == 2;
   enqueue_job(rt, JOB_REACTION, rejected ? onrej : onful, capv, p->u.pr.value, V_BOOL(rejected));
+  return 0;
+}
+
+int promise_then_internal(js_rt *rt, jobj *p, jsval onful, jsval onrej, jobj *cap) {
+  return then_cap(rt, p, onful, onrej, cap ? V_OBJ(cap) : V_UNDEF);
+}
+
+/* ---- promises of other constructors ----
+ * Promise.resolve.call(C, x), a subclass's then and the like must make
+ * their promise with new C(executor), and settle it through the two
+ * functions C hands to that executor. The record (a jacc: get holds
+ * resolve, set holds reject) hangs off the executor under the private
+ * symbol, like the record of the resolving functions. */
+NATIVE(capability_executor) {
+  (void)this_; (void)ret;
+  jobj *self = data;
+  int i = shape_find(self->sh, &rt->s_priv->h);
+  if (i < 0) return 0;
+  jacc *rec = V_PTR(self->slots[i]);
+  if (rec->get != V_UNDEF || rec->set != V_UNDEF) return THROW_TYPE("Promise executor has already been invoked with non-undefined arguments");
+  rec->get = A(0);
+  rec->set = A(1);
+  return 0;
+}
+
+/* *promise is the new object; *recp its record, to settle it with settle_cap. */
+static int new_capability(js_rt *rt, jsval c, jsval *promise, jacc **recp) {
+  if (!obj_is_ctor(c)) return THROW_TYPE("%s is not a constructor", V_ISOBJ(c) ? "object" : typeof_str(c));
+  uint32_t m = TMP_MARK(rt);
+  jacc *rec = gc_new(rt, sizeof(jacc), GT_ACC);
+  rec->get = rec->set = V_UNDEF;
+  tmp_push(rt, V_P(rec));
+  jobj *ex = native_new(rt, "", 2, capability_executor, NULL);
+  ex->u.nat.data = ex;
+  tmp_push(rt, V_OBJ(ex));
+  obj_add(rt, ex, &rt->s_priv->h, V_P(rec), 0);
+  jsval exv = V_OBJ(ex), pv;
+  if (vm_construct(rt, c, 1, &exv, c, &pv) < 0) { TMP_RESET(rt, m); return -1; }
+  TMP_RESET(rt, m);
+  if (!obj_is_callable(rec->get) || !obj_is_callable(rec->set)) return THROW_TYPE("Promise resolve or reject function is not callable");
+  *promise = pv;
+  *recp = rec;
+  return 0;
+}
+
+/* settles the promise behind capv: resolves it with v, or rejects it */
+static void settle_cap(js_rt *rt, jsval capv, int rejected, jsval v) {
+  if (V_ISOBJ(capv)) {
+    if (rejected) promise_settle(rt, O(capv), 1, v);
+    else promise_resolve_fn(rt, O(capv), v);
+  } else if (V_ISPTR(capv)) {
+    jacc *rec = V_PTR(capv);
+    jsval r;
+    if (vm_call(rt, rejected ? rec->set : rec->get, V_UNDEF, 1, &v, &r) < 0) js_exception(rt);   /* nobody to tell */
+  }
+}
+
+/* the constructor a method called on o makes its result with: o.constructor[Symbol.species], or Promise */
+static int species_ctor(js_rt *rt, jsval o, jsval *out) {
+  jsval c, sp;
+  *out = V_OBJ(rt->promise_ctor);
+  if (get_prop(rt, o, rt->a_constructor, &c) < 0) return -1;
+  if (c == V_UNDEF) return 0;
+  if (!V_ISOBJ(c)) return THROW_TYPE("The constructor property of a promise is not an object");
+  tmp_push(rt, c);
+  int e = get_prop(rt, c, &rt->s_species->h, &sp);
+  tmp_pop(rt, 1);
+  if (e < 0) return -1;
+  if (V_ISNULLISH(sp)) return 0;
+  if (!obj_is_ctor(sp)) return THROW_TYPE("object.constructor[Symbol.species] is not a constructor");
+  *out = sp;
   return 0;
 }
 
@@ -173,17 +255,16 @@ static void run_job(js_rt *rt, job *j) {
       jsval r;
       if (vm_call(rt, h, V_UNDEF, 1, &v, &r) < 0) {
         jsval e = js_exception(rt);
-        if (V_ISOBJ(cap)) promise_settle(rt, O(cap), 1, e);
+        if (V_ISOBJ(cap) || V_ISPTR(cap)) { tmp_push(rt, e); settle_cap(rt, cap, 1, e); tmp_pop(rt, 1); }
         else report(rt, "Uncaught (in promise) ", e);
         return;
       }
-      if (V_ISOBJ(cap)) promise_resolve_fn(rt, O(cap), r);
+      tmp_push(rt, r);
+      settle_cap(rt, cap, 0, r);
+      tmp_pop(rt, 1);
       return;
     }
-    if (V_ISOBJ(cap)) {
-      if (rejected) promise_settle(rt, O(cap), 1, v);
-      else promise_resolve_fn(rt, O(cap), v);
-    }
+    settle_cap(rt, cap, rejected, v);
     return;
   }
   case JOB_THENABLE: {
@@ -256,46 +337,62 @@ NATIVE(promise_ctor) {
 NATIVE(promise_then) {
   if (!V_ISOBJ(this_) || O(this_)->cls != JC_PROMISE) return THROW_TYPE("Promise.prototype.then called on incompatible receiver");
   jobj *p = O(this_);
-  jobj *cap = obj_alloc(rt, JC_PROMISE, obj_proto(p));
-  cap->u.pr.value = V_UNDEF;
+  jsval c;
+  if (species_ctor(rt, this_, &c) < 0) return -1;
   jsval f = obj_is_callable(A(0)) ? A(0) : V_UNDEF, r = obj_is_callable(A(1)) ? A(1) : V_UNDEF;
-  promise_then_internal(rt, p, f, r, cap);
-  *ret = V_OBJ(cap);
+  if (c == V_OBJ(rt->promise_ctor)) {
+    jobj *cap = promise_new(rt);
+    then_cap(rt, p, f, r, V_OBJ(cap));
+    *ret = V_OBJ(cap);
+    return 0;
+  }
+  jsval pv; jacc *rec;
+  tmp_push(rt, c);
+  int e = new_capability(rt, c, &pv, &rec);
+  tmp_pop(rt, 1);
+  if (e < 0) return -1;
+  then_cap(rt, p, f, r, V_P(rec));
+  *ret = pv;
   return 0;
 }
+
+NATIVE(promise_species) { (void)argc; (void)argv; (void)data; (void)rt; *ret = this_; return 0; }
 
 NATIVE(promise_catch) {
   jsval args[2] = { V_UNDEF, A(0) };
   return call_method(rt, this_, rt->a_then, 2, args, ret);
 }
 
-NATIVE(promise_resolve_static) {
-  jobj *p;
-  if (V_ISOBJ(A(0)) && O(A(0))->cls == JC_PROMISE) {
+/* Promise.resolve and Promise.reject, called on any constructor */
+static int resolve_or_reject(js_rt *rt, jsval this_, jsval x, int rejected, jsval *ret) {
+  if (!V_ISOBJ(this_)) return THROW_TYPE("Promise.%s called on non-object", rejected ? "reject" : "resolve");
+  if (!rejected && V_ISOBJ(x) && O(x)->cls == JC_PROMISE) {
     jsval c;
-    if (get_prop(rt, A(0), rt->a_constructor, &c) < 0) return -1;
-    if (c == this_) { *ret = A(0); return 0; }
+    if (get_prop(rt, x, rt->a_constructor, &c) < 0) return -1;
+    if (c == this_) { *ret = x; return 0; }
   }
-  p = promise_new(rt);
-  if (V_ISOBJ(this_) && this_ != V_OBJ(rt->promise_ctor)) {
-    jsval pp;
-    if (get_prop(rt, this_, rt->a_prototype, &pp) == 0 && V_ISOBJ(pp)) obj_set_proto(rt, p, O(pp));
+  if (this_ == V_OBJ(rt->promise_ctor)) {
+    jobj *p = promise_new(rt);
+    tmp_push(rt, V_OBJ(p));
+    if (rejected) promise_settle(rt, p, 1, x);
+    else promise_resolve_fn(rt, p, x);
+    tmp_pop(rt, 1);
+    *ret = V_OBJ(p);
+    return 0;
   }
-  tmp_push(rt, V_OBJ(p));
-  promise_resolve_fn(rt, p, A(0));
-  tmp_pop(rt, 1);
-  *ret = V_OBJ(p);
+  jsval pv, r; jacc *rec;
+  if (new_capability(rt, this_, &pv, &rec) < 0) return -1;
+  uint32_t m = TMP_MARK(rt);
+  tmp_push(rt, pv); tmp_push(rt, V_P(rec));
+  int e = vm_call(rt, rejected ? rec->set : rec->get, V_UNDEF, 1, &x, &r);
+  TMP_RESET(rt, m);
+  if (e < 0) return -1;
+  *ret = pv;
   return 0;
 }
 
-NATIVE(promise_reject_static) {
-  jobj *p = promise_new(rt);
-  tmp_push(rt, V_OBJ(p));
-  promise_settle(rt, p, 1, A(0));
-  tmp_pop(rt, 1);
-  *ret = V_OBJ(p);
-  return 0;
-}
+NATIVE(promise_resolve_static) { (void)argc; (void)data; return resolve_or_reject(rt, this_, A(0), 0, ret); }
+NATIVE(promise_reject_static) { (void)argc; (void)data; return resolve_or_reject(rt, this_, A(0), 1, ret); }
 
 void init_promise(js_rt *rt) {
   jobj *pp = obj_alloc(rt, JC_OBJECT, rt->object_proto);
@@ -309,6 +406,7 @@ void init_promise(js_rt *rt) {
   obj_def(rt, pp, &rt->s_toStringTag->h, V_STR(str_cstr(rt, "Promise")), P_C);
   define_native(rt, c, "resolve", promise_resolve_static, 1);
   define_native(rt, c, "reject", promise_reject_static, 1);
+  obj_def_acc(rt, c, &rt->s_species->h, V_OBJ(native_new(rt, "get [Symbol.species]", 0, promise_species, NULL)), V_UNDEF, P_C);
   define_val(rt, rt->global, "Promise", V_OBJ(c), P_HIDDEN);
 }
 
@@ -323,36 +421,41 @@ static const char prelude[] =
   "  return this.then(function(v) { return C.resolve(f()).then(function() { return v; }); },\n"
   "                   function(e) { return C.resolve(f()).then(function() { throw e; }); });\n"
   "});\n"
-  "def(P, 'all', function(it) {\n"
-  "  var C = this;\n"
-  "  return new C(function(res, rej) {\n"
-  "    var out = [], n = 0, i = 0;\n"
-  "    for (var x of it) { (function(k) { n++; C.resolve(x).then(function(v) { out[k] = v; if (--n === 0) res(out); }, rej); })(i++); }\n"
-  "    if (n === 0) res(out);\n"
+  "var defp = Object.defineProperty, TE = TypeError, AE = AggregateError;\n"
+  "function cap(C) {\n"
+  "  var res, rej;\n"
+  "  var p = new C(function(a, b) {\n"
+  "    if (res !== undefined || rej !== undefined) throw new TE('Promise executor has already been invoked with non-undefined arguments');\n"
+  "    res = a; rej = b;\n"
   "  });\n"
-  "});\n"
-  "def(P, 'allSettled', function(it) {\n"
-  "  var C = this;\n"
-  "  return new C(function(res) {\n"
-  "    var out = [], n = 0, i = 0;\n"
-  "    for (var x of it) { (function(k) { n++; C.resolve(x).then(\n"
-  "      function(v) { out[k] = { status: 'fulfilled', value: v }; if (--n === 0) res(out); },\n"
-  "      function(e) { out[k] = { status: 'rejected', reason: e }; if (--n === 0) res(out); }); })(i++); }\n"
-  "    if (n === 0) res(out);\n"
-  "  });\n"
-  "});\n"
-  "def(P, 'race', function(it) {\n"
-  "  var C = this;\n"
-  "  return new C(function(res, rej) { for (var x of it) C.resolve(x).then(res, rej); });\n"
-  "});\n"
-  "def(P, 'any', function(it) {\n"
-  "  var C = this;\n"
-  "  return new C(function(res, rej) {\n"
-  "    var errs = [], n = 0, i = 0;\n"
-  "    for (var x of it) { (function(k) { n++; C.resolve(x).then(res, function(e) { errs[k] = e; if (--n === 0) rej(new AggregateError(errs, 'All promises were rejected')); }); })(i++); }\n"
-  "    if (n === 0) rej(new AggregateError(errs, 'All promises were rejected'));\n"
-  "  });\n"
-  "});\n"
+  "  if (typeof res !== 'function' || typeof rej !== 'function') throw new TE('Promise resolve or reject function is not callable');\n"
+  "  return { p: p, res: res, rej: rej };\n"
+  "}\n"
+  "function put(list, k, v) { defp(list, k, { value: v, writable: true, enumerable: true, configurable: true }); }\n"
+  "function combine(name, C, it, onEach, onEmpty) {\n"
+  "  if ((typeof C !== 'object' && typeof C !== 'function') || C === null) throw new TE('Promise.' + name + ' called on non-object');\n"
+  "  var c = cap(C);\n"
+  "  try {\n"
+  "    var resolve = C.resolve;\n"
+  "    if (typeof resolve !== 'function') throw new TE('Promise resolve or reject function is not callable');\n"
+  "    var st = { n: 1, list: [] }, i = 0;\n"
+  "    for (var x of it) { put(st.list, i, undefined); st.n++; onEach(c, st, resolve.call(C, x), i++); }\n"
+  "    if (--st.n === 0) onEmpty(c, st);\n"
+  "  } catch (e) { c.rej(e); }\n"
+  "  return c.p;\n"
+  "}\n"
+  "function once(f) { var called = false; return function(v) { if (called) return; called = true; f(v); }; }\n"
+  "def(P, 'all', { all(it) { return combine('all', this, it, function(c, st, p, k) {\n"
+  "  p.then(once(function(v) { put(st.list, k, v); if (--st.n === 0) c.res(st.list); }), c.rej);\n"
+  "}, function(c, st) { c.res(st.list); }); } }.all);\n"
+  "def(P, 'allSettled', { allSettled(it) { return combine('allSettled', this, it, function(c, st, p, k) {\n"
+  "  p.then(once(function(v) { put(st.list, k, { status: 'fulfilled', value: v }); if (--st.n === 0) c.res(st.list); }),\n"
+  "         once(function(e) { put(st.list, k, { status: 'rejected', reason: e }); if (--st.n === 0) c.res(st.list); }));\n"
+  "}, function(c, st) { c.res(st.list); }); } }.allSettled);\n"
+  "def(P, 'race', { race(it) { return combine('race', this, it, function(c, st, p) { p.then(c.res, c.rej); }, function() {}); } }.race);\n"
+  "def(P, 'any', { any(it) { return combine('any', this, it, function(c, st, p, k) {\n"
+  "  p.then(c.res, once(function(e) { put(st.list, k, e); if (--st.n === 0) c.rej(new AE(st.list, 'All promises were rejected')); }));\n"
+  "}, function(c, st) { c.rej(new AE(st.list, 'All promises were rejected')); }); } }.any);\n"
   "var AP = Array.prototype, slice = AP.slice;\n"
   "def(AP, 'toSorted', function(cmp) { return slice.call(this).sort(cmp); });\n"
   "def(AP, 'toReversed', function() { return slice.call(this).reverse(); });\n"

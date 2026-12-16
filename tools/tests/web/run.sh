@@ -1,14 +1,18 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-or-later
 # libweb's native checks, built with the host compiler and the sanitizers.
-#   sh tools/tests/web/run.sh OUTDIR [WPT_PARSING_DIR] [FUZZ_ITERATIONS]
+#   sh tools/tests/web/run.sh OUTDIR [WPT_PARSING_DIR] [FUZZ_ITERATIONS] [TOKENIZER_DIR]
 # OUTDIR: a new directory for the binaries and the generated images.
 # WPT_PARSING_DIR: web-platform-tests' html/syntax/parsing (the html5lib
 #   tree-construction tests); without it that part is skipped. To get it:
 #   git clone --depth 1 --filter=blob:none --sparse https://github.com/web-platform-tests/wpt.git
 #   git -C wpt sparse-checkout set html/syntax/parsing
+# TOKENIZER_DIR: html5lib-tests' tokenizer folder (the tokenizer tests, with the
+#   xmlViolation ones run in XML mode); without it that part is skipped. To get it:
+#   git clone --depth 1 https://github.com/html5lib/html5lib-tests
 set -e
-O=${1:?usage: run.sh OUTDIR [WPT_PARSING_DIR] [FUZZ_ITERATIONS]}
+O=${1:?usage: run.sh OUTDIR [WPT_PARSING_DIR] [FUZZ_ITERATIONS] [TOKENIZER_DIR]}
+TK=$4
 W=$2
 N=${3:-20000}
 CC=${HOSTCC:-cc}
@@ -22,6 +26,7 @@ $CC $F -o "$O/fuzz" $T/fuzz.c $T/stubs.c $WEB -lm
 $CC $F -o "$O/imgfuzz" $T/imgfuzz.c $T/stubs.c $WEB -lm
 $CC $F -o "$O/imgdump" $T/imgdump.c $T/stubs.c $WEB -lm
 if [ -n "$W" ]; then find "$W" -name '*.dat' | sort | xargs "$O/html5lib" | tail -1; fi
+if [ -n "$TK" ]; then $CC $F -w -o "$O/tokenizer" $T/tokenizer.c $T/stubs.c $(echo "$WEB" | sed 's|libweb/html.c||') -lm; python3 -I $T/tokenizer.py "$O/tokenizer" "$TK" | tail -1; fi
 "$O/fuzz" "$N"
 python3 $T/imggen.py "$O/img"
 python3 $T/imgcompare.py "$O/imgdump" "$O"/img/*.png "$O"/img/*.jpg

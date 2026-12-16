@@ -39,6 +39,7 @@ static void shape_index(js_rt *rt, shape *s) {
   }
   memset(s->hidx, 0, sz * sizeof(uint32_t));
   for (uint32_t i = 0; i < s->n; i++) {
+    if (!s->props[i].key) continue;   /* a gap left by a delete */
     uint32_t h = key_hash(s->props[i].key) & s->hmask;
     while (s->hidx[h]) h = (h + 1) & s->hmask;
     s->hidx[h] = i + 1;
@@ -67,12 +68,43 @@ static shape *shape_alloc(js_rt *rt, jobj *proto, uint32_t cap) {
   return s;
 }
 
+/* Some prototype now has a property under an array index that an
+ * assignment must respect (an accessor, a read-only element). From here on
+ * every array takes the careful path when it gains an element. No page that
+ * leaves the prototypes of arrays alone ever gets here. */
+static void proto_idx_on(js_rt *rt) {
+  if (rt->proto_idx) return;
+  rt->proto_idx = 1;
+  for (gch *h = rt->all; h; h = h->next)
+    if (h->type == GT_OBJ && ((jobj *)h)->cls == JC_ARRAY) ((jobj *)h)->of |= OF_ARRSLOW;
+}
+
+static inline int key_is_index(js_rt *rt, jatom k) {
+  if (!k || ATOM_ISSYM(k)) return 0;
+  jstr *s = ATOM_STR(k);
+  if (s->h.flags & SF_IDXCHK) return (s->h.flags & SF_ISIDX) != 0;
+  if (!(s->h.flags & SF_ROPE) && s->len && (s->p[0] < '0' || s->p[0] > '9')) return 0;   /* most names: not a number */
+  uint32_t idx;
+  return str_is_index(rt, s, &idx);
+}
+
+/* o becomes a prototype */
+static void proto_check(js_rt *rt, jobj *o) {
+  if (rt->proto_idx) return;
+  if (o->cls == JC_STRING ? S(o->u.prim.v)->len > 0 : (o->cls == JC_ARRAY || o->cls == JC_ARGUMENTS) && (o->of & OF_FROZENARR) && o->u.arr.dlen) { proto_idx_on(rt); return; }
+  shape *s = o->sh;
+  if (!(s->h.flags & SH_IDX)) return;   /* the usual prototype: no index among its keys */
+  for (uint32_t i = 0; i < s->n; i++) if (key_is_index(rt, s->props[i].key)) { proto_idx_on(rt); return; }
+}
+
+void arr_frozen(js_rt *rt, jobj *o) { if (o->rootsh && o->u.arr.dlen) proto_idx_on(rt); }
+
 shape *shape_root(js_rt *rt, jobj *proto) {
   if (!proto) {
     if (!rt->null_shape) rt->null_shape = shape_alloc(rt, NULL, 0);
     return rt->null_shape;
   }
-  if (!proto->rootsh) proto->rootsh = shape_alloc(rt, proto, 0);
+  if (!proto->rootsh) { proto->rootsh = shape_alloc(rt, proto, 0); proto_check(rt, proto); }
   return proto->rootsh;
 }
 
@@ -84,6 +116,7 @@ static shape *shape_add(js_rt *rt, shape *s, jatom key, uint32_t attrs) {
   t->props[s->n].key = key;
   t->props[s->n].attrs = attrs;
   t->n = s->n + 1;
+  t->h.flags = (s->h.flags & SH_IDX) | (key_is_index(rt, key) ? SH_IDX : 0);
   shape_index(rt, t);
   if (s->ntr == s->trcap) {
     uint32_t nc = s->trcap ? s->trcap * 2 : 2;
@@ -99,7 +132,7 @@ void obj_make_dict(js_rt *rt, jobj *o) {
   if (o->sh->h.flags & SH_DICT) return;
   shape *s = o->sh;
   shape *d = shape_alloc(rt, s->proto, s->n < 8 ? 8 : s->n);
-  d->h.flags = SH_DICT;
+  d->h.flags = SH_DICT | (s->h.flags & SH_IDX);
   if (s->n) memcpy(d->props, s->props, s->n * sizeof(jprop));
   d->n = s->n;
   shape_index(rt, d);
@@ -119,13 +152,15 @@ jobj *obj_with_shape(js_rt *rt, int cls, shape *sh) {
   return o;
 }
 
-jobj *obj_alloc(js_rt *rt, int cls, jobj *proto) { return obj_with_shape(rt, cls, shape_root(rt, proto)); }
+jobj *obj_alloc(js_rt *rt, int cls, jobj *proto) { return obj_with_shape(rt, cls, LIKELY(proto && proto->rootsh) ? proto->rootsh : shape_root(rt, proto)); }
 jobj *obj_new(js_rt *rt) { return obj_with_shape(rt, JC_OBJECT, rt->empty_shape); }
 
 void obj_set_proto(js_rt *rt, jobj *o, jobj *proto) {
   if (o->sh->proto == proto) return;
   obj_make_dict(rt, o);
   o->sh->proto = proto;
+  o->sh->ver++;
+  if (proto) shape_root(rt, proto);   /* marks it as a prototype: its changes must reach the caches */
   rt->ic_epoch++;
 }
 
@@ -139,7 +174,10 @@ void obj_slots_room(js_rt *rt, jobj *o, uint32_t n) {
 
 int obj_add(js_rt *rt, jobj *o, jatom key, jsval v, uint32_t attrs) {
   shape *s = o->sh;
-  if (o->rootsh) rt->ic_epoch++; /* a prototype gained a property: cached lookups through it may be stale */
+  if (o->rootsh) { /* a prototype gained a property: cached lookups through it may be stale */
+    rt->ic_epoch++;
+    if (UNLIKELY(!rt->proto_idx) && key_is_index(rt, key)) proto_idx_on(rt);
+  }
   if (s->h.flags & SH_DICT) {
     if (s->n == s->cap) {
       uint32_t nc = s->cap * 2;
@@ -147,7 +185,9 @@ int obj_add(js_rt *rt, jobj *o, jatom key, jsval v, uint32_t attrs) {
       s->cap = nc;
     }
     s->props[s->n].key = key; s->props[s->n].attrs = attrs;
+    if (key_is_index(rt, key)) s->h.flags |= SH_IDX;
     s->n++;
+    s->ver++;
     if (s->n > LINEAR_MAX) {
       if (!s->hidx || s->n * 2 > s->hmask + 1) shape_index(rt, s);
       else {
@@ -197,17 +237,51 @@ int obj_def_acc(js_rt *rt, jobj *o, jatom key, jsval get, jsval set, uint32_t at
   return obj_def(rt, o, key, V_P(a), (attrs & ~P_W) | P_ACC);
 }
 
+/* Deleting from a dictionary leaves a gap (a NULL key) where the property
+ * was, so the properties after it keep their slots. The gaps are squeezed
+ * out once they are more than half of the table: a delete costs a constant
+ * amount of work on average, whatever the size of the object. */
+static void dict_pack(js_rt *rt, jobj *o) {
+  shape *s = o->sh;
+  uint32_t k = 0;
+  for (uint32_t i = 0; i < s->n; i++) {
+    if (!s->props[i].key) continue;
+    if (k != i) { s->props[k] = s->props[i]; o->slots[k] = o->slots[i]; }
+    k++;
+  }
+  s->n = k;
+  s->ndel = 0;
+  shape_index(rt, s);
+}
+
 int obj_del_own(js_rt *rt, jobj *o, jatom key) {
   int i = shape_find(o->sh, key);
   if (i < 0) return 1;
   if (!(o->sh->props[i].attrs & P_C)) return 0;
-  /* deleting the last property added keeps the object on the shared path */
   obj_make_dict(rt, o);
   shape *s = o->sh;
-  memmove(s->props + i, s->props + i + 1, (s->n - i - 1) * sizeof(jprop));
-  memmove(o->slots + i, o->slots + i + 1, (s->n - i - 1) * sizeof(jsval));
-  s->n--;
-  shape_index(rt, s);
+  if (s->hidx) {
+    /* take the entry out of the index and close the probe run behind it */
+    uint32_t h = key_hash(key) & s->hmask;
+    while (s->hidx[h] != (uint32_t)i + 1) h = (h + 1) & s->hmask;
+    uint32_t hole = h;
+    for (;;) {
+      h = (h + 1) & s->hmask;
+      uint32_t e = s->hidx[h];
+      if (!e) break;
+      uint32_t home = key_hash(s->props[e - 1].key) & s->hmask;
+      /* e may move back to the hole unless its home lies between the hole and h */
+      if (((h - home) & s->hmask) >= ((h - hole) & s->hmask)) { s->hidx[hole] = e; hole = h; }
+    }
+    s->hidx[hole] = 0;
+  }
+  s->props[i].key = NULL; s->props[i].attrs = 0;
+  o->slots[i] = V_UNDEF;
+  s->ndel++;
+  s->ver++;
+  while (s->n && !s->props[s->n - 1].key) { s->n--; s->ndel--; }   /* gaps at the end go at once */
+  if (s->ndel > 8 && s->ndel * 2 > s->n) dict_pack(rt, o);
+  else if (s->n <= LINEAR_MAX && s->hidx) shape_index(rt, s);
   rt->ic_epoch++;
   return 1;
 }
@@ -216,6 +290,7 @@ int obj_del_own(js_rt *rt, jobj *o, jatom key) {
 
 jobj *arr_new(js_rt *rt, uint32_t cap) {
   jobj *a = obj_with_shape(rt, JC_ARRAY, rt->array_shape);
+  if (UNLIKELY(rt->proto_idx)) a->of |= OF_ARRSLOW;
   if (cap > ARR_DENSE_MAX) cap = 0;   /* only a hint: a huge one is not reserved, arr_reserve refuses later */
   if (cap) { a->u.arr.v = jm_alloc(rt, cap * sizeof(jsval)); a->u.arr.cap = cap; }
   return a;
@@ -232,48 +307,73 @@ int arr_reserve(js_rt *rt, jobj *a, uint32_t n) {
 }
 
 int arr_push(js_rt *rt, jobj *a, jsval v) {
+  if (UNLIKELY(a->u.arr.len == UINT32_MAX)) return throw_err(rt, E_RANGE, "Invalid array length");
   if (a->u.arr.dlen == a->u.arr.len) {
     if (a->u.arr.dlen == a->u.arr.cap && arr_reserve(rt, a, a->u.arr.dlen + 1) < 0) return -1;
     a->u.arr.v[a->u.arr.dlen++] = v;
     a->u.arr.len++;
     return 0;
   }
-  return set_index(rt, V_OBJ(a), a->u.arr.len, v);
+  return arr_define_index(rt, a, a->u.arr.len, v);
 }
 
 jobj *arr_from(js_rt *rt, const jsval *v, uint32_t n) {
   jobj *a = arr_new(rt, n);
   if (n) memcpy(a->u.arr.v, v, n * sizeof(jsval));
+  if (n >= 256) native_work(rt, n >> 4);   /* a loop of big copies reaches the interrupt hook in time */
   a->u.arr.len = a->u.arr.dlen = n;
   return a;
 }
 
 uint32_t arr_len(jobj *a) { return a->u.arr.len; }
 
-int arr_set_len(js_rt *rt, jobj *a, uint32_t len) {
-  if (len < a->u.arr.dlen) {
-    if (a->of & OF_SEALARR) return THROW_TYPE("Cannot delete array elements of a sealed array");
-    a->u.arr.dlen = len;
+/* Sets the length. Elements at or past it are deleted from the top down,
+ * and one that cannot be deleted stops the length just above itself.
+ * Returns 1 when the length is now len, 0 when it stopped higher. */
+int arr_set_len_ex(js_rt *rt, jobj *a, uint32_t len) {
+  if (a->of & OF_LENRO) return len == a->u.arr.len;
+  if (len >= a->u.arr.len) {
+    if (len > a->u.arr.len && (a->of & OF_FROZENARR)) return 0;
+    a->u.arr.len = len;
+    return 1;
   }
-  if ((a->of & OF_SPARSE) && len < a->u.arr.len) {
-    /* drop named index properties at or beyond the new length */
+  uint32_t floor = len;   /* the lowest length the undeletable elements allow */
+  if (a->of & OF_SPARSE) {
     shape *s = a->sh;
-    for (int i = (int)s->n - 1; i >= 0; i--) {
+    for (uint32_t i = 0; i < s->n; i++) {
       jatom k = s->props[i].key; uint32_t idx;
-      if (!ATOM_ISSYM(k) && str_is_index(rt, ATOM_STR(k), &idx) && idx >= len) obj_del_own(rt, a, k);
+      if (k && !ATOM_ISSYM(k) && !(s->props[i].attrs & P_C) && str_is_index(rt, ATOM_STR(k), &idx) && idx >= floor) floor = idx + 1;
     }
   }
-  if (len > a->u.arr.len && (a->of & OF_SEALARR)) { /* growing a frozen array's length is refused too */
-    if (a->of & OF_FROZENARR) return THROW_TYPE("Cannot add property, object is not extensible");
+  if ((a->of & OF_SEALARR) && floor < a->u.arr.dlen) {
+    uint32_t top = a->u.arr.dlen;
+    while (top > floor && a->u.arr.v[top - 1] == V_HOLE) top--;
+    floor = top;
   }
-  a->u.arr.len = len;
+  if (a->of & OF_SPARSE) {
+    /* drop named index properties at or beyond the new length */
+    for (uint32_t i = a->sh->n; i-- > 0;) {
+      shape *s = a->sh;
+      if (i >= s->n) continue;   /* a delete may have packed the table */
+      jatom k = s->props[i].key; uint32_t idx;
+      if (k && !ATOM_ISSYM(k) && str_is_index(rt, ATOM_STR(k), &idx) && idx >= floor) obj_del_own(rt, a, k);
+    }
+  }
+  if (floor < a->u.arr.dlen) a->u.arr.dlen = floor;
+  a->u.arr.len = floor;
   /* shrink storage if a lot is unused */
   if (a->u.arr.cap > 64 && a->u.arr.dlen < a->u.arr.cap / 4) {
     uint32_t nc = a->u.arr.dlen < 8 ? 8 : a->u.arr.dlen;
     a->u.arr.v = jm_realloc(rt, a->u.arr.v, a->u.arr.cap * sizeof(jsval), nc * sizeof(jsval));
     a->u.arr.cap = nc;
   }
-  return 0;
+  return floor == len;
+}
+
+int arr_set_len(js_rt *rt, jobj *a, uint32_t len) {
+  if (arr_set_len_ex(rt, a, len)) return 0;
+  if (len > a->u.arr.len) return THROW_TYPE("Cannot add property, object is not extensible");
+  return THROW_TYPE("Cannot delete array elements of a sealed array");
 }
 
 /* ---- keys ---- */
@@ -423,174 +523,276 @@ int get_elem(js_rt *rt, jsval obj, jsval key, jsval *out) {
   return get_prop(rt, obj, a, out);
 }
 
-/* ---- set ---- */
+/* ---- set ----
+ * The functions ending in _ex return 1 when the value was stored, 0 when
+ * the assignment was refused and strict is 0 (sloppy code goes on as if
+ * nothing happened), and -1 with an exception thrown: a refusal in strict
+ * code, or an error from a setter or a conversion. */
 
-static int call_setter(js_rt *rt, jsval acc, jsval recv, jsval v) {
-  jacc *a = V_PTR(acc);
-  if (a->set == V_UNDEF) return THROW_TYPE("Cannot set property which has only a getter");
-  jsval r;
-  return vm_call(rt, a->set, recv, 1, &v, &r);
+enum { RF_READONLY, RF_GETTER, RF_NOEXT, RF_PRIM, RF_ACC };
+
+static int refuse(js_rt *rt, int why, jatom key, jsval recv, int strict) {
+  if (!strict) return 0;
+  char *k = ATOM_ISSYM(key) ? NULL : str_to_utf8(rt, ATOM_STR(key), NULL);
+  switch (why) {
+  case RF_READONLY:
+    if (!k) THROW_TYPE("Cannot assign to read only property");
+    else THROW_TYPE("Cannot assign to read only property '%s' of %s", k, V_ISSTR(recv) || (V_ISOBJ(recv) && O(recv)->cls == JC_STRING) ? "string" : "object");
+    break;
+  case RF_GETTER: THROW_TYPE("Cannot set property %s which has only a getter", k ? k : ""); break;
+  case RF_NOEXT: THROW_TYPE("Cannot add property %s, object is not extensible", k ? k : ""); break;
+  case RF_PRIM: THROW_TYPE("Cannot create property '%s' on %s", k ? k : "", typeof_str(recv)); break;
+  default: THROW_TYPE("Cannot redefine accessor through assignment");
+  }
+  free(k);
+  return -1;
 }
 
-static int throw_readonly(js_rt *rt, jatom key) {
-  if (ATOM_ISSYM(key)) return THROW_TYPE("Cannot assign to read only property");
-  char *k = str_to_utf8(rt, ATOM_STR(key), NULL);
-  int r = THROW_TYPE("Cannot assign to read only property '%s' of object", k ? k : "");
-  free(k);
+static int call_setter(js_rt *rt, jsval acc, jsval recv, jsval v, jatom key, int strict) {
+  jacc *a = V_PTR(acc);
+  if (a->set == V_UNDEF) return refuse(rt, RF_GETTER, key, recv, strict);
+  jsval r;
+  return vm_call(rt, a->set, recv, 1, &v, &r) < 0 ? -1 : 1;
+}
+
+/* The own property of o under key, as a script sees it (array elements, the
+ * characters and the length of a String object, then named properties).
+ * Returns 1 when there is one: *attrs has P_ACC for an accessor, whose pair
+ * is then *val. */
+static int own_lookup(js_rt *rt, jobj *o, jatom key, jsval *val, uint32_t *attrs) {
+  if (UNLIKELY(is_arraylike(o) || o->cls == JC_STRING) && !ATOM_ISSYM(key)) {
+    uint32_t idx;
+    if (key == rt->a_length) {
+      if (o->cls == JC_ARRAY) { *val = V_NUM(o->u.arr.len); *attrs = (o->of & (OF_FROZENARR | OF_LENRO)) ? 0 : P_W; return 1; }
+      if (o->cls == JC_STRING) { *val = V_NUM(S(o->u.prim.v)->len); *attrs = 0; return 1; }
+    } else if (str_is_index(rt, ATOM_STR(key), &idx)) {
+      if (o->cls == JC_STRING) {
+        if (idx < S(o->u.prim.v)->len) { *val = V_UNDEF; *attrs = P_E; return 1; }
+      } else if (idx < o->u.arr.dlen && o->u.arr.v[idx] != V_HOLE) {
+        *val = o->u.arr.v[idx];
+        *attrs = (o->of & OF_FROZENARR) ? P_E : (o->of & OF_SEALARR) ? (P_E | P_W) : P_DEFAULT;
+        return 1;
+      }
+    }
+  }
+  int i = shape_find(o->sh, key);
+  if (i < 0) return 0;
+  *val = o->slots[i];
+  *attrs = o->sh->props[i].attrs;
+  return 1;
+}
+
+/* array.length = v */
+static int arr_assign_len(js_rt *rt, jobj *o, jsval v, int strict) {
+  double d;
+  if (to_number(rt, v, &d) < 0) return -1;
+  uint32_t n;
+  if (!d_u32(d, &n)) return THROW_RANGE("Invalid array length");
+  if (o->of & (OF_FROZENARR | OF_LENRO)) return refuse(rt, RF_READONLY, rt->a_length, V_OBJ(o), strict);
+  int r = arr_set_len_ex(rt, o, n);
+  if (r == 0 && strict) return THROW_TYPE("Cannot delete array elements of a sealed array");
   return r;
 }
 
-int set_index(js_rt *rt, jsval objv, uint32_t i, jsval v);
-
-static int set_prop_recv(js_rt *rt, jsval objv, jatom key, jsval v, jsval recv) {
-  jobj *o;
-  if (LIKELY(V_ISOBJ(objv))) o = O(objv);
-  else {
-    if (V_ISNULLISH(objv)) {
-      char *k = ATOM_ISSYM(key) ? NULL : str_to_utf8(rt, ATOM_STR(key), NULL);
-      int r = THROW_TYPE("Cannot set properties of %s (setting '%s')", objv == V_NULL ? "null" : "undefined", k ? k : "");
-      free(k);
-      return r;
+/* Element i of array o, stored as its own property (the receiver is o).
+ * define: the element is created whatever the prototypes hold at that index
+ * (array literals, results of built-ins); else a setter or a read-only
+ * property found there decides, as for any assignment. */
+static int arr_store(js_rt *rt, jobj *o, uint32_t i, jsval v, int strict, int define) {
+  if (UNLIKELY(o->of & OF_ARRMASK)) {
+    if (i < o->u.arr.dlen && o->u.arr.v[i] != V_HOLE) {
+      if (o->of & OF_FROZENARR) return refuse(rt, RF_READONLY, atom_index(rt, i), V_OBJ(o), strict);
+      o->u.arr.v[i] = v;
+      return 1;
     }
-    o = proto_of_prim(rt, objv);
+    /* no such element yet */
+    if (o->of & OF_SEALARR) goto named;
+    if ((o->of & OF_LENRO) && i >= o->u.arr.len) return refuse(rt, RF_NOEXT, atom_index(rt, i), V_OBJ(o), strict);
+    if (rt->proto_idx && !define) {
+      jatom k = atom_index(rt, i);
+      if ((o->of & OF_SPARSE) && shape_find(o->sh, k) >= 0) goto named;
+      jsval pv; uint32_t at;
+      for (jobj *p = o->sh->proto; p; p = p->sh->proto) {
+        if (!own_lookup(rt, p, k, &pv, &at)) continue;
+        if (at & P_ACC) return call_setter(rt, pv, V_OBJ(o), v, k, strict);
+        if (!(at & P_W)) return refuse(rt, RF_READONLY, k, V_OBJ(p), strict);
+        break;
+      }
+    }
+  } else if (i < o->u.arr.dlen) {
+    o->u.arr.v[i] = v;
+    return 1;
   }
-  jobj *start = o;
+  if (i < o->u.arr.dlen + SPARSE_GAP && (!(o->of & OF_SPARSE) || i < o->u.arr.dlen + 1) && (o->of & OF_EXT)) {
+    /* a sparse array may hold this index as a named property (an accessor, or one with attributes) */
+    if ((o->of & OF_SPARSE) && shape_find(o->sh, atom_index(rt, i)) >= 0) goto named;
+    if (i >= o->u.arr.cap && arr_reserve(rt, o, i + 1) < 0) return -1;
+    for (uint32_t k = o->u.arr.dlen; k < i; k++) o->u.arr.v[k] = V_HOLE;
+    o->u.arr.v[i] = v;
+    if (o->u.arr.dlen < i + 1) o->u.arr.dlen = i + 1;
+    if (o->u.arr.len < i + 1) o->u.arr.len = i + 1;
+    /* absorb named index properties that now fall inside the dense part */
+    if (o->of & OF_SPARSE) {
+      for (;;) {
+        uint32_t n = o->u.arr.dlen;
+        jatom k = atom_index(rt, n);
+        int s = shape_find(o->sh, k);
+        if (s < 0 || (o->sh->props[s].attrs & (P_ACC | P_DEFAULT)) != P_DEFAULT) break;
+        if (n >= o->u.arr.cap && arr_reserve(rt, o, n + 1) < 0) return -1;
+        o->u.arr.v[n] = o->slots[s];
+        o->u.arr.dlen++;
+        obj_del_own(rt, o, k);
+      }
+    }
+    return 1;
+  }
+named:;
+  jatom k = atom_index(rt, i);
+  int s = (o->of & OF_SPARSE) ? shape_find(o->sh, k) : -1;
+  if (s >= 0) {
+    if (o->sh->props[s].attrs & P_ACC) return call_setter(rt, o->slots[s], V_OBJ(o), v, k, strict);
+    if (!(o->sh->props[s].attrs & P_W)) return refuse(rt, RF_READONLY, k, V_OBJ(o), strict);
+    o->slots[s] = v;
+    return 1;
+  }
+  if (!(o->of & OF_EXT)) return refuse(rt, RF_NOEXT, k, V_OBJ(o), strict);
+  o->of |= OF_SPARSE;
+  obj_add(rt, o, k, v, P_DEFAULT);
+  if (o->u.arr.len <= i && i != UINT32_MAX) o->u.arr.len = i + 1;   /* 4294967295 is a name, not an index */
+  return 1;
+}
+
+int arr_define_index(js_rt *rt, jobj *a, uint32_t i, jsval v) { return arr_store(rt, a, i, v, 1, 1) < 0 ? -1 : 0; }
+
+/* The full assignment, as the standard writes it: the first object on the
+ * chain from o that has the property decides (a setter runs, a read-only
+ * one refuses), then the value becomes an own property of the receiver. */
+static int set_slow(js_rt *rt, jobj *o, jatom key, jsval v, jsval recv, int strict) {
+  jsval pv; uint32_t at;
+  for (jobj *p = o; p; p = p->sh->proto) {
+    if (!own_lookup(rt, p, key, &pv, &at)) continue;
+    if (at & P_ACC) return call_setter(rt, pv, recv, v, key, strict);
+    if (!(at & P_W)) return refuse(rt, RF_READONLY, key, V_OBJ(p), strict);
+    break;
+  }
+  if (!V_ISOBJ(recv)) return refuse(rt, RF_PRIM, key, recv, strict);
+  jobj *r = O(recv);
+  uint32_t idx = 0;
+  int is_idx = !ATOM_ISSYM(key) && str_is_index(rt, ATOM_STR(key), &idx);
+  if (own_lookup(rt, r, key, &pv, &at)) {
+    if (at & P_ACC) return refuse(rt, RF_ACC, key, recv, strict);
+    if (!(at & P_W)) return refuse(rt, RF_READONLY, key, recv, strict);
+    if (is_arraylike(r)) {
+      if (is_idx && idx < r->u.arr.dlen && r->u.arr.v[idx] != V_HOLE) { r->u.arr.v[idx] = v; return 1; }
+      if (key == rt->a_length && r->cls == JC_ARRAY) return arr_assign_len(rt, r, v, strict);
+    }
+    r->slots[shape_find(r->sh, key)] = v;
+    return 1;
+  }
+  if (!(r->of & OF_EXT)) return refuse(rt, RF_NOEXT, key, recv, strict);
+  if (is_idx && r->cls == JC_ARRAY) return arr_store(rt, r, idx, v, strict, 1);
+  obj_add(rt, r, key, v, P_DEFAULT);
+  return 1;
+}
+
+/* an assignment whose base is a primitive value */
+static int set_on_prim(js_rt *rt, jsval objv, jatom key, jsval v, jsval recv, int strict) {
+  if (V_ISNULLISH(objv)) {
+    char *k = ATOM_ISSYM(key) ? NULL : str_to_utf8(rt, ATOM_STR(key), NULL);
+    int r = THROW_TYPE("Cannot set properties of %s (setting '%s')", objv == V_NULL ? "null" : "undefined", k ? k : "");
+    free(k);
+    return r;
+  }
+  if (V_ISSTR(objv) && !ATOM_ISSYM(key)) {
+    uint32_t idx;
+    if (key == rt->a_length || (str_is_index(rt, ATOM_STR(key), &idx) && idx < S(objv)->len)) return refuse(rt, RF_READONLY, key, objv, strict);
+  }
+  return set_slow(rt, proto_of_prim(rt, objv), key, v, recv, strict);
+}
+
+/* from_index: set_index_ex found no element to write and sends the index
+ * here as a named key. It must not be sent back there (a String object with
+ * an index past its length would go round for ever). */
+static int set_named(js_rt *rt, jsval objv, jatom key, jsval v, jsval recv, int from_index, int strict) {
+  if (UNLIKELY(!V_ISOBJ(objv))) return set_on_prim(rt, objv, key, v, recv, strict);
+  jobj *o = O(objv);
+  if (UNLIKELY(recv != objv)) return set_slow(rt, o, key, v, recv, strict);
   if (UNLIKELY(is_arraylike(o) || o->cls == JC_STRING)) {
     uint32_t idx;
-    if (!ATOM_ISSYM(key) && str_is_index(rt, ATOM_STR(key), &idx)) return set_index(rt, objv, idx, v);
-    if (key == rt->a_length && o->cls == JC_ARRAY && V_ISOBJ(recv) && O(recv) == o) {
-      double d;
-      if (to_number(rt, v, &d) < 0) return -1;
-      uint32_t n;
-      if (!d_u32(d, &n)) return THROW_RANGE("Invalid array length");
-      if (o->of & OF_FROZENARR) return throw_readonly(rt, key);
-      return arr_set_len(rt, o, n);
+    if (!from_index && !ATOM_ISSYM(key) && str_is_index(rt, ATOM_STR(key), &idx)) return set_index_ex(rt, objv, idx, v, strict);
+    if (key == rt->a_length) {
+      /* the length of a String object is not a slot: it cannot be assigned */
+      if (o->cls == JC_STRING) return refuse(rt, RF_READONLY, key, recv, strict);
+      if (o->cls == JC_ARRAY) return arr_assign_len(rt, o, v, strict);
     }
   }
   /* own property */
   int i = shape_find(o->sh, key);
-  if (i >= 0 && o == start && V_ISOBJ(recv) && O(recv) == o) {
+  if (i >= 0) {
     uint32_t at = o->sh->props[i].attrs;
-    if (LIKELY((at & (P_W | P_ACC)) == P_W)) { o->slots[i] = v; return 0; }
-    if (at & P_ACC) return call_setter(rt, o->slots[i], recv, v);
-    return throw_readonly(rt, key);
+    if (LIKELY((at & (P_W | P_ACC)) == P_W)) { o->slots[i] = v; return 1; }
+    if (at & P_ACC) return call_setter(rt, o->slots[i], recv, v, key, strict);
+    return refuse(rt, RF_READONLY, key, recv, strict);
   }
   /* walk the prototype chain for setters and read-only properties */
-  for (jobj *p = (i >= 0 ? o : o->sh->proto); p; p = p->sh->proto) {
-    int k = p == o ? i : shape_find(p->sh, key);
-    if (k >= 0) {
-      uint32_t at = p->sh->props[k].attrs;
-      if (at & P_ACC) return call_setter(rt, p->slots[k], recv, v);
-      if (!(at & P_W)) return throw_readonly(rt, key);
-      break;
+  for (jobj *p = o->sh->proto; p; p = p->sh->proto) {
+    jsval pv; uint32_t at;
+    if (UNLIKELY(is_arraylike(p) || p->cls == JC_STRING)) {
+      if (!own_lookup(rt, p, key, &pv, &at)) continue;
+    } else {
+      int k = shape_find(p->sh, key);
+      if (k < 0) continue;
+      pv = p->slots[k]; at = p->sh->props[k].attrs;
     }
+    if (at & P_ACC) return call_setter(rt, pv, recv, v, key, strict);
+    if (!(at & P_W)) return refuse(rt, RF_READONLY, key, V_OBJ(p), strict);
+    break;
   }
-  if (!V_ISOBJ(recv)) return 0; /* assigning to a primitive's property does nothing */
-  jobj *r = O(recv);
-  int k = shape_find(r->sh, key);
-  if (k >= 0) {
-    if (r->sh->props[k].attrs & P_ACC) return THROW_TYPE("Cannot redefine accessor through assignment");
-    if (!(r->sh->props[k].attrs & P_W)) return throw_readonly(rt, key);
-    r->slots[k] = v;
-    return 0;
-  }
-  if (!(r->of & OF_EXT)) {
-    char *ks = ATOM_ISSYM(key) ? NULL : str_to_utf8(rt, ATOM_STR(key), NULL);
-    int e = THROW_TYPE("Cannot add property %s, object is not extensible", ks ? ks : "");
-    free(ks);
-    return e;
-  }
-  return obj_add(rt, r, key, v, P_DEFAULT);
+  if (!(o->of & OF_EXT)) return refuse(rt, RF_NOEXT, key, recv, strict);
+  obj_add(rt, o, key, v, P_DEFAULT);
+  return 1;
 }
 
-int set_prop(js_rt *rt, jsval obj, jatom key, jsval v) { return set_prop_recv(rt, obj, key, v, obj); }
+int set_prop_ex(js_rt *rt, jsval obj, jatom key, jsval v, jsval recv, int strict) { return set_named(rt, obj, key, v, recv, 0, strict); }
 
-int set_prop_with_receiver(js_rt *rt, jsval obj, jatom key, jsval v, jsval recv) { return set_prop_recv(rt, obj, key, v, recv); }
+int set_prop(js_rt *rt, jsval obj, jatom key, jsval v) { return set_named(rt, obj, key, v, obj, 0, 1) < 0 ? -1 : 0; }
+
+int set_prop_with_receiver(js_rt *rt, jsval obj, jatom key, jsval v, jsval recv) { return set_named(rt, obj, key, v, recv, 0, 1) < 0 ? -1 : 0; }
+
+int set_index_ex(js_rt *rt, jsval objv, uint32_t i, jsval v, int strict) {
+  if (LIKELY(V_ISOBJ(objv))) {
+    jobj *o = O(objv);
+    if (LIKELY(o->cls == JC_ARRAY)) return arr_store(rt, o, i, v, strict, 0);
+    if (o->cls == JC_ARGUMENTS) {
+      if (i < o->u.arr.dlen) {
+        if (o->u.arr.v[i] != V_HOLE) {
+          if (o->of & OF_FROZENARR) return refuse(rt, RF_READONLY, atom_index(rt, i), objv, strict);
+          o->u.arr.v[i] = v;
+          return 1;
+        }
+        if ((o->of & OF_EXT) && !rt->proto_idx) { o->u.arr.v[i] = v; return 1; }   /* a deleted argument comes back */
+      }
+    } else if (o->cls == JC_STRING) {
+      if (i < S(o->u.prim.v)->len) return refuse(rt, RF_READONLY, atom_index(rt, i), objv, strict);
+    }
+  }
+  /* the ordinary property path, without the index check that would lead back here */
+  return set_named(rt, objv, atom_index(rt, i), v, objv, 1, strict);
+}
 
 int set_index(js_rt *rt, jsval objv, uint32_t i, jsval v) {
   if (LIKELY(V_ISOBJ(objv))) {
     jobj *o = O(objv);
-    if (LIKELY(o->cls == JC_ARRAY && !(o->of & (OF_FROZENARR | OF_SEALARR)))) {
-      if (i < o->u.arr.dlen) {
-        /* a hole might be backed by a setter on the prototype chain; ignore that rare case */
-        o->u.arr.v[i] = v;
-        return 0;
-      }
-      if (i < o->u.arr.dlen + SPARSE_GAP && (!(o->of & OF_SPARSE) || i < o->u.arr.dlen + 1) && (o->of & OF_EXT)) {
-        if (i >= o->u.arr.cap && arr_reserve(rt, o, i + 1) < 0) return -1;
-        for (uint32_t k = o->u.arr.dlen; k < i; k++) o->u.arr.v[k] = V_HOLE;
-        o->u.arr.v[i] = v;
-        o->u.arr.dlen = i + 1;
-        if (o->u.arr.len < i + 1) o->u.arr.len = i + 1;
-        /* absorb named index properties that now fall inside the dense part */
-        if (o->of & OF_SPARSE) {
-          for (;;) {
-            uint32_t n = o->u.arr.dlen;
-            jatom k = atom_index(rt, n);
-            int s = shape_find(o->sh, k);
-            if (s < 0 || (o->sh->props[s].attrs & P_ACC)) break;
-            if (n >= o->u.arr.cap && arr_reserve(rt, o, n + 1) < 0) return -1;
-            o->u.arr.v[n] = o->slots[s];
-            o->u.arr.dlen++;
-            obj_del_own(rt, o, k);
-          }
-        }
-        return 0;
-      }
-      if (!(o->of & OF_EXT)) return THROW_TYPE("Cannot add property %u, object is not extensible", i);
-      o->of |= OF_SPARSE;
-      goto generic;
-    }
-    if (o->cls == JC_ARRAY || o->cls == JC_ARGUMENTS) {
-      if (o->of & OF_FROZENARR) return THROW_TYPE("Cannot assign to read only property '%u' of object", i);
-      if (i < o->u.arr.dlen && (o->u.arr.v[i] != V_HOLE || !(o->of & OF_SEALARR))) { o->u.arr.v[i] = v; return 0; }
-      if (o->of & OF_SEALARR) return THROW_TYPE("Cannot add property %u, object is not extensible", i);
-      if (o->cls == JC_ARGUMENTS) {
-        if (i < o->u.arr.dlen) { o->u.arr.v[i] = v; return 0; }
-      }
-    }
-    if (o->cls == JC_STRING) {
-      jstr *s = S(o->u.prim.v);
-      if (i < s->len) return THROW_TYPE("Cannot assign to read only property '%u' of string", i);
-    }
-  } else if (V_ISNULLISH(objv)) {
-    return THROW_TYPE("Cannot set properties of %s (setting '%u')", objv == V_NULL ? "null" : "undefined", i);
-  } else if (V_ISSTR(objv)) {
-    return 0;
+    if (LIKELY(o->cls == JC_ARRAY && i < o->u.arr.dlen && !(o->of & OF_ARRMASK))) { o->u.arr.v[i] = v; return 0; }
   }
-generic:;
-  /* generic: named property with the index as key */
-  jatom k = atom_index(rt, i);
-  if (V_ISOBJ(objv)) {
-    jobj *o = O(objv);
-    if (o->cls == JC_ARRAY && (o->of & OF_SPARSE)) {
-      int s = shape_find(o->sh, k);
-      if (s >= 0) {
-        if (o->sh->props[s].attrs & P_ACC) return call_setter(rt, o->slots[s], objv, v);
-        if (!(o->sh->props[s].attrs & P_W)) return throw_readonly(rt, k);
-        o->slots[s] = v;
-      } else {
-        obj_add(rt, o, k, v, P_DEFAULT);
-      }
-      if (o->u.arr.len <= i) o->u.arr.len = i + 1;
-      return 0;
-    }
-    if (is_arraylike(o)) {
-      /* ordinary property path for arguments objects beyond their length */
-      int s = shape_find(o->sh, k);
-      if (s >= 0) { o->slots[s] = v; return 0; }
-      return obj_add(rt, o, k, v, P_DEFAULT);
-    }
-  }
-  /* avoid the index check in set_prop_recv: go through the generic path for non-array objects */
-  return set_prop_recv(rt, objv, k, v, objv);
+  return set_index_ex(rt, objv, i, v, 1) < 0 ? -1 : 0;
 }
 
-int set_elem(js_rt *rt, jsval obj, jsval key, jsval v) {
+int set_elem_ex(js_rt *rt, jsval obj, jsval key, jsval v, int strict) {
   if (V_ISNUM(key)) {
     double d = v_num(key);
     uint32_t u;
-    if (d_u32(d, &u) && u != 0xffffffffu) return set_index(rt, obj, u, v);
+    if (d_u32(d, &u) && u != 0xffffffffu) return set_index_ex(rt, obj, u, v, strict);
   }
   if (V_ISNULLISH(obj)) {
     jstr *ks = V_ISSYM(key) ? NULL : to_string(rt, key);
@@ -602,9 +804,11 @@ int set_elem(js_rt *rt, jsval obj, jsval key, jsval v) {
   jatom a; uint32_t idx;
   int r = to_key(rt, key, &a, &idx);
   if (r < 0) return -1;
-  if (r == 1) return set_index(rt, obj, idx, v);
-  return set_prop(rt, obj, a, v);
+  if (r == 1) return set_index_ex(rt, obj, idx, v, strict);
+  return set_named(rt, obj, a, v, obj, 0, strict);
 }
+
+int set_elem(js_rt *rt, jsval obj, jsval key, jsval v) { return set_elem_ex(rt, obj, key, v, 1) < 0 ? -1 : 0; }
 
 /* ---- define (own, no setters) ---- */
 
@@ -626,8 +830,8 @@ int def_elem(js_rt *rt, jobj *o, jsval key, jsval v, uint32_t attrs) {
   if (r < 0) return -1;
   if (r == 1) {
     if (o->cls == JC_ARRAY && attrs == P_DEFAULT) {
-      if (idx < o->u.arr.dlen) { o->u.arr.v[idx] = v; return 0; }
-      return set_index(rt, V_OBJ(o), idx, v);
+      if (idx < o->u.arr.dlen && !(o->of & OF_ARRMASK)) { o->u.arr.v[idx] = v; return 0; }
+      return arr_define_index(rt, o, idx, v);
     }
     a = atom_index(rt, idx);
     if (o->cls == JC_ARRAY) arr_spill(rt, o, idx);
@@ -669,32 +873,43 @@ int has_elem(js_rt *rt, jobj *o, jsval key) {
   return has_prop(rt, o, a);
 }
 
-int del_elem(js_rt *rt, jsval objv, jsval key, int *res) {
+/* *res: 1 when the property is gone. One that cannot be deleted throws in
+ * strict code and gives *res 0 otherwise. */
+int del_elem_ex(js_rt *rt, jsval objv, jsval key, int *res, int strict) {
   if (!V_ISOBJ(objv)) {
     if (V_ISNULLISH(objv)) return THROW_TYPE("Cannot convert undefined or null to object");
     *res = 1;
+    if (V_ISSTR(objv)) {
+      jatom a; uint32_t idx;
+      int r = to_key(rt, key, &a, &idx);
+      if (r < 0) return -1;
+      if (r == 1 ? idx < S(objv)->len : a == rt->a_length) {
+        *res = 0;
+        if (strict) return r == 1 ? THROW_TYPE("Cannot delete property '%u' of string", idx) : THROW_TYPE("Cannot delete property 'length' of string");
+      }
+    }
     return 0;
   }
   jobj *o = O(objv);
   jatom a; uint32_t idx;
   int r = to_key(rt, key, &a, &idx);
   if (r < 0) return -1;
+  *res = 0;
   if (r == 1) {
     if (is_arraylike(o) && idx < o->u.arr.dlen) {
-      if (o->of & OF_SEALARR) return THROW_TYPE("Cannot delete property '%u'", idx);
-      if (idx == o->u.arr.dlen - 1 && o->cls == JC_ARRAY && o->u.arr.dlen == o->u.arr.len) {
-        o->u.arr.v[idx] = V_HOLE;
-      } else o->u.arr.v[idx] = V_HOLE;
+      if (o->u.arr.v[idx] == V_HOLE) { *res = 1; return 0; }
+      if (o->of & OF_SEALARR) return strict ? THROW_TYPE("Cannot delete property '%u'", idx) : 0;
+      o->u.arr.v[idx] = V_HOLE;
       *res = 1;
       return 0;
     }
-    if (o->cls == JC_STRING && idx < S(o->u.prim.v)->len) { *res = 0; return THROW_TYPE("Cannot delete property '%u' of string", idx); }
+    if (o->cls == JC_STRING && idx < S(o->u.prim.v)->len) return strict ? THROW_TYPE("Cannot delete property '%u' of string", idx) : 0;
     a = atom_index(rt, idx);
   } else if (a == rt->a_length && (o->cls == JC_ARRAY || o->cls == JC_STRING)) {
-    return THROW_TYPE("Cannot delete property 'length'");
+    return strict ? THROW_TYPE("Cannot delete property 'length'") : 0;
   }
   *res = obj_del_own(rt, o, a);
-  if (!*res) {
+  if (!*res && strict) {
     char *k = ATOM_ISSYM(a) ? NULL : str_to_utf8(rt, ATOM_STR(a), NULL);
     int e = THROW_TYPE("Cannot delete property '%s'", k ? k : "");
     free(k);
@@ -702,6 +917,8 @@ int del_elem(js_rt *rt, jsval objv, jsval key, int *res) {
   }
   return 0;
 }
+
+int del_elem(js_rt *rt, jsval objv, jsval key, int *res) { return del_elem_ex(rt, objv, key, res, 1); }
 
 /* ---- own property listing ---- */
 
@@ -719,13 +936,14 @@ int get_own_keys(js_rt *rt, jobj *o, int flags, jobj **out) {
     uint32_t *idx = NULL;
     if (is_arraylike(o)) {
       for (uint32_t i = 0; i < o->u.arr.dlen; i++) if (o->u.arr.v[i] != V_HOLE) {
-        if (nidx == cap) { cap = cap ? cap * 2 : 16; idx = realloc(idx, cap * sizeof(uint32_t)); }
+        if (nidx == cap) { cap = cap ? cap * 2 : 16; idx = jm_xrealloc(idx, cap * sizeof(uint32_t)); }
         idx[nidx++] = i;
       }
+      native_work(rt, o->u.arr.dlen >> 4);
     } else if (o->cls == JC_STRING) {
       uint32_t n = S(o->u.prim.v)->len;
       for (uint32_t i = 0; i < n; i++) {
-        if (nidx == cap) { cap = cap ? cap * 2 : 16; idx = realloc(idx, cap * sizeof(uint32_t)); }
+        if (nidx == cap) { cap = cap ? cap * 2 : 16; idx = jm_xrealloc(idx, cap * sizeof(uint32_t)); }
         idx[nidx++] = i;
       }
     }
@@ -733,22 +951,28 @@ int get_own_keys(js_rt *rt, jobj *o, int flags, jobj **out) {
     shape *s = o->sh;
     for (uint32_t i = 0; i < s->n; i++) {
       jatom k = s->props[i].key; uint32_t ix;
-      if (ATOM_ISSYM(k)) continue;
+      if ((i & 1023) == 1023 && native_poll_n(rt, 4096) < 0) { free(idx); tmp_pop(rt, 1); return -1; }
+      if (!k || ATOM_ISSYM(k)) continue;
       if ((flags & 4) && !(s->props[i].attrs & P_E)) continue;
       if (str_is_index(rt, ATOM_STR(k), &ix)) {
-        if (nidx == cap) { cap = cap ? cap * 2 : 16; idx = realloc(idx, cap * sizeof(uint32_t)); }
+        if (nidx == cap) { cap = cap ? cap * 2 : 16; idx = jm_xrealloc(idx, cap * sizeof(uint32_t)); }
         idx[nidx++] = ix;
       }
     }
     if (nidx > dense) qsort(idx, nidx, sizeof(uint32_t), idx_cmp);
-    arr_reserve(rt, res, nidx + s->n);
-    for (uint32_t i = 0; i < nidx; i++) arr_push(rt, res, V_STR(atom_index(rt, idx[i])));
+    /* a name per index: the long part of listing a big array, and the one a host can stop */
+    if (arr_reserve(rt, res, nidx + s->n) < 0) { free(idx); tmp_pop(rt, 1); return -1; }
+    for (uint32_t i = 0; i < nidx; i++) {
+      if (native_poll_n(rt, 8) < 0) { free(idx); tmp_pop(rt, 1); return -1; }
+      arr_push(rt, res, V_STR(atom_index(rt, idx[i])));
+    }
     free(idx);
     if (o->cls == JC_ARRAY && !(flags & 4)) arr_push(rt, res, V_STR(rt->a_length));
     if (o->cls == JC_STRING && !(flags & 4)) arr_push(rt, res, V_STR(rt->a_length));
     for (uint32_t i = 0; i < s->n; i++) {
       jatom k = s->props[i].key; uint32_t ix;
-      if (ATOM_ISSYM(k)) continue;
+      if ((i & 1023) == 1023 && native_poll_n(rt, 4096) < 0) { tmp_pop(rt, 1); return -1; }
+      if (!k || ATOM_ISSYM(k)) continue;
       if ((flags & 4) && !(s->props[i].attrs & P_E)) continue;
       if (str_is_index(rt, ATOM_STR(k), &ix)) continue;
       arr_push(rt, res, V_STR(k));
@@ -758,7 +982,9 @@ int get_own_keys(js_rt *rt, jobj *o, int flags, jobj **out) {
     shape *s = o->sh;
     for (uint32_t i = 0; i < s->n; i++) {
       jatom k = s->props[i].key;
-      if (!ATOM_ISSYM(k)) continue;
+      if ((i & 1023) == 1023 && native_poll_n(rt, 2048) < 0) { tmp_pop(rt, 1); return -1; }
+      if (!k || !ATOM_ISSYM(k)) continue;
+      if (k->flags & SYF_PRIVATE) continue;   /* never shown to a script */
       if ((flags & 4) && !(s->props[i].attrs & P_E)) continue;
       arr_push(rt, res, V_SYM(k));
     }
@@ -787,7 +1013,7 @@ int get_own_prop(js_rt *rt, jobj *o, jsval key, jsval *val, uint32_t *attrs, int
     }
     a = atom_index(rt, idx);
   } else if (a == rt->a_length) {
-    if (o->cls == JC_ARRAY) { *val = V_NUM(o->u.arr.len); *attrs = (o->of & OF_FROZENARR) ? 0 : P_W; *found = 1; return 0; }
+    if (o->cls == JC_ARRAY) { *val = V_NUM(o->u.arr.len); *attrs = (o->of & (OF_FROZENARR | OF_LENRO)) ? 0 : P_W; *found = 1; return 0; }
     if (o->cls == JC_STRING) { *val = V_NUM(S(o->u.prim.v)->len); *attrs = 0; *found = 1; return 0; }
   }
   int i = shape_find(o->sh, a);
@@ -850,9 +1076,9 @@ int obj_is_callable(jsval v) {
 int obj_is_ctor(jsval v) {
   if (!V_ISOBJ(v)) return 0;
   jobj *o = O(v);
+  if (o->cls == JC_BOUND) o = O(o->u.bound.callee);   /* bind flattened the chain: callee is never bound */
   if (o->cls == JC_FUNCTION) return !(o->u.fn.fb->flags & (FB_ARROW | FB_METHOD | FB_NOCTOR | FB_GEN | FB_ASYNC));
   if (o->cls == JC_NATIVE) return (o->of & OF_CTOR) != 0;
-  if (o->cls == JC_BOUND) return obj_is_ctor(o->u.bound.target);
   return 0;
 }
 
@@ -866,5 +1092,6 @@ jobj *obj_create_from_ctor(js_rt *rt, jsval newtarget, jobj *fallback, int cls) 
     if (V_ISOBJ(p)) proto = O(p);
   }
   jobj *o = obj_alloc(rt, cls, proto);
+  if (cls == JC_ARRAY && rt->proto_idx) o->of |= OF_ARRSLOW;
   return o;
 }

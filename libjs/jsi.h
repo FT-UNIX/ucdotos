@@ -87,6 +87,9 @@ typedef struct jstr {
 } jstr;
 typedef struct jrope { jstr s; jstr *l, *r; } jrope;
 
+/* A private symbol (h.flags) is a key only the engine can name: class
+ * #names and the engine's own state. No listing of an object's keys shows it. */
+#define SYF_PRIVATE 1
 typedef struct jsym { gch h; jstr *desc; uint8_t registered; } jsym;
 typedef gch *jatom; /* an interned jstr, or a jsym */
 #define ATOM_ISSYM(a) ((a)->type == GT_SYM)
@@ -107,6 +110,8 @@ typedef struct shape {
   gch h;          /* h.flags: 1 = dictionary (owned by one object, changes in place) */
   struct jobj *proto;
   uint32_t n, cap;
+  uint32_t ndel;   /* dictionary: gaps (NULL keys) that deletes left among the n entries */
+  uint32_t ver;    /* dictionary: counts the changes to its set of keys and to its prototype */
   jprop *props;    /* slot i holds props[i] */
   uint32_t *hidx;  /* open-addressing index into props (n > 8), hmask+1 entries */
   uint32_t hmask;
@@ -114,6 +119,7 @@ typedef struct shape {
   uint32_t ntr, trcap;
 } shape;
 #define SH_DICT 1
+#define SH_IDX 2    /* a key of the shape is (or was) an array index: see proto_check */
 
 typedef struct jacc { gch h; jsval get, set; } jacc;
 
@@ -129,11 +135,27 @@ enum {
 #define OF_CTOR 4     /* native: can be called with new */
 #define OF_FROZENARR 8 /* array elements are read-only (frozen) */
 #define OF_SEALARR 16  /* array elements cannot be added or deleted */
+#define OF_ARRSLOW 32  /* array: a new element needs the full checks (not extensible, or prototypes hold index properties) */
+#define OF_LENRO 64    /* array: length is read-only (it cannot be assigned, and nothing is added at or past it) */
+#define OF_ARRMASK (OF_FROZENARR | OF_SEALARR | OF_ARRSLOW | OF_LENRO)   /* any of these: no shortcut when storing an element */
 
 struct funcbc;
 struct env;
 struct jmap;
 struct gen;
+/* The bound arguments of a bound function. A bound function of a bound
+ * function does not copy its target's arguments: next points to the nearest
+ * bargs up the chain that has some (it belongs to an object the chain keeps
+ * alive). total counts the whole chain's arguments (it stops just above
+ * MAX_CALL_ARGS) and depth the bound functions in the chain, this one
+ * included. A call then walks only the parts that hold arguments, never
+ * more steps than it copies values. */
+typedef struct bargs {
+  struct bargs *next;
+  uint32_t n, total, depth;
+  jsval v[];
+} bargs;
+
 typedef struct jobj {
   gch h;
   uint8_t cls, of;
@@ -146,14 +168,17 @@ typedef struct jobj {
     struct { jsval *v; uint32_t len, cap, dlen; } arr; /* arrays, arguments; len is JS length, dlen dense part */
     struct { struct funcbc *fb; struct env *env; jsval home, thisv, newtarget; } fn;
     struct { js_native f; void *data; int nargs; } nat;
-    struct { jsval target, thisv; jsval *args; int nargs; } bound;
+    /* target is the function bind was called on (instanceof follows it);
+     * callee and thisv are what a call runs in the end, the chain already
+     * flattened; ba holds the arguments (see bargs) */
+    struct { jsval target, callee, thisv; struct bargs *ba; } bound;
     struct { jsval v; } prim;       /* Boolean, Number, String, Symbol wrappers, Date */
     struct { jsval src, flags; void *prog; } re;
     struct jmap *map;
     struct { int state; jsval value; struct preact *reacts; int handled; } pr;
     struct gen *gen;
     struct { const js_class *c; void *p; } host;
-    struct { jsval obj; uint32_t i; int kind; } it; /* iterators: array, map, set, string */
+    struct { jsval obj; uint32_t i; int kind; uint32_t epoch; uint64_t seq; } it; /* iterators: array, map, set, string (epoch, seq: map and set) */
     struct { jsval *keys; uint32_t n, i; jsval obj; } forin;
     struct { jsval re, str; int global, unicode, done; } rit;
   } u;
@@ -164,6 +189,9 @@ typedef struct env { gch h; struct env *parent; uint32_t n; jsval v[]; } env;
 
 /* compiled function */
 typedef struct ic { shape *sh; uint32_t slot; shape *hsh; struct jobj *holder; uint32_t epoch; } ic;
+/* A site index is 16 bits in the bytecode. A function with more sites than
+ * that gives the rest this index, whose entry is never filled (no caching). */
+#define IC_NONE 0xffffu
 #define FB_ARROW 1
 #define FB_STRICT 2
 #define FB_GEN 4
@@ -201,6 +229,7 @@ typedef struct gen {
   jsval promise;        /* async functions: the result promise; async generators: unused */
   jsval resolve, reject;
   int kind;             /* 0 generator, 1 async function, 2 async generator */
+  int strictx;          /* FR_STRICTX of the suspended frame */
   int in_delegate, delegate_mode, awaiting, yield_await;
   jsval retval;
   struct agreq { int mode; jsval v; jsval promise; } *q; uint32_t nq, qcap; /* async generator requests */
@@ -208,12 +237,18 @@ typedef struct gen {
 enum { GS_START, GS_SUSPENDED, GS_RUNNING, GS_DONE, GS_AWAIT_RETURN };
 
 /* map/set storage: insertion ordered entries with a hash index. Deleted
- * entries keep their place (marked) so iterators stay valid. */
+ * entries keep their place (marked) until the table is packed. Every entry
+ * has a serial number, rising along the table; packing keeps them and moves
+ * the entries, so an iterator finds its place again by serial (epoch counts
+ * the packings, to tell when a remembered index is stale). */
 typedef struct jmap {
   jsval *k, *v; uint8_t *dead;
-  uint32_t n, cap, live;
+  uint64_t *seq; uint64_t nseq;
+  uint32_t n, cap, live, epoch;
   uint32_t *idx; uint32_t imask;
 } jmap;
+/* an iteration's position: every entry with a serial below seq was visited */
+typedef struct mapcur { uint64_t seq; uint32_t i, epoch; } mapcur;
 
 /* promise reactions */
 typedef struct preact { struct preact *next; jsval onful, onrej, cap; int kind; } preact;
@@ -235,6 +270,7 @@ typedef struct frame {
 #define FR_CONSTRUCT 1
 #define FR_ENTRY 2   /* return to C after this frame */
 #define FR_GEN 4     /* generator or async activation: suspend saves into g */
+#define FR_STRICTX 8 /* a class in sloppy code is running: strict code until it ends (OP_STRICTX) */
 
 typedef struct handler { uint32_t frame; const uint8_t *pc; jsval *sp; struct env *env; int kind; } handler;
 
@@ -243,6 +279,7 @@ typedef struct job { int kind; jsval a, b, c, d; } job;
 #define STACK_SIZE (256 * 1024)
 #define MAX_FRAMES 10000
 #define MAX_NATIVE_DEPTH 160
+#define MAX_CALL_ARGS 1000000   /* arguments apply and Reflect.apply pass; more is a RangeError */
 
 /* ---- atoms known to the engine ---- */
 #define ATOM_LIST(X) \
@@ -253,7 +290,7 @@ typedef struct job { int kind; jsval a, b, c, d; } job;
   X(undefined) X(null_, "null") X(true_, "true") X(false_, "false") X(object) X(function) X(number) X(string) X(boolean) X(symbol) \
   X(NaN) X(Infinity) X(empty, "") X(toJSON) X(cause) X(raw) X(eval) X(join) X(errors) X(default_, "default") \
   X(anonymous) X(__proto__) X(size) X(add) X(has) X(delete_, "delete") X(clear) X(status) X(reason) X(fulfilled) X(rejected) \
-  X(bigint) X(this_, "this") X(new_target, "new.target") X(home, "<home>")
+  X(bigint) X(this_, "this") X(new_target, "new.target") X(home, "<home>") X(evalvars, "<eval vars>")
 
 #define AX1(n) jatom a_##n;
 #define AX2(n, s) jatom a_##n;
@@ -261,6 +298,10 @@ typedef struct job { int kind; jsval a, b, c, d; } job;
 #define AX(...) AXSEL(__VA_ARGS__, AX2, AX1)(__VA_ARGS__)
 
 typedef struct root { jsval *slot; } root;
+/* The receiver and arguments of a native function called from C. The
+ * records live on the C stack, linked through the runtime, and are marked
+ * as roots: the caller's array may be the only thing holding the values. */
+typedef struct argroot { const jsval *argv; int argc; jsval thisv, extra; struct argroot *prev; } argroot;
 
 struct js_rt {
   /* heap */
@@ -269,7 +310,9 @@ struct js_rt {
   size_t heap_limit;        /* 0, or the size js_set_heap_limit asked to watch */
   int over_limit;           /* the last collection left more than heap_limit alive */
   size_t charge;            /* work done by native calls, in VM steps, not yet taken from the slice */
-  uint32_t pollc;           /* native_poll's counter */
+  size_t work;              /* small amounts of such work, not yet added to charge (native_work) */
+  int32_t pollc;            /* native_poll's countdown: work units left until the interrupt hook is asked again */
+  uint64_t script_calls;    /* calls made from C into functions: a native loop sees by it that script code may have run */
   void (*gc_hook)(void *); void *gc_hook_ctx;   /* js_set_gc_hook */
   void *freel[65];          /* small-block free lists, by size / 8 */
   char *bump, *bump_end;
@@ -297,6 +340,7 @@ struct js_rt {
   shape *empty_shape;       /* proto Object.prototype, no properties */
   shape *array_shape, *func_shape, *func_shape_proto, *arrow_shape, *err_shape, *null_shape, *args_shape;
   uint32_t ic_epoch;
+  int proto_idx;            /* some prototype has a property under an array index: see proto_idx_on */
   /* VM */
   jsval *stack, *stack_end;
   jsval *sp;               /* top of the used stack outside any running frame */
@@ -307,10 +351,12 @@ struct js_rt {
   char *exc_text;
   int exc_line; jstr *exc_file;
   jsval new_target;        /* for natives called with new */
+  struct jobj *joining[MAX_NATIVE_DEPTH + 1]; int njoining;   /* arrays whose join is running (cycles print as empty) */
   /* roots */
   root *roots; uint32_t nroots, rootcap;
   uint32_t *rhash, rhcap;   /* open addressing, slot -> index + 1 (0: empty), so js_unroot is O(1) */
   jsval *tmp; uint32_t ntmp, tmpcap;   /* temporary roots (stack discipline) */
+  argroot *argroots;
   /* jobs */
   job *jobs; uint32_t jhead, jtail, jcap;
   /* misc */
@@ -328,10 +374,23 @@ struct js_rt {
 void *jm_alloc(js_rt *rt, size_t n);
 void jm_free(js_rt *rt, void *p, size_t n);
 void *jm_realloc(js_rt *rt, void *p, size_t old, size_t n);
+void jm_adopt(js_rt *rt, size_t n);   /* a block of n > 512 bytes that malloc gave now belongs to the heap (jm_free frees it) */
+/* plain malloc, calloc and realloc that end the program when memory runs out, like jm_alloc */
+void jm_oom(void) __attribute__((noreturn));   /* the one way allocation failure ends: abort */
+void *jm_xmalloc(size_t n);
+void *jm_xcalloc(size_t n, size_t size);
+void *jm_xrealloc(void *p, size_t n);
 void *gc_new(js_rt *rt, size_t n, int type);
 void gc_mark(js_rt *rt, gch *h);
 void gc_markv(js_rt *rt, jsval v);
 void gc_collect(js_rt *rt);
+/* -DJS_GC_STRESS (debug builds): collect very often to expose missing roots.
+ * JS_GC_STRESS_BYTES is how much may be allocated between two collections:
+ * 16 KiB unless given, and with 0 every safe point that follows an
+ * allocation collects. */
+#if defined(JS_GC_STRESS) && !defined(JS_GC_STRESS_BYTES)
+#define JS_GC_STRESS_BYTES (16 * 1024)
+#endif
 static inline void gc_maybe(js_rt *rt) { if (UNLIKELY(rt->since_gc > rt->gc_threshold)) gc_collect(rt); }
 
 /* Limits for a 32-bit address space (the same as V8's on 32-bit machines
@@ -342,9 +401,34 @@ static inline void gc_maybe(js_rt *rt) { if (UNLIKELY(rt->since_gc > rt->gc_thre
 
 /* A native loop that can run long calls this each time round: about every
  * 65,536 calls it asks the host's interrupt hook, and returns -1 (with the
- * "interrupted" exception thrown) when the host wants the script stopped. */
+ * "interrupted" exception thrown) when the host wants the script stopped.
+ * native_poll_n is for a round that costs more than a few instructions: n
+ * is its weight in cheap steps (for a copy, the units moved / 16). Steps
+ * that script code takes inside a callback count too (vm.c). */
+#define POLL_EVERY 65536
 int native_poll_slow(js_rt *rt);
-static inline int native_poll(js_rt *rt) { return UNLIKELY(!(++rt->pollc & 0xFFFF)) ? native_poll_slow(rt) : 0; }
+static inline int native_poll_n(js_rt *rt, uint32_t n) {
+  if (UNLIKELY(n > POLL_EVERY)) n = POLL_EVERY;
+  return UNLIKELY((rt->pollc -= (int32_t)n) <= 0) ? native_poll_slow(rt) : 0;
+}
+static inline int native_poll(js_rt *rt) { return UNLIKELY(--rt->pollc <= 0) ? native_poll_slow(rt) : 0; }
+#define POLL_CALL 16   /* the weight of one call into a script function */
+/* Work that cannot stop half way (a copy, a search, flattening a rope)
+ * counts itself here, in units of about 64 characters moved or 16 looked
+ * at. Small amounts gather in rt->work; each time they add up to something,
+ * they shorten the running slice and bring the next poll closer, so a loop
+ * of such calls reaches the interrupt hook as soon as a loop of cheap steps
+ * would. */
+static inline void native_work(js_rt *rt, size_t units) {
+  rt->work += units;
+  if (UNLIKELY(rt->work >= 1024)) {
+    rt->charge += rt->work;
+    if (rt->pollc > 0) rt->pollc -= (int32_t)(rt->work > POLL_EVERY ? POLL_EVERY : rt->work);
+    rt->work = 0;
+  }
+}
+/* inside a loop over characters: true (with the exception thrown) when the host stops the script */
+#define POLL_CHARS(rt, i) (UNLIKELY(((i) & 0xffff) == 0xffff) && native_poll_n(rt, 4096) < 0)
 void tmp_push(js_rt *rt, jsval v);
 static inline void tmp_pop(js_rt *rt, uint32_t n) { rt->ntmp -= n; }
 #define TMP_MARK(rt) ((rt)->ntmp)
@@ -367,6 +451,7 @@ char *str_to_utf8(js_rt *rt, jstr *s, size_t *len);  /* malloc'd */
 int str_is_index(js_rt *rt, jstr *s, uint32_t *idx);
 jstr *str_char(js_rt *rt, uint16_t c);
 int str_eq_ascii(js_rt *rt, jstr *s, const char *a);
+/* the position, -1 when there is none, -2 (with the exception thrown) when the host stopped a long search */
 int64_t str_index_of(js_rt *rt, jstr *s, jstr *pat, uint32_t from);
 int64_t str_last_index_of(js_rt *rt, jstr *s, jstr *pat, int64_t from);
 jatom atom_str(js_rt *rt, jstr *s);
@@ -388,7 +473,9 @@ void sb_ascii(sb *b, const char *s);
 void sb_mem(sb *b, const char *s, size_t n);
 void sb_u16(sb *b, const uint16_t *p, uint32_t n);
 void sb_str(js_rt *rt, sb *b, jstr *s);
-jstr *sb_done(js_rt *rt, sb *b);   /* frees the buffer */
+jstr *sb_done(js_rt *rt, sb *b);   /* frees the buffer; NULL, with a RangeError thrown, when the text grew past the longest string */
+jstr *sb_take(js_rt *rt, sb *b);   /* never fails: for the engine's own messages, cut at the longest string */
+int sb_finish(js_rt *rt, sb *b, jsval *out);   /* the same, as the last step of a native: 0 with *out set, or -1 */
 
 /* ---- numbers (dtoa.c) ---- */
 int dtoa_shortest(double d, char *digits, int *exp10); /* digits of |d|, returns count; value = 0.d1d2.. * 10^exp10 */
@@ -417,6 +504,14 @@ int obj_def_acc(js_rt *rt, jobj *o, jatom key, jsval get, jsval set, uint32_t at
 void obj_make_dict(js_rt *rt, jobj *o);
 void obj_slots_room(js_rt *rt, jobj *o, uint32_t n);
 int set_prop_with_receiver(js_rt *rt, jsval obj, jatom key, jsval v, jsval recv);
+/* 1 stored, 0 refused (sloppy code), -1 thrown: see obj.c */
+int set_prop_ex(js_rt *rt, jsval obj, jatom key, jsval v, jsval recv, int strict);
+int set_index_ex(js_rt *rt, jsval obj, uint32_t i, jsval v, int strict);
+int set_elem_ex(js_rt *rt, jsval obj, jsval key, jsval v, int strict);
+int del_elem_ex(js_rt *rt, jsval obj, jsval key, int *res, int strict);
+int arr_define_index(js_rt *rt, jobj *a, uint32_t i, jsval v);   /* own element, whatever the prototypes hold */
+int arr_set_len_ex(js_rt *rt, jobj *a, uint32_t len);            /* 1 done, 0 stopped at an element that cannot be deleted */
+void arr_frozen(js_rt *rt, jobj *o);                             /* o's elements were made read-only */
 int obj_del_own(js_rt *rt, jobj *o, jatom key);
 int obj_find_own(jobj *o, jatom key);
 /* full operations (may run JS) */
@@ -428,7 +523,7 @@ int set_index(js_rt *rt, jsval obj, uint32_t i, jsval v);
 int get_elem(js_rt *rt, jsval obj, jsval key, jsval *out);
 int set_elem(js_rt *rt, jsval obj, jsval key, jsval v);
 int del_elem(js_rt *rt, jsval obj, jsval key, int *res);
-int has_prop(js_rt *rt, jobj *o, jatom key);   /* 1, 0, -1 */
+int has_prop(js_rt *rt, jobj *o, jatom key);   /* 1 or 0: it runs no script code and cannot fail */
 int has_elem(js_rt *rt, jobj *o, jsval key);
 int has_own(js_rt *rt, jobj *o, jatom key);
 int def_elem(js_rt *rt, jobj *o, jsval key, jsval v, uint32_t attrs);
@@ -485,6 +580,9 @@ void error_set_stack(js_rt *rt, jobj *e);
 /* ---- compiler (compile.c) ---- */
 funcbc *js_compile(js_rt *rt, const char *src, size_t len, const char *file, int flags, char *err, size_t errsz, int *errline);
 funcbc *js_compile_function(js_rt *rt, jstr *params, jstr *body, int kind, char *err, size_t errsz);
+funcbc *js_compile_eval(js_rt *rt, const char *src, size_t len, struct jobj *rec, char *err, size_t errsz, int *errline);
+int is_eval_fn(jsval v);   /* b_global.c: the built-in eval function */
+int throw_not_entry(js_rt *rt, jsval v);   /* b_map.c: always -1 */
 
 /* ---- VM (vm.c) ---- */
 int vm_call(js_rt *rt, jsval fn, jsval thisv, int argc, const jsval *argv, jsval *ret);
@@ -497,6 +595,7 @@ jstr *build_stack(js_rt *rt);
 int vm_func_line(funcbc *fb, uint32_t pc);
 void vm_mark(js_rt *rt);
 int call_method(js_rt *rt, jsval obj, jatom name, int argc, const jsval *argv, jsval *ret);
+int list_from_arraylike(js_rt *rt, jsval a, jobj **out);   /* b_object.c */
 jsval func_name(js_rt *rt, jobj *f);
 
 /* ---- iteration helpers (b_iter.c) ---- */
@@ -521,7 +620,7 @@ int agen_request(js_rt *rt, jsval genv, int mode, jsval v, jsval *ret);
 /* ---- regexp (re.c) ---- */
 void *re_compile(js_rt *rt, jstr *src, jstr *flags, char *err, size_t errsz);
 void re_free(void *prog);
-int re_exec(void *prog, const uint16_t *s, uint32_t len, uint32_t start, int32_t *caps); /* 1 match, 0 none, -1 too deep */
+int re_exec(js_rt *rt, void *prog, const uint16_t *s, uint32_t len, uint32_t start, int32_t *caps); /* 1 match, 0 none, -1 too deep, -2 stopped by the interrupt hook (thrown) */
 int re_ncaps(void *prog);
 const char *re_group_name(void *prog, int i);
 int re_flag(void *prog, char f);
@@ -563,6 +662,8 @@ void js_print(js_rt *rt, int level, const char *s, size_t n);
 int format_values(js_rt *rt, int argc, const jsval *argv, jstr **out);
 jstr *func_to_string(js_rt *rt, jobj *f);
 double date_now(void);
+jstr *date_iso_text(js_rt *rt, jobj *d);    /* NULL for an invalid date */
+jstr *regexp_text(js_rt *rt, jobj *re);
 
 #define A(i) ((i) < argc ? argv[(i)] : V_UNDEF)
 #define NATIVE(name) static int name(js_rt *rt, jsval this_, int argc, const jsval *argv, jsval *ret, void *data)
@@ -589,7 +690,8 @@ double date_now(void);
   X(YIELD) X(YIELDSTAR) X(AWAIT) X(GENSTART) \
   X(TEMPLATE) X(REGEXP) X(OBJREST) X(DEBUGGER) X(SETNAME) X(ADDLOC) X(INCLOC) X(LTLOCJF) X(ASYNCITERRESULT) X(NEWSYM) X(GETLOC2) X(PUTLOCK) X(DECLOC) \
   X(JLT) X(JLE) X(JGT) X(JGE) X(JNLT) X(JNLE) X(JNGT) X(JNGE) X(JSEQ) X(JSNE) X(JEQ) X(JNE) \
-  X(GETLOCF) X(GETLOCF2) X(GETTHISF) X(JCMPLK) X(JCMPLL) X(ADDLOCL) X(GETELEMLL)
+  X(GETLOCF) X(GETLOCF2) X(GETTHISF) X(JCMPLK) X(JCMPLL) X(ADDLOCL) X(GETELEMLL) X(EVAL) X(ITERCLOSEX) \
+  X(EVGET) X(EVSET) X(EVDEL) X(EVDEFVAR) X(EVDEFFUNC) X(DELNAME) X(STRICTX) X(ITERCLOSEA)
 
 enum {
 #define OPX(n) OP_##n,

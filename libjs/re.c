@@ -42,10 +42,17 @@ typedef struct {
   int err; char *errbuf; size_t errsz;
   int total_groups;
   char **names;
+  int depth;            /* nested groups being parsed */
 } rparse;
 
+/* Groups nest by C recursion (three functions a level), so the depth is
+ * bounded; the whole program is bounded too, because quantifiers copy
+ * their operand. */
+#define RE_MAX_DEPTH 200
+#define RE_MAX_CODE 2000000
+
 static void fput(frag *f, int32_t v) {
-  if (f->n == f->cap) { f->cap = f->cap ? f->cap * 2 : 16; f->c = realloc(f->c, f->cap * sizeof(int32_t)); }
+  if (f->n == f->cap) { f->cap = f->cap ? f->cap * 2 : 16; f->c = jm_xrealloc(f->c, (size_t)f->cap * sizeof(int32_t)); }
   f->c[f->n++] = v;
 }
 static void fcat(frag *a, const frag *b) { for (int i = 0; i < b->n; i++) fput(a, b->c[i]); }
@@ -60,12 +67,12 @@ static int peek(rparse *p) { return p->i < p->n ? p->s[p->i] : -1; }
 
 static int add_class(rparse *p, rclass *c) {
   reprog *r = p->p;
-  r->cls = realloc(r->cls, (r->ncls + 1) * sizeof(rclass));
+  r->cls = jm_xrealloc(r->cls, ((size_t)r->ncls + 1) * sizeof(rclass));
   r->cls[r->ncls] = *c;
   return r->ncls++;
 }
 static void cls_add(rclass *c, uint32_t lo, uint32_t hi) {
-  if (c->n == c->cap) { c->cap = c->cap ? c->cap * 2 : 8; c->r = realloc(c->r, c->cap * sizeof(rrange)); }
+  if (c->n == c->cap) { c->cap = c->cap ? c->cap * 2 : 8; c->r = jm_xrealloc(c->r, (size_t)c->cap * sizeof(rrange)); }
   c->r[c->n].lo = lo; c->r[c->n].hi = hi; c->n++;
 }
 /* built-in classes as ranges; negated ones as the complement */
@@ -372,7 +379,8 @@ static int emit_quant(rparse *p, frag *out, frag *atom, int mn, int mx, int lazy
   if (hi >= lo) { fput(&body, R_RESET); fput(&body, 2 * lo); fput(&body, 2 * hi + 2); }
   fcat(&body, atom);
   int nullable = nullable_frag(atom);
-  if ((long)body.n * (mn + (mx < 0 ? 1 : mx - mn)) > 200000) { ffree(&body); return rerr(p, "regular expression too large"); }
+  /* 64 bits: body.n can be 200,000 and the count 100,000, and long is 32 bits on wasm32 */
+  if ((int64_t)body.n * ((int64_t)mn + (mx < 0 ? 1 : mx - mn)) > 200000) { ffree(&body); return rerr(p, "regular expression too large"); }
   for (int i = 0; i < mn; i++) fcat(out, &body);
   if (mx < 0) {
     /* L: SPLIT body, end ; body ; JMP L */
@@ -391,6 +399,7 @@ static int emit_quant(rparse *p, frag *out, frag *atom, int mn, int mx, int lazy
     out->c[at + 1] = lazy ? end - at : 3;
     out->c[at + 2] = lazy ? 3 : end - at;
   } else {
+    int from = out->n;   /* only the copies made here need patching */
     for (int i = mn; i < mx; i++) {
       int at = out->n;
       fput(out, R_SPLIT); fput(out, 0); fput(out, 0);
@@ -400,7 +409,7 @@ static int emit_quant(rparse *p, frag *out, frag *atom, int mn, int mx, int lazy
       out->c[at + 2] = -1; /* patched below */
     }
     int end = out->n;
-    for (int i = 0; i < end; ) {
+    for (int i = from; i < end; ) {
       if (out->c[i] == R_SPLIT && out->c[i + 2] == -1) {
         out->c[i + 2] = end - i;
         if (lazy) { int t = out->c[i + 1]; out->c[i + 1] = out->c[i + 2]; out->c[i + 2] = t; }
@@ -438,23 +447,39 @@ static int parse_seq(rparse *p, frag *out) {
       if (emit_quant(p, out, &atom, mn, mx, lazy) < 0) { ffree(&atom); return -1; }
     } else fcat(out, &atom);
     ffree(&atom);
+    if (out->n > RE_MAX_CODE) return rerr(p, "regular expression too large");
   }
   return 0;
 }
 
+static int parse_alt2(rparse *p, frag *out);
 static int parse_alt(rparse *p, frag *out) {
+  if (p->depth >= RE_MAX_DEPTH) return rerr(p, "groups nested too deeply");
+  p->depth++;
+  int r = parse_alt2(p, out);
+  p->depth--;
+  return r;
+}
+
+static int parse_alt2(rparse *p, frag *out) {
   frag first = {0};
   if (parse_seq(p, &first) < 0) { ffree(&first); return -1; }
   if (peek(p) != '|') { fcat(out, &first); ffree(&first); return 0; }
-  /* a|b|c: SPLIT a, rest ; a ; JMP end ; rest... */
-  frag alts[256]; int na = 0;
+  /* a|b|c: SPLIT a, rest ; a ; JMP end ; rest...
+   * The list is on the heap: this function recurses once per nested group. */
+  frag *alts = malloc(256 * sizeof(frag)); int na = 0;
+  if (!alts) { ffree(&first); return rerr(p, "out of memory"); }
   alts[na++] = first;
   while (peek(p) == '|') {
     p->i++;
-    if (na >= 256) { for (int i = 0; i < na; i++) ffree(&alts[i]); return rerr(p, "too many alternatives"); }
+    if (na >= 256) { for (int i = 0; i < na; i++) ffree(&alts[i]); free(alts); return rerr(p, "too many alternatives"); }
     frag a = {0};
-    if (parse_seq(p, &a) < 0) { ffree(&a); for (int i = 0; i < na; i++) ffree(&alts[i]); return -1; }
+    if (parse_seq(p, &a) < 0) { ffree(&a); for (int i = 0; i < na; i++) ffree(&alts[i]); free(alts); return -1; }
     alts[na++] = a;
+    /* each alternative is bounded; so is their sum (256 of them would be gigabytes) */
+    int64_t sum = 0;
+    for (int i = 0; i < na; i++) sum += alts[i].n;
+    if (sum > RE_MAX_CODE) { for (int i = 0; i < na; i++) ffree(&alts[i]); free(alts); return rerr(p, "regular expression too large"); }
   }
   int total = 0;
   for (int i = 0; i < na; i++) total += alts[i].n + (i < na - 1 ? 5 : 0);
@@ -470,14 +495,15 @@ static int parse_alt(rparse *p, frag *out) {
     } else fcat(out, &alts[i]);
     ffree(&alts[i]);
   }
+  free(alts);
   return 0;
 }
 
 /* count groups and collect names before parsing */
 static void prescan(rparse *p) {
-  int groups = 1, in_class = 0;
+  int groups = 1, in_class = 0, cap = 8;
   p->names = NULL;
-  char **names = calloc(1, sizeof(char *));
+  char **names = jm_xcalloc(cap, sizeof(char *));
   for (uint32_t i = 0; i < p->n; i++) {
     uint16_t c = p->s[i];
     if (c == '\\') { i++; continue; }
@@ -488,8 +514,8 @@ static void prescan(rparse *p) {
       if (i + 2 < p->n && p->s[i + 2] == '<' && i + 3 < p->n && p->s[i + 3] != '=' && p->s[i + 3] != '!') {
         uint32_t st = i + 3, e = st;
         while (e < p->n && p->s[e] != '>') e++;
-        names = realloc(names, (groups + 1) * sizeof(char *));
-        char *nm = malloc(e - st + 1);
+        if (groups + 1 > cap) { cap *= 2; names = jm_xrealloc(names, (size_t)cap * sizeof(char *)); }
+        char *nm = jm_xmalloc((size_t)(e - st) + 1);
         for (uint32_t k = st; k < e; k++) nm[k - st] = p->s[k] < 128 ? (char)p->s[k] : '?';
         nm[e - st] = 0;
         names[groups] = nm;
@@ -497,7 +523,7 @@ static void prescan(rparse *p) {
       }
       continue;
     }
-    names = realloc(names, (groups + 1) * sizeof(char *));
+    if (groups + 1 > cap) { cap *= 2; names = jm_xrealloc(names, (size_t)cap * sizeof(char *)); }
     names[groups] = NULL;
     groups++;
   }
@@ -519,7 +545,7 @@ void re_free(void *prog) {
 void *re_compile(js_rt *rt, jstr *src, jstr *flags, char *err, size_t errsz) {
   src = str_flat(rt, src);
   flags = str_flat(rt, flags);
-  reprog *r = calloc(1, sizeof(reprog));
+  reprog *r = jm_xcalloc(1, sizeof(reprog));
   for (uint32_t i = 0; i < flags->len; i++) {
     int *f = NULL;
     switch (flags->p[i]) {
@@ -534,7 +560,7 @@ void *re_compile(js_rt *rt, jstr *src, jstr *flags, char *err, size_t errsz) {
     if (!f || (*f && flags->p[i] != 'd')) { snprintf(err, errsz, "Invalid regular expression flags"); free(r); return NULL; }
     *f = 1;
   }
-  rparse p = { src->p, src->len, 0, r, 1, 0, err, errsz, 0, NULL };
+  rparse p = { src->p, src->len, 0, r, 1, 0, err, errsz, 0, NULL, 0 };
   prescan(&p);
   frag f = {0};
   fput(&f, R_SAVE); fput(&f, 0);
@@ -574,6 +600,8 @@ typedef struct {
   int32_t *regs;   /* loop marks */
   bt *stk; uint32_t nstk, capstk;
   long steps;
+  js_rt *rt;       /* for the interrupt hook */
+  int stopped;     /* the hook asked to stop: the exception is thrown */
 } mctx;
 
 static int is_word(const uint16_t *s, uint32_t n, int32_t i) {
@@ -625,6 +653,8 @@ static int run(mctx *m, int32_t pc, int32_t pos, int32_t target, int32_t *endpos
   int icase = m->r->icase, uni = m->r->unicode;
   for (;;) {
     if (++m->steps > MAX_STEPS) return -1;
+    /* a pattern that backtracks for long is a loop like any other: the host may stop it */
+    if (UNLIKELY(!(m->steps & 0xffff)) && native_poll_slow(m->rt) < 0) { m->stopped = 1; return -1; }
     switch (code[pc]) {
     case R_CHAR: {
       if (pos >= n) goto fail;
@@ -756,11 +786,11 @@ static int run(mctx *m, int32_t pc, int32_t pos, int32_t target, int32_t *endpos
   }
 }
 
-int re_exec(void *prog, const uint16_t *s, uint32_t len, uint32_t start, int32_t *caps) {
+int re_exec(js_rt *rt, void *prog, const uint16_t *s, uint32_t len, uint32_t start, int32_t *caps) {
   reprog *r = prog;
-  mctx m = { r, s, len, caps, NULL, NULL, 0, 0, 0 };
+  mctx m = { r, s, len, caps, NULL, NULL, 0, 0, 0, rt, 0 };
   int32_t regs_buf[16];
-  m.regs = r->nregs <= 16 ? regs_buf : malloc(r->nregs * sizeof(int32_t));
+  m.regs = r->nregs <= 16 ? regs_buf : jm_xmalloc((size_t)r->nregs * sizeof(int32_t));
   int result = 0;
   for (uint32_t st = start; st <= len; st++) {
     if (r->first_char >= 0 && !r->sticky) {
@@ -780,5 +810,7 @@ int re_exec(void *prog, const uint16_t *s, uint32_t len, uint32_t start, int32_t
   }
   free(m.stk);
   if (m.regs != regs_buf) free(m.regs);
-  return result;
+  rt->charge += (size_t)(m.steps & 0xffff);   /* the steps since the last poll count toward the time slice */
+  if (rt->pollc > 0) rt->pollc -= (int32_t)(m.steps & 0xffff);   /* and bring the next poll of a loop of searches closer */
+  return m.stopped ? -2 : result;
 }

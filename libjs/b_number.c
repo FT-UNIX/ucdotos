@@ -12,9 +12,10 @@ static int this_num(js_rt *rt, jsval t, double *d) {
 
 NATIVE(number_ctor) {
   double d = 0;
+  jsval nt = rt->new_target;   /* read now: the conversion below may run other calls, which reset it */
   if (argc && to_number(rt, argv[0], &d) < 0) return -1;
-  if (rt->new_target != V_UNDEF) {
-    jobj *o = obj_create_from_ctor(rt, rt->new_target, rt->number_proto, JC_NUMBER);
+  if (nt != V_UNDEF) {
+    jobj *o = obj_create_from_ctor(rt, nt, rt->number_proto, JC_NUMBER);
     if (!o) return -1;
     o->u.prim.v = V_NUM(d);
     *ret = V_OBJ(o);

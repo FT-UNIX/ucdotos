@@ -143,8 +143,10 @@ int dtoa_shortest(double d, char *digits, int *kout) {
     int tc2 = even ? c2 >= 0 : c2 > 0;
     if (!tc1 && !tc2) { digits[n++] = '0' + dg; if (n > 30) break; continue; }
     if (tc1 && tc2) {
+      /* both neighbours would do: the nearer one, and on a tie the even digit */
       bn r2 = r; bn_shl(&r2, 1);
-      if (bn_cmp(&r2, &s) >= 0) dg++;
+      int half = bn_cmp(&r2, &s);
+      if (half > 0 || (half == 0 && (dg & 1))) dg++;
     } else if (tc2) dg++;
     digits[n++] = '0' + dg;
     break;
@@ -319,7 +321,7 @@ void dtoa_radix(double d, int radix, char *out, size_t outsz) {
   if (ip == 0) ib[in++] = '0';
   while (ip > 0 && in < 1100) {
     double q = floor(ip / radix);
-    int r = (int)(ip - q * radix);
+    int r = (int)fmod(ip, radix);   /* exact and in range, also where ip - q * radix rounds */
     if (r < 0) r = 0;
     if (r >= radix) r = radix - 1;
     ib[in++] = dig[r];

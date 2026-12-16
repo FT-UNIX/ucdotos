@@ -6,7 +6,7 @@
  * nodes, runs timers, and restyles, lays out, paints and hit-tests between
  * rounds. Build with the sanitizers, and with -DJS_GC_STRESS to collect
  * every 16 KiB (missing roots then show up at once). Leak checking stays on.
- *   domfuzz [SEEDS] [ROUNDS] */
+ *   domfuzz [SEEDS] [ROUNDS] [FIRST]   (seeds FIRST to SEEDS; FIRST defaults to 1) */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -82,11 +82,11 @@ static wnode *random_node(wdoc *d) {
 }
 
 int main(int argc, char **argv) {
-  int seeds = argc > 1 ? atoi(argv[1]) : 20, rounds = argc > 2 ? atoi(argv[2]) : 20;
+  int seeds = argc > 1 ? atoi(argv[1]) : 20, rounds = argc > 2 ? atoi(argv[2]) : 20, first = argc > 3 ? atoi(argv[3]) : 1;
   static unsigned px[400 * 300];
   gfx_surface g;
   gfx_init(&g, px, 400, 300, 400);
-  for (int sd = 1; sd <= seeds; sd++) {
+  for (int sd = first; sd <= seeds; sd++) {
     rng = (unsigned)sd;
     const char *page = "<!DOCTYPE html><style>.c1{color:red} div>b{font-weight:bold} .clicked{outline:1px solid}</style>"
                        "<body><div id=a><p>one <b>two</b></p><ul><li>a<li>b</ul></div><table><tr><td>x</table><select><option>1<option>2</select></body>";

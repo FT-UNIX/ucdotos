@@ -20,16 +20,16 @@ static int is_lexical(var *v) { return v->kind == VK_LET || v->kind == VK_CONST 
 
 static var *rlookup(rctx *r, jatom name) {
   for (scope *s = r->sc; s; s = s->parent) {
-    for (var *v = s->vars; v; v = v->next) if (v->name == name) {
-      if (s->kind != SC_SCRIPT && (s->fn != r->fn || r->force_capture)) v->captured = 1;
-      return v;
+    var *fv = scope_find(s, name);
+    if (fv) {
+      if (s->kind != SC_SCRIPT && (s->fn != r->fn || r->force_capture)) fv->captured = 1;
+      return fv;
     }
     if (name == r->rt->a_arguments && s->kind == SC_FUNC && s->fn && !(s->fn->flags & (FI_ARROW | FI_TOP | FI_FIELDINIT | FI_STATICINIT))) {
       funcinfo *f = s->fn;
       var *v = pmalloc(r->p, sizeof(var));
       v->name = name; v->kind = VK_VAR; v->sc = s; v->slot = -1; v->inited = 1;
-      v->next = s->vars; s->vars = v;
-      if (!s->last) s->last = v;
+      scope_link(r->p, s, v, 1);
       f->argvar = v;
       if (s->fn != r->fn) v->captured = 1;
       return v;
@@ -39,12 +39,27 @@ static var *rlookup(rctx *r, jatom name) {
 }
 
 static void resolve(rctx *r, node *n);
+static void resolve2(rctx *r, node *n);
+static int is_chain(node *n) { return (n->k == N_BINARY || n->k == N_LOGICAL) && !(n->fl & NF_PAREN); }
+static void walk_too_deep(parser *p, int line) {
+  if (p->failed) return;
+  p->failed = 1;
+  snprintf(p->err, p->errsz, "expression nested too deeply");
+  p->errline = line;
+}
 
 static void resolve_list(rctx *r, node *n) { for (; n; n = n->next) resolve(r, n); }
 
 static void resolve_ref(rctx *r, node *n) {
   var *v = rlookup(r, n->atom);
   n->v = v;
+  if (!v && n->op == 1 && !r->p->failed) {   /* #name with no class around it that declares it */
+    r->p->failed = 1;
+    char *nm = str_to_utf8(r->rt, ATOM_STR(n->atom), NULL);
+    snprintf(r->p->err, r->p->errsz, "Private field '%s' must be declared in an enclosing class", nm ? nm : "");
+    free(nm);
+    r->p->errline = n->line;
+  }
   if (v && is_lexical(v) && v->sc->kind != SC_SCRIPT) {
     if (v->sc->fn != r->fn || !v->inited || v->sc->kind == SC_SWITCH || r->force_capture) { n->fl |= NF_TDZ; v->tdz = 1; }
   }
@@ -71,6 +86,18 @@ static void resolve_func(rctx *r, funcinfo *fi) {
   int ofc = r->force_capture;
   fi->sc->parent = r->sc;
   r->fn = fi; r->sc = fi->sc; r->force_capture = 0;
+  if (fi->has_eval && !fi->strict && !(fi->flags & (FI_CTOR | FI_EVAL | FI_TOP))) {
+    /* A sloppy direct eval in this function may declare vars in it. They
+     * cannot get slots in a function compiled already: they go in an object
+     * kept in this hidden variable, made by the first eval that needs it.
+     * Names that leave this function look there first (ev_checks). */
+    var *v = pmalloc(r->p, sizeof(var));
+    v->name = r->rt->a_evalvars; v->kind = VK_VAR; v->sc = fi->sc; v->slot = -1;
+    v->captured = 1; v->inited = 1;
+    scope_link(r->p, fi->sc, v, 0);
+    fi->sc->evvar = v;
+    r->p->any_ev = 1;
+  }
   for (var *v = fi->sc->vars; v; v = v->next) if (v->kind == VK_PARAM || v->kind == VK_FUNC || v->kind == VK_VAR || v->kind == VK_HIDDEN) v->inited = 1;
   for (node *pn = fi->params; pn; pn = pn->next) resolve_decl_pattern(r, pn);
   if (fi->flags & FI_EXPRBODY) resolve(r, fi->body);
@@ -90,7 +117,7 @@ static void resolve_class(rctx *r, node *n) {
   enter_scope(r, n->sc);
   if (n->a) resolve(r, n->a);
   /* private names and the class's own name are used from methods: keep them in an env */
-  for (var *v = n->sc->vars; v; v = v->next) if (v->kind == VK_CONST) { v->captured = 1; v->inited = 1; }
+  for (var *v = n->sc->vars; v; v = v->next) if (v->kind == VK_CONST || (v->kind == VK_HIDDEN && !v->name)) { v->captured = 1; v->inited = 1; }
   for (node *m = n->b; m; m = m->next) {
     if (m->a && (m->fl & NF_COMPUTED)) resolve(r, m->a);
     if (m->b) resolve(r, m->b);
@@ -106,7 +133,14 @@ static void resolve_class(rctx *r, node *n) {
 }
 
 static void resolve(rctx *r, node *n) {
-  if (!n) return;
+  parser *p = r->p;
+  if (!n || p->failed) return;
+  if (++p->walk > MAX_WALK) { walk_too_deep(p, n->line); p->walk--; return; }
+  resolve2(r, n);
+  p->walk--;
+}
+
+static void resolve2(rctx *r, node *n) {
   switch (n->k) {
   case N_IDENT: resolve_ref(r, n); break;
   case N_NUM: case N_STR: case N_REGEXP: case N_THIS: case N_SUPER: case N_NEWTARGET: case N_NULL:
@@ -137,9 +171,29 @@ static void resolve(rctx *r, node *n) {
   case N_RETURN: case N_THROW: case N_REST: case N_PAREN:
     resolve(r, n->a); break;
   case N_DEFAULT: resolve(r, n->b); resolve(r, n->a); break;
-  case N_INDEX: case N_BINARY: case N_LOGICAL: case N_ASSIGN: case N_WHILE: case N_DOWHILE:
+  case N_BINARY: case N_LOGICAL: {
+    /* a op b op c ... leans left and can be thousands long (strings built
+     * with +). Go down the left edge in a loop, turning each link around
+     * to find the way back, and resolve the operands left to right. */
+    node *up = NULL, *cur = n;
+    while (is_chain(cur->a)) { node *down = cur->a; cur->a = up; up = cur; cur = down; }
+    resolve(r, cur->a);
+    resolve(r, cur->b);
+    while (up) { node *par = up; up = par->a; par->a = cur; cur = par; resolve(r, cur->b); }
+    break;
+  }
+  case N_INDEX: case N_ASSIGN: case N_WHILE: case N_DOWHILE:
     resolve(r, n->a); resolve(r, n->b); break;
-  case N_CALL: case N_NEW: resolve(r, n->a); resolve_list(r, n->b); break;
+  case N_CALL: case N_NEW:
+    if (n->k == N_CALL && (n->fl & NF_EVAL)) {
+      /* The code of a direct eval can name anything in sight, and it is
+       * compiled when the call runs: every variable of every scope around
+       * the call lives in an environment, where that code finds it. */
+      rlookup(r, r->rt->a_arguments);
+      for (scope *s = r->sc; s; s = s->parent)
+        if (s->kind != SC_SCRIPT) for (var *v = s->vars; v; v = v->next) v->captured = 1;
+    }
+    resolve(r, n->a); resolve_list(r, n->b); break;
   case N_COND: case N_IF: resolve(r, n->a); resolve(r, n->b); resolve(r, n->c); break;
   case N_VAR:
     for (node *d = n->a; d; d = d->next) { resolve(r, d->b); resolve_decl_pattern(r, d->a); }
@@ -196,6 +250,7 @@ typedef struct ctx {
   int brk, cont;        /* labels */
   node *fin;            /* CX_FINALLY: the finally block */
   int sp;               /* stack depth at entry */
+  int aw;               /* CX_FOROF of for await: closing awaits what return() gives */
 } ctx;
 
 typedef struct lbl { int pos; int *patch; int npatch, cap; } lbl;
@@ -211,11 +266,12 @@ typedef struct cfunc {
   int sp, maxsp;
   int nlocals;
   scope *sc;
-  ctx ctxs[128]; int nctx;
+  ctx *ctxs; int nctx;  /* MAX_CTX entries, made at the first use */
   lbl *labels; int nlabels, labelcap;
   int result_slot;      /* top level: completion value */
   int chain_sp[32]; int chain_lbl[32]; int nchain;
   jatom pending_labels[4]; int npending;
+  int classx;           /* inside a class in sloppy code: the class is strict code (cclass) */
   int failed;
   int last_op_pos, last_op_end, last_label_pos; /* peephole state */
   int prev_op_pos, prev_op_end;
@@ -236,7 +292,7 @@ static void cerr(cfunc *c, int line, const char *fmt, ...) {
 static void emit_byte(cfunc *c, uint8_t b) {
   if (c->n == c->cap) {
     c->cap = c->cap ? c->cap * 2 : 256;
-    c->code = realloc(c->code, c->cap);
+    c->code = jm_xrealloc(c->code, c->cap);
   }
   c->code[c->n++] = b;
 }
@@ -265,7 +321,7 @@ static void mark_line(cfunc *c, int line) {
   c->lastline = line;
   if (c->nlines == c->linecap) {
     c->linecap = c->linecap ? c->linecap * 2 : 32;
-    c->lines = realloc(c->lines, c->linecap * 2 * sizeof(uint32_t));
+    c->lines = jm_xrealloc(c->lines, c->linecap * 2 * sizeof(uint32_t));
   }
   c->lines[2 * c->nlines] = c->n;
   c->lines[2 * c->nlines + 1] = line;
@@ -281,7 +337,7 @@ static int add_const(cfunc *c, jsval v) {
   }
   if (c->nconsts == c->constcap) {
     c->constcap = c->constcap ? c->constcap * 2 : 16;
-    c->consts = realloc(c->consts, c->constcap * sizeof(jsval));
+    c->consts = jm_xrealloc(c->consts, c->constcap * sizeof(jsval));
   }
   c->consts[c->nconsts] = v;
   if (c->nconsts >= 65535) cerr(c, c->lastline, "too many constants in one function");
@@ -292,7 +348,7 @@ static int katom(cfunc *c, jatom a) { return add_const(c, atom_val(a)); }
 static int new_label(cfunc *c) {
   if (c->nlabels == c->labelcap) {
     c->labelcap = c->labelcap ? c->labelcap * 2 : 32;
-    c->labels = realloc(c->labels, c->labelcap * sizeof(lbl));
+    c->labels = jm_xrealloc(c->labels, c->labelcap * sizeof(lbl));
   }
   lbl *l = &c->labels[c->nlabels];
   l->pos = -1; l->patch = NULL; l->npatch = l->cap = 0;
@@ -301,7 +357,7 @@ static int new_label(cfunc *c) {
 static void place(cfunc *c, int l) { c->labels[l].pos = c->n; c->last_label_pos = c->n; }
 static void emit_target(cfunc *c, int l) {
   lbl *x = &c->labels[l];
-  if (x->npatch == x->cap) { x->cap = x->cap ? x->cap * 2 : 4; x->patch = realloc(x->patch, x->cap * sizeof(int)); }
+  if (x->npatch == x->cap) { x->cap = x->cap ? x->cap * 2 : 4; x->patch = jm_xrealloc(x->patch, x->cap * sizeof(int)); }
   x->patch[x->npatch++] = c->n;
   emit_u32(c, 0);
 }
@@ -376,10 +432,17 @@ static void patch_labels(cfunc *c) {
       c->code[at] = u & 0xff; c->code[at + 1] = (u >> 8) & 0xff; c->code[at + 2] = (u >> 16) & 0xff; c->code[at + 3] = u >> 24;
     }
     free(x->patch);
+    x->patch = NULL;
   }
 }
 
-static int new_ic(cfunc *c) { return c->nics++; }
+/* everything a cfunc owns, on success and on failure */
+static void cfunc_free(cfunc *c) {
+  for (int i = 0; i < c->nlabels; i++) free(c->labels[i].patch);
+  free(c->code); free(c->consts); free(c->lines); free(c->labels); free(c->ctxs);
+}
+
+static int new_ic(cfunc *c) { return c->nics < IC_NONE ? (int)c->nics++ : (int)IC_NONE; }
 
 /* obj.name, with obj on the stack; GETLOC or THIS right before fuse into one instruction */
 static void emit_getfield(cfunc *c, int o, jatom name) {
@@ -413,8 +476,12 @@ static void cstmts(cfunc *c, node *n);
 static void cexpr_void(cfunc *c, node *e);
 static funcbc *compile_func(cfunc *parent, funcinfo *fi);
 static void bind_pattern(cfunc *c, node *pat, int mode);
+#define MAX_CTX 128
 static void push_ctx(cfunc *c, int kind) {
-  if (c->nctx >= 128) { cerr(c, c->lastline, "statements nested too deeply"); c->nctx = 127; }
+  if (!c->ctxs) {
+    c->ctxs = jm_xmalloc(MAX_CTX * sizeof(ctx));
+  }
+  if (c->nctx >= MAX_CTX) { cerr(c, c->lastline, "statements nested too deeply"); c->nctx = MAX_CTX - 1; }
   ctx *x = &c->ctxs[c->nctx++];
   memset(x, 0, sizeof *x);
   x->kind = kind;
@@ -427,12 +494,55 @@ static void push_ctx(cfunc *c, int kind) {
 static int env_depth(cfunc *c, var *v) {
   int d = 0;
   for (scope *s = c->sc; s && s != v->sc; s = s->parent) if (s->has_env) d++;
+  if (d > 255) { cerr(c, c->lastline, "scopes nested too deeply"); d = 0; }   /* the operand is one byte */
   return d;
 }
 
 static int is_global_var(var *v) { return !v || v->sc->kind == SC_SCRIPT; }
 
+/* Vars that a sloppy direct eval declared live in an object of the
+ * function that made the call (resolve_func). A reference that leaves
+ * such a function on the way to its binding (or to the globals) asks
+ * that object first, innermost function first. out gets the variables
+ * that hold the objects; the result is how many. Code without such
+ * functions around it is not touched. */
+#define MAX_EVCHECK 32
+static int ev_checks(cfunc *c, var *v, var **out) {
+  if (!c->p->any_ev) return 0;
+  scope *stop = v && v->sc->kind != SC_SCRIPT ? v->sc : NULL;
+  int self = v && v->kind == VK_HIDDEN && v->fdecl;   /* a function expression's name is outside its function */
+  int n = 0;
+  for (scope *s = c->sc; s; s = s->parent) {
+    if (s == stop && !self) break;
+    if (s->evvar) {
+      if (n == MAX_EVCHECK) { cerr(c, c->lastline, "functions with eval nested too deeply"); return 0; }
+      out[n++] = s->evvar;
+    }
+    if (s == stop) break;
+  }
+  return n;
+}
+/* one look in an eval var object: op, depth, slot, name, then extra bytes, then a jump to l when found */
+static void emit_ev(cfunc *c, int o, var *ev, jatom name, int extra, int l) {
+  int st = c->n;
+  emit_byte(c, o); emit_byte(c, env_depth(c, ev)); emit_u16(c, ev->slot); emit_u16(c, katom(c, name));
+  if (extra >= 0) emit_byte(c, extra);
+  emit_target(c, l);
+  rec(c, st);
+}
+
+static void emit_get_var2(cfunc *c, jatom name, var *v, int check);
 static void emit_get_var(cfunc *c, jatom name, var *v, int check) {
+  if (v && v->evto) v = v->evto;
+  var *ev[MAX_EVCHECK];
+  int n = ev_checks(c, v, ev);
+  if (!n) { emit_get_var2(c, name, v, check); return; }
+  int l = new_label(c);
+  for (int i = 0; i < n; i++) emit_ev(c, OP_EVGET, ev[i], name, -1, l);
+  emit_get_var2(c, name, v, check);
+  place(c, l);
+}
+static void emit_get_var2(cfunc *c, jatom name, var *v, int check) {
   if (is_global_var(v)) {
     emit_byte(c, OP_GETGLOBAL); emit_u16(c, katom(c, name)); emit_u16(c, new_ic(c)); adj(c, 1);
     return;
@@ -464,11 +574,22 @@ static void emit_get_var(cfunc *c, jatom name, var *v, int check) {
   adj(c, 1);
 }
 
-static int fn_strict(cfunc *c) { return c->fi->strict || (c->fi->flags & (FI_METHOD | FI_CTOR)); }
+static int fn_strict(cfunc *c) { return c->fi->strict || (c->fi->flags & FI_CTOR) || c->classx; }
 
 /* mode: 0 assignment (keep value on stack), 1 declaration init (pop),
  * 2 assignment and pop */
+static void emit_set_var2(cfunc *c, jatom name, var *v, int mode, int line);
 static void emit_set_var(cfunc *c, jatom name, var *v, int mode, int line) {
+  if (v && v->evto) v = v->evto;
+  var *ev[MAX_EVCHECK];
+  int n = ev_checks(c, v, ev);
+  if (!n) { emit_set_var2(c, name, v, mode, line); return; }
+  int l = new_label(c);
+  for (int i = 0; i < n; i++) emit_ev(c, OP_EVSET, ev[i], name, mode != 0, l);
+  emit_set_var2(c, name, v, mode, line);
+  place(c, l);
+}
+static void emit_set_var2(cfunc *c, jatom name, var *v, int mode, int line) {
   int keep = mode == 0;
   if (is_global_var(v)) {
     if (mode == 1 && v && (v->kind == VK_LET || v->kind == VK_CONST || v->kind == VK_CLASS)) {
@@ -525,13 +646,30 @@ static void assign_scope_slots(cfunc *c, scope *s) {
   }
 }
 
+/* declares name in the caller's var scope, for sloppy eval code: the eval
+ * var object of the nearest function that has one, or the global object
+ * (OP_EVDEFVAR; OP_EVDEFFUNC also stores the function on the stack) */
+static void emit_evdef(cfunc *c, int o, jatom name) {
+  var *ev = NULL;
+  for (scope *s = c->sc; s && !ev; s = s->parent) ev = s->evvar;
+  int st = c->n;
+  emit_byte(c, o); emit_byte(c, ev ? 0 : 1); emit_byte(c, ev ? env_depth(c, ev) : 0); emit_u16(c, ev ? ev->slot : 0); emit_u16(c, katom(c, name));
+  if (o == OP_EVDEFFUNC) adj(c, -1);
+  rec(c, st);
+}
+
 static void hoist_functions(cfunc *c, scope *s) {
   for (var *v = s->vars; v; v = v->next) {
     if (v->kind != VK_FUNC || !v->fdecl) continue;
     funcbc *fb = compile_func(c, v->fdecl->fn);
     if (!fb) return;
     op16(c, OP_CLOSURE, add_const(c, V_P(fb)), 1);
-    if (v->annexb) { op(c, OP_DUP, 1); emit_set_var(c, v->name, v->annexb, 2, 0); }
+    if (v->annexb) {
+      op(c, OP_DUP, 1);
+      /* a block function of sloppy eval code sets the caller's var scope itself, not what its name resolves to */
+      if (v->annexb->evnew) emit_evdef(c, OP_EVDEFFUNC, v->annexb->evname);
+      else emit_set_var(c, v->name, v->annexb, 2, 0);
+    }
     if (s->kind == SC_SCRIPT) op16(c, OP_DEFFUNC, katom(c, v->name), -1);
     else emit_set_var(c, v->name, v, 1, 0);
   }
@@ -562,6 +700,20 @@ static void leave_block(cfunc *c, scope *s, scope *outer) {
 static void inline_finally(cfunc *c, int upto);
 
 /* unwind contexts above index `target` (exclusive); `exiting` includes the target itself for break of for-of/in */
+/* [it next] -> []: the iterator of a for-of loop left by break, continue or
+ * return is closed. For await, the result of return() is awaited and must be
+ * an object (AsyncIteratorClose). */
+static void iter_close_op(cfunc *c, int aw) {
+  if (!aw) { op(c, OP_ITERCLOSE, 0); return; }
+  int l = new_label(c);
+  op(c, OP_ITERCLOSEA, 0);     /* [result true], or [undefined false] without return() */
+  jump(c, OP_JF, l, 0);
+  op(c, OP_AWAIT, 0);
+  op(c, OP_ASYNCITERRESULT, 0);
+  place(c, l);
+  op(c, OP_POP, 0);
+}
+
 static void unwind_to(cfunc *c, int target, int include_target_iter) {
   for (int i = c->nctx - 1; i > target; i--) {
     ctx *x = &c->ctxs[i];
@@ -569,13 +721,13 @@ static void unwind_to(cfunc *c, int target, int include_target_iter) {
     case CX_ENV: op(c, OP_POPENV, 0); break;
     case CX_TRY: op(c, OP_ENDTRY, 0); break;
     case CX_FINALLY: op(c, OP_ENDTRY, 0); inline_finally(c, i); break;
-    case CX_FOROF: op(c, OP_ITERCLOSE, 0); break;
+    case CX_FOROF: iter_close_op(c, x->aw); break;
     case CX_FORIN: op(c, OP_POP, 0); break;
     }
   }
   if (include_target_iter && target >= 0) {
     ctx *x = &c->ctxs[target];
-    if (x->kind == CX_FOROF) op(c, OP_ITERCLOSE, 0);
+    if (x->kind == CX_FOROF) iter_close_op(c, x->aw);
     else if (x->kind == CX_FORIN) op(c, OP_POP, 0);
   }
 }
@@ -583,7 +735,7 @@ static void unwind_to(cfunc *c, int target, int include_target_iter) {
 /* compile the finally block of context i with the contexts above it hidden */
 static void inline_finally(cfunc *c, int i) {
   int saved = c->nctx;
-  ctx save[128];
+  ctx *save = jm_xmalloc(saved * sizeof(ctx));   /* not on the stack: this nests, and 128 of them are 9 KiB */
   memcpy(save, c->ctxs, saved * sizeof(ctx));
   c->nctx = i;
   int sp = c->sp;
@@ -591,6 +743,7 @@ static void inline_finally(cfunc *c, int i) {
   c->sp = sp;
   memcpy(c->ctxs, save, saved * sizeof(ctx));
   c->nctx = saved;
+  free(save);
 }
 
 static int has_label(ctx *x, jatom l) {
@@ -658,6 +811,11 @@ static jstr *describe(cfunc *c, node *n, int depth) {
 static int has_spread(node *list) { for (; list; list = list->next) if (list->k == N_SPREAD) return 1; return 0; }
 static int count_list(node *l) { int n = 0; for (; l; l = l->next) n++; return n; }
 
+/* A call or an array literal with more elements than this builds its list
+ * one element at a time, as a spread does. Element counts are 16 bits in
+ * the bytecode, and the operands would all sit on the stack at once. */
+#define BIG_LIST 1024
+
 /* arguments as an array (for spread calls) */
 static void cargs_array(cfunc *c, node *args) {
   emit_byte(c, OP_ARRAY); emit_u16(c, 0); adj(c, 1);
@@ -672,9 +830,40 @@ static void copt_check(cfunc *c, int extra) {
   emit_byte(c, OP_JNUL); emit_byte(c, extra); emit_target(c, c->chain_lbl[c->nchain - 1]);
 }
 
+/* What the code of a direct eval needs to know about the place of the
+ * call: an array of numbers and names that only the engine reads.
+ *   [flags, scopes, then per scope: count, then per variable: name, kind, slot]
+ * flags: 1 strict code.
+ * The scopes are the ones that have an environment, innermost first: the
+ * same chain the environment of the running frame has. kind is the VK_
+ * value, plus 32 for the read-only name of a function expression and 64
+ * for the parameter of catch (e). The hidden variable that holds the
+ * calling function's eval vars is listed like any other. */
+static jobj *eval_record(cfunc *c) {
+  js_rt *rt = c->rt;
+  jobj *d = arr_new(rt, 16);
+  uint32_t nsc = 0;
+  for (scope *s = c->sc; s; s = s->parent) if (s->has_env) nsc++;
+  arr_push(rt, d, V_NUM(fn_strict(c) ? 1 : 0));
+  arr_push(rt, d, V_NUM(nsc));
+  for (scope *s = c->sc; s; s = s->parent) {
+    if (!s->has_env) continue;
+    uint32_t nv = 0;
+    for (var *v = s->vars; v; v = v->next) if (v->name && v->captured) nv++;
+    arr_push(rt, d, V_NUM(nv));
+    for (var *v = s->vars; v; v = v->next) {
+      if (!v->name || !v->captured) continue;
+      arr_push(rt, d, atom_val(v->name));
+      arr_push(rt, d, V_NUM(v->kind | (v->kind == VK_HIDDEN && v->fdecl ? 32 : 0) | (v->simple_catch ? 64 : 0)));
+      arr_push(rt, d, V_NUM(v->slot));
+    }
+  }
+  return d;
+}
+
 static void ccall(cfunc *c, node *n) {
   node *f = n->a;
-  int argc = count_list(n->b), spread = has_spread(n->b);
+  int argc = count_list(n->b), spread = has_spread(n->b) || argc > BIG_LIST;
   mark_line(c, n->line);
   if (f->k == N_SUPER) {
     if (spread) { cargs_array(c, n->b); op(c, OP_SUPERCALLARR, 0); }
@@ -719,7 +908,13 @@ args:
     op16(c, OP_CALLARR, namek, -2);
   } else {
     for (node *a = n->b; a; a = a->next) cexpr(c, a);
-    emit_byte(c, OP_CALL); emit_u16(c, argc); emit_u16(c, namek); adj(c, -argc - 1);
+    if ((n->fl & NF_EVAL) && !c->p->failed) {
+      /* a direct eval, if the callee is the built-in eval when the call runs */
+      int dk = add_const(c, V_OBJ(eval_record(c)));
+      emit_byte(c, OP_EVAL); emit_u16(c, argc); emit_u16(c, namek); emit_u16(c, dk); adj(c, -argc - 1);
+    } else {
+      emit_byte(c, OP_CALL); emit_u16(c, argc); emit_u16(c, namek); adj(c, -argc - 1);
+    }
   }
 }
 
@@ -992,13 +1187,25 @@ static void bind_pattern(cfunc *c, node *pat, int mode) {
   }
   case N_ARRPAT: {
     op(c, OP_GETITER, 1);
+    /* an exception in a default value or a nested target closes the
+     * iterator (one from next() does not: ITERVAL marks it done first) */
+    int lthrow = new_label(c), lskip = new_label(c);
+    emit_byte(c, OP_TRY); emit_byte(c, 1); emit_target(c, lthrow);
+    int base = c->sp;
     for (node *e = pat->a; e; e = e->next) {
       if (e->k == N_HOLE) { op(c, OP_ITERVAL, 1); op(c, OP_POP, -1); continue; }
       if (e->k == N_REST) { op(c, OP_ITERREST, 1); bind_pattern(c, e->a, mode); continue; }
       op(c, OP_ITERVAL, 1);
       bind_pattern(c, e, mode);
     }
+    op(c, OP_ENDTRY, 0);
     op(c, OP_ITERCLOSE, -2);
+    jump(c, OP_JMP, lskip, 0);
+    c->sp = base + 1;   /* [it next exc] */
+    place(c, lthrow);
+    op(c, OP_UNDEF, 1); op(c, OP_SWAP, 0);
+    op(c, OP_ITERCLOSEX, -4);
+    place(c, lskip);
     break;
   }
   case N_OBJPAT: {
@@ -1041,7 +1248,16 @@ static void bind_pattern(cfunc *c, node *pat, int mode) {
   }
 }
 
+static void cexpr2(cfunc *c, node *n);
 static void cexpr(cfunc *c, node *n) {
+  parser *p = c->p;
+  if (p->failed) return;
+  if (++p->walk > MAX_WALK) { walk_too_deep(p, n->line); p->walk--; return; }
+  cexpr2(c, n);
+  p->walk--;
+}
+
+static void cexpr2(cfunc *c, node *n) {
   switch (n->k) {
   case N_NUM: cnum(c, n->num); break;
   case N_STR: op16(c, OP_CONST, katom(c, n->atom), 1); break;
@@ -1051,7 +1267,7 @@ static void cexpr(cfunc *c, node *n) {
     emit_byte(c, OP_REGEXP); emit_u16(c, katom(c, n->atom)); emit_u16(c, add_const(c, V_STR(n->raw))); adj(c, 1);
     break;
   case N_IDENT:
-    if (n->op == 1 && !n->v) { cerr(c, n->line, "undeclared private name"); break; }
+    if (n->op == 1 && !n->v) { cerr(c, n->line, "Private field must be declared in an enclosing class"); break; }
     if (!n->v && n->atom == c->rt->a_undefined) { op(c, OP_UNDEF, 1); break; }
     emit_get_var(c, n->atom, n->v, (n->fl & NF_TDZ) != 0);
     break;
@@ -1062,7 +1278,7 @@ static void cexpr(cfunc *c, node *n) {
   case N_FALSE: op(c, OP_FALSE, 1); break;
   case N_PAREN: cexpr(c, n->a); break;
   case N_ARRAY: {
-    if (!has_spread(n->a)) {
+    if (!has_spread(n->a) && count_list(n->a) <= BIG_LIST) {
       int cnt = 0;
       for (node *e = n->a; e; e = e->next) { if (e->k == N_HOLE) op(c, OP_HOLE, 1); else cexpr(c, e); cnt++; }
       emit_byte(c, OP_ARRAY); emit_u16(c, cnt); adj(c, 1 - cnt);
@@ -1088,17 +1304,40 @@ static void cexpr(cfunc *c, node *n) {
     case '+': cexpr(c, n->a); op(c, OP_PLUS, 0); break;
     case '~': cexpr(c, n->a); op(c, OP_BITNOT, 0); break;
     case 'v': cexpr(c, n->a); op(c, OP_POP, -1); op(c, OP_UNDEF, 1); break;
-    case 't':
-      if (n->a->k == N_IDENT && is_global_var(n->a->v) && !(n->a->v && n->a->v->sc->kind == SC_SCRIPT && is_lexical(n->a->v))) {
+    case 't': {
+      var *tv = n->a->k == N_IDENT && n->a->v && n->a->v->evto ? n->a->v->evto : n->a->v;
+      if (n->a->k == N_IDENT && is_global_var(tv) && !(tv && tv->sc->kind == SC_SCRIPT && is_lexical(tv))) {
+        var *ev[MAX_EVCHECK];
+        int ne = ev_checks(c, tv, ev);
+        int found = ne ? new_label(c) : -1, done = ne ? new_label(c) : -1;
+        for (int i = 0; i < ne; i++) emit_ev(c, OP_EVGET, ev[i], n->a->atom, -1, found);
         op16(c, OP_TYPEOFGLOBAL, katom(c, n->a->atom), 1);
+        if (ne) {
+          jump(c, OP_JMP, done, 0);
+          place(c, found);
+          op(c, OP_TYPEOF, 0);
+          place(c, done);
+        }
       } else { cexpr(c, n->a); op(c, OP_TYPEOF, 0); }
       break;
+    }
     case 'd': {
       node *t = n->a;
       while (t->k == N_PAREN) t = t->a;
       if (t->k == N_MEMBER) { cexpr(c, t->a); op16(c, OP_DELFIELD, katom(c, t->atom), 0); }
       else if (t->k == N_INDEX) { cexpr(c, t->a); cexpr(c, t->b); op(c, OP_DELELEM, -1); }
-      else if (t->k == N_IDENT) op(c, is_global_var(t->v) && !t->v ? OP_TRUE : OP_FALSE, 1);
+      else if (t->k == N_IDENT) {
+        /* deletable: a name no declaration in sight binds (a property of
+         * the global object, or nothing), and a var a sloppy eval made */
+        var *tv = t->v && t->v->evto ? t->v->evto : t->v;
+        var *ev[MAX_EVCHECK];
+        int ne = ev_checks(c, tv, ev);
+        int done = ne ? new_label(c) : -1;
+        for (int i = 0; i < ne; i++) emit_ev(c, OP_EVDEL, ev[i], t->atom, -1, done);
+        if (!tv || (tv->sc->kind == SC_SCRIPT && (tv->sc->fn->flags & FI_EVAL))) op16(c, OP_DELNAME, katom(c, t->atom), 1);
+        else op(c, OP_FALSE, 1);
+        if (ne) place(c, done);
+      }
       else { cexpr(c, t); op(c, OP_POP, -1); op(c, OP_TRUE, 1); }
       break;
     }
@@ -1106,20 +1345,26 @@ static void cexpr(cfunc *c, node *n) {
     break;
   }
   case N_UPDATE: cupdate(c, n, 1); break;
-  case N_BINARY: {
-    if (n->a->k == N_IDENT && n->a->op == 1) emit_get_var(c, n->a->atom, n->a->v, 0);
-    else cexpr(c, n->a);
-    cexpr(c, n->b);
-    mark_line(c, n->line);
-    op(c, binop_code(n->op), -1);
-    break;
-  }
-  case N_LOGICAL: {
-    int l = new_label(c);
-    cexpr(c, n->a);
-    jump(c, n->op == T_LAND ? OP_JFK : n->op == T_LOR ? OP_JTK : OP_JNNK, l, -1);
-    cexpr(c, n->b);
-    place(c, l);
+  case N_BINARY: case N_LOGICAL: {
+    /* the left edge of a op b op c ... in a loop, as in resolve */
+    node *up = NULL, *cur = n;
+    while (is_chain(cur->a)) { node *down = cur->a; cur->a = up; up = cur; cur = down; }
+    if (cur->k == N_BINARY && cur->a->k == N_IDENT && cur->a->op == 1) emit_get_var(c, cur->a->atom, cur->a->v, 0);
+    else cexpr(c, cur->a);
+    for (;;) {
+      if (cur->k == N_BINARY) {
+        cexpr(c, cur->b);
+        mark_line(c, cur->line);
+        op(c, binop_code(cur->op), -1);
+      } else {
+        int l = new_label(c);
+        jump(c, cur->op == T_LAND ? OP_JFK : cur->op == T_LOR ? OP_JTK : OP_JNNK, l, -1);
+        cexpr(c, cur->b);
+        place(c, l);
+      }
+      if (!up) break;
+      node *par = up; up = par->a; par->a = cur; cur = par;
+    }
     break;
   }
   case N_ASSIGN: cassign(c, n); break;
@@ -1140,9 +1385,9 @@ static void cexpr(cfunc *c, node *n) {
     mark_line(c, n->line);
     cexpr(c, n->a);
     op(c, OP_DUP, 1); /* the this slot, holding new.target until the call */
-    if (has_spread(n->b)) { cargs_array(c, n->b); op(c, OP_NEWARR, -2); }
+    int argc = count_list(n->b);
+    if (has_spread(n->b) || argc > BIG_LIST) { cargs_array(c, n->b); op(c, OP_NEWARR, -2); }
     else {
-      int argc = count_list(n->b);
       for (node *a = n->b; a; a = a->next) cexpr(c, a);
       op16(c, OP_NEW, argc, -argc - 1);
     }
@@ -1211,7 +1456,26 @@ static void cexpr(cfunc *c, node *n) {
 
 static funcbc *compile_fieldinit(cfunc *c, node *cls);
 
+/* the computed key of a field: evaluated here, kept in the field's nameless variable */
+static void cfield_key(cfunc *c, node *m) {
+  if (!m->v) return;
+  cexpr(c, m->a);
+  op(c, OP_TOKEY, 0);
+  emit_set_var(c, NULL, m->v, 1, m->line);
+}
+
+/* All of a class is strict code, its heritage and computed keys too. In a
+ * sloppy function those run in the function's own frame: OP_STRICTX makes
+ * the frame strict from the start of the class to its end (a handler that
+ * catches an exception thrown on the way turns it off again, vm.c). */
+static void cclass2(cfunc *c, node *n, jatom name_hint);
 static void cclass(cfunc *c, node *n, jatom name_hint) {
+  int x = !fn_strict(c);
+  if (x) { op(c, OP_STRICTX, 0); emit_byte(c, 1); c->classx++; }
+  cclass2(c, n, name_hint);
+  if (x) { c->classx--; op(c, OP_STRICTX, 0); emit_byte(c, 0); }
+}
+static void cclass2(cfunc *c, node *n, jatom name_hint) {
   scope *outer = c->sc;
   if (!n->atom && name_hint && !n->fn->name) n->fn->name = name_hint;
   if (!n->atom && n->raw && !n->fn->name) n->fn->name = atom_str(c->rt, n->raw);
@@ -1228,41 +1492,50 @@ static void cclass(cfunc *c, node *n, jatom name_hint) {
   if (!ctor) return;
   op16(c, OP_CLOSURE, add_const(c, V_P(ctor)), 1);
   emit_byte(c, OP_CLASS); emit_byte(c, n->a ? 1 : 0); /* [heritage ctor] -> [ctor proto] */
+  /* Methods and accessors are defined in source order, and the computed
+   * keys of fields are evaluated on the way (once, here). The values of
+   * static fields and the static blocks come after all of that. */
+  node *fld = n->fn->fields;   /* instance fields, in source order */
   for (node *m = n->b; m; m = m->next) {
+    for (; fld && fld->pos < m->pos; fld = fld->next) cfield_key(c, fld);
+    if (m->op == PK_FIELD) { if (!m->d) cfield_key(c, m); continue; }
     int is_static = (m->fl & NF_STATIC) != 0;
     if (is_static) op(c, OP_SWAP, 0);
-    if (m->op == PK_FIELD) {
-      /* static field or block: [proto ctor] */
-      if (m->d) { op(c, OP_HOLE, 1); }
-      else if (m->fl & NF_COMPUTED) {
-        if (m->a->k == N_IDENT && m->a->op == 1) emit_get_var(c, m->a->atom, m->a->v, 0);
-        else { cexpr(c, m->a); op(c, OP_TOKEY, 0); }
-      } else op16(c, OP_CONST, katom(c, m->a->atom), 1);
-      if (m->b) {
-        cfunc_expr(c, m->b, NULL);
-        emit_byte(c, OP_DEFMETHOD); emit_byte(c, 3); adj(c, -2);
-      } else { op(c, OP_UNDEF, 1); op(c, OP_DEFELEM, -2); }
-    } else {
-      if (m->fl & NF_COMPUTED) {
-        if (m->a->k == N_IDENT && m->a->op == 1) emit_get_var(c, m->a->atom, m->a->v, 0);
-        else { cexpr(c, m->a); op(c, OP_TOKEY, 0); }
-      } else op16(c, OP_CONST, katom(c, m->a->atom), 1);
-      cfunc_expr(c, m->b, (m->fl & NF_COMPUTED) ? NULL : m->a->atom);
-      emit_byte(c, OP_DEFMETHOD); emit_byte(c, m->op == PK_GET ? 1 : m->op == PK_SET ? 2 : 0); adj(c, -2);
-    }
+    if (m->fl & NF_COMPUTED) {
+      if (m->a->k == N_IDENT && m->a->op == 1) emit_get_var(c, m->a->atom, m->a->v, 0);
+      else { cexpr(c, m->a); op(c, OP_TOKEY, 0); }
+    } else op16(c, OP_CONST, katom(c, m->a->atom), 1);
+    cfunc_expr(c, m->b, (m->fl & NF_COMPUTED) ? NULL : m->a->atom);
+    emit_byte(c, OP_DEFMETHOD); emit_byte(c, m->op == PK_GET ? 1 : m->op == PK_SET ? 2 : 0); adj(c, -2);
     if (is_static) op(c, OP_SWAP, 0);
   }
+  for (; fld; fld = fld->next) cfield_key(c, fld);
   if (n->fn->fields) {
     funcbc *fi = compile_fieldinit(c, n);
     if (!fi) return;
     op16(c, OP_CLOSURE, add_const(c, V_P(fi)), 1);
     op(c, OP_SETFIELDINIT, -1);
   }
-  op(c, OP_POP, -1);
-  /* the inner binding of the class name */
+  /* the inner binding of the class name: the static fields and blocks may use it */
   for (var *v = n->sc->vars; v; v = v->next) {
-    if (v->kind == VK_CLASSNAME) { op(c, OP_DUP, 1); emit_set_var(c, v->name, v, 1, n->line); }
+    if (v->kind == VK_CLASSNAME) { op(c, OP_OVER, 1); emit_set_var(c, v->name, v, 1, n->line); }
   }
+  for (node *m = n->b; m; m = m->next) {
+    if (m->op != PK_FIELD) continue;
+    /* static field or block: [proto ctor] */
+    op(c, OP_SWAP, 0);
+    if (m->d) { op(c, OP_HOLE, 1); }
+    else if (m->fl & NF_COMPUTED) {
+      if (m->a->k == N_IDENT && m->a->op == 1) emit_get_var(c, m->a->atom, m->a->v, 0);
+      else emit_get_var(c, NULL, m->v, 0);
+    } else op16(c, OP_CONST, katom(c, m->a->atom), 1);
+    if (m->b) {
+      cfunc_expr(c, m->b, NULL);
+      emit_byte(c, OP_DEFMETHOD); emit_byte(c, 3); adj(c, -2);
+    } else { op(c, OP_UNDEF, 1); op(c, OP_DEFELEM, -2); }
+    op(c, OP_SWAP, 0);
+  }
+  op(c, OP_POP, -1);
   leave_block(c, n->sc, outer);
 }
 
@@ -1334,6 +1607,7 @@ static void cforinof(cfunc *c, node *n) {
   if (is_of) op(c, is_await ? OP_GETASYNCITER : OP_GETITER, 1);
   else op(c, OP_FORIN, 0);
   push_ctx(c, is_of ? CX_FOROF : CX_FORIN);
+  c->ctxs[c->nctx - 1].aw = is_await;
   push_ctx(c, CX_LOOP);
   ctx *x = &c->ctxs[c->nctx - 1];
   memcpy(x->labels, labels, sizeof labels); x->nlabels = nl;
@@ -1356,6 +1630,19 @@ static void cforinof(cfunc *c, node *n) {
     emit_byte(c, OP_GETFIELD); emit_u16(c, katom(c, c->rt->a_value)); emit_u16(c, new_ic(c));
   } else if (is_of) jump(c, OP_ITERNEXT, lend, 1);
   else jump(c, OP_FORINNEXT, lend, 1);
+  /* for-of: an exception in the binding or the body closes the iterator.
+   * The value waits in a local while the handler is set up, so that the
+   * handler's stack is exactly [it next]: a slot above that would hold
+   * stale data once a generator is suspended and resumed. */
+  int lthrow = -1;
+  if (is_of) {
+    int tmp = new_local(c);
+    lthrow = new_label(c);
+    emit_byte(c, OP_PUTLOC); emit_u16(c, tmp); adj(c, -1);
+    emit_byte(c, OP_TRY); emit_byte(c, 1); emit_target(c, lthrow);
+    push_ctx(c, CX_TRY);
+    emit_byte(c, OP_GETLOC); emit_u16(c, tmp); adj(c, 1);
+  }
   /* a fresh binding per iteration */
   scope *s = n->sc;
   c->sc = s;
@@ -1370,6 +1657,7 @@ static void cforinof(cfunc *c, node *n) {
   cloop_body(c, n->d);
   if (s && s->has_env) { op(c, OP_POPENV, 0); c->nctx--; }
   c->sc = outer;
+  if (is_of) { op(c, OP_ENDTRY, 0); c->nctx--; }
   jump(c, OP_JMP, lcont, 0);
   c->nctx--; /* loop */
   place(c, lend);
@@ -1379,7 +1667,15 @@ static void cforinof(cfunc *c, node *n) {
   jump(c, OP_JMP, lafter, 0);
   /* break lands here after unwinding: for-of closes the iterator */
   place(c, lbrk);
-  if (is_of) op(c, OP_ITERCLOSE, 0); else op(c, OP_POP, 0);
+  if (is_of) iter_close_op(c, is_await); else op(c, OP_POP, 0);
+  if (is_of) {
+    jump(c, OP_JMP, lafter, 0);
+    /* the handler: [it next exc] */
+    c->sp = x->sp + 1;
+    place(c, lthrow);
+    op(c, OP_UNDEF, 1); op(c, OP_SWAP, 0);
+    op(c, OP_ITERCLOSEX, -4);
+  }
   place(c, lafter);
   c->nctx--; /* iterator context */
   c->sp = x->sp - (is_of ? 2 : 1);
@@ -1450,7 +1746,7 @@ static void cswitch(cfunc *c, node *n) {
   int tmp = new_local(c);
   emit_byte(c, OP_PUTLOC); emit_u16(c, tmp); adj(c, -1);
   int ncase = count_list(n->b);
-  int *lcase = malloc((ncase + 1) * sizeof(int));
+  int *lcase = jm_xmalloc(((size_t)ncase + 1) * sizeof(int));
   int lbrk = new_label(c), ldef = -1, i = 0;
   for (node *cs = n->b; cs; cs = cs->next, i++) {
     lcase[i] = new_label(c);
@@ -1524,8 +1820,16 @@ static void cexpr_void(cfunc *c, node *e) {
   op(c, OP_POP, -1);
 }
 
+static void cstmt2(cfunc *c, node *n);
 static void cstmt(cfunc *c, node *n) {
-  if (!n || c->p->failed) return;
+  parser *p = c->p;
+  if (!n || p->failed) return;
+  if (++p->walk > MAX_WALK) { walk_too_deep(p, n->line); p->walk--; return; }
+  cstmt2(c, n);
+  p->walk--;
+}
+
+static void cstmt2(cfunc *c, node *n) {
   mark_line(c, n->line);
   if (n->k != N_LABEL && n->k != N_FOR && n->k != N_FORIN && n->k != N_FOROF && n->k != N_WHILE &&
       n->k != N_DOWHILE && n->k != N_SWITCH && c->npending) {
@@ -1627,9 +1931,9 @@ static void cstmts(cfunc *c, node *n) { for (; n && !c->p->failed; n = n->next) 
 /* instruction lengths, for the disassembler and for tools */
 int op_len(int o) {
   switch (o) {
-  case OP_INT8: case OP_DEFMETHOD: case OP_CLASS: case OP_OBJECT: return 2;
+  case OP_INT8: case OP_DEFMETHOD: case OP_CLASS: case OP_OBJECT: case OP_STRICTX: return 2;
   case OP_CONST: case OP_GETLOC: case OP_SETLOC: case OP_PUTLOC: case OP_PUSHENV: case OP_TYPEOFGLOBAL: case OP_DEFVAR:
-  case OP_DEFFUNC: case OP_INITLEX: case OP_DELFIELD: case OP_ARRAY: case OP_CLOSURE: case OP_NEW:
+  case OP_DEFFUNC: case OP_INITLEX: case OP_DELFIELD: case OP_DELNAME: case OP_ARRAY: case OP_CLOSURE: case OP_NEW:
   case OP_CALLARR: case OP_SUPERCALL: case OP_REST: case OP_TEMPLATE: case OP_OBJREST: case OP_INCLOC: case OP_DECLOC:
   case OP_ADDLOC: return 3;
   case OP_GETENV: case OP_SETENV: case OP_PUTENV: case OP_DEFLEX: case OP_THROWERR: return 4;
@@ -1639,7 +1943,9 @@ int op_len(int o) {
   case OP_JGE: case OP_JNLT: case OP_JNLE: case OP_JNGT: case OP_JNGE: case OP_JSEQ: case OP_JSNE: case OP_JEQ: case OP_JNE:
   case OP_GETTHISF: case OP_ADDLOCL: case OP_GETELEMLL: case OP_DEFFIELD: return 5;
   case OP_GETENVC: case OP_SETENVC: case OP_CHKENV: case OP_SETGLOBAL: case OP_JNUL: case OP_TRY: return 6;
-  case OP_GETLOCF: case OP_GETLOCF2: return 7;
+  case OP_GETLOCF: case OP_GETLOCF2: case OP_EVAL: case OP_EVDEFVAR: case OP_EVDEFFUNC: return 7;
+  case OP_EVGET: case OP_EVDEL: return 10;
+  case OP_EVSET: return 11;
   case OP_JCMPLK: case OP_JCMPLL: return 10;
   }
   return 1;
@@ -1665,6 +1971,8 @@ static void dump(funcbc *fb) {
 
 static funcbc *finish(cfunc *c, funcinfo *fi) {
   js_rt *rt = c->rt;
+  if (c->maxsp + 8 > 0xffff) cerr(c, c->lastline, "expression too complex");   /* maxstack is 16 bits */
+  if (c->p->failed) { cfunc_free(c); return NULL; }
   patch_labels(c);
   funcbc *fb = gc_new(rt, sizeof(funcbc), GT_FUNC);
   fb->code = jm_alloc(rt, c->n ? c->n : 1);
@@ -1673,6 +1981,7 @@ static funcbc *finish(cfunc *c, funcinfo *fi) {
   fb->nconsts = c->nconsts;
   fb->consts = jm_alloc(rt, (c->nconsts ? c->nconsts : 1) * sizeof(jsval));
   if (c->nconsts) memcpy(fb->consts, c->consts, c->nconsts * sizeof(jsval));
+  if (c->nics == IC_NONE) c->nics++;   /* the shared, always empty entry exists */
   fb->nics = c->nics;
   fb->ics = jm_alloc(rt, (c->nics ? c->nics : 1) * sizeof(ic));
   memset(fb->ics, 0, (c->nics ? c->nics : 1) * sizeof(ic));
@@ -1682,10 +1991,10 @@ static funcbc *finish(cfunc *c, funcinfo *fi) {
   fb->nparams = fi->nparams;
   fb->length = fi->length;
   fb->nlocals = c->nlocals;
-  fb->maxstack = c->maxsp + 8;
+  fb->maxstack = c->maxsp + 8;   /* 16 bits, checked above */
   uint32_t f = 0;
   if (fi->flags & FI_ARROW) f |= FB_ARROW;
-  if (fi->strict || (fi->flags & (FI_METHOD | FI_CTOR))) f |= FB_STRICT;
+  if (fi->strict || (fi->flags & FI_CTOR)) f |= FB_STRICT;
   if (fi->flags & FI_GEN) f |= FB_GEN;
   if (fi->flags & FI_ASYNC) f |= FB_ASYNC;
   if (fi->argvar || !fi->simple_params) f |= FB_ARGS;
@@ -1700,7 +2009,7 @@ static funcbc *finish(cfunc *c, funcinfo *fi) {
   fb->src = c->p->srcstr;
   fb->src_start = fi->src_start;
   fb->src_end = fi->src_end;
-  free(c->code); free(c->consts); free(c->lines); free(c->labels);
+  cfunc_free(c);
 #ifdef JS_DUMP
   dump(fb);
 #endif
@@ -1772,7 +2081,7 @@ static funcbc *compile_func(cfunc *parent, funcinfo *fi) {
     cstmts(c, fi->body);
   }
   op(c, OP_RETUNDEF, 0);
-  if (c->p->failed) { free(c->code); free(c->consts); free(c->lines); free(c->labels); return NULL; }
+  if (c->p->failed) { cfunc_free(c); return NULL; }
   return finish(c, fi);
 }
 
@@ -1794,7 +2103,7 @@ static funcbc *compile_fieldinit(cfunc *parent, node *cls) {
     op(c, OP_THIS, 1);
     if (m->fl & NF_COMPUTED) {
       if (m->a->k == N_IDENT && m->a->op == 1) emit_get_var(c, m->a->atom, m->a->v, 0);
-      else { cexpr(c, m->a); op(c, OP_TOKEY, 0); }
+      else emit_get_var(c, NULL, m->v, 0);   /* evaluated when the class was */
     } else op16(c, OP_CONST, katom(c, m->a->atom), 1);
     if (m->b) {
       cfunc_expr(c, m->b, NULL);
@@ -1803,7 +2112,7 @@ static funcbc *compile_fieldinit(cfunc *parent, node *cls) {
     op(c, OP_POP, -1);
   }
   op(c, OP_RETUNDEF, 0);
-  if (c->p->failed) { free(c->code); free(c->consts); free(c->lines); free(c->labels); return NULL; }
+  if (c->p->failed) { cfunc_free(c); return NULL; }
   return finish(c, fi);
 }
 
@@ -1827,8 +2136,136 @@ static funcbc *compile_top(parser *p, node *top) {
   cstmts(c, fi->body);
   emit_byte(c, OP_GETLOC); emit_u16(c, c->result_slot); adj(c, 1);
   op(c, OP_RET, -1);
-  if (p->failed) { free(c->code); free(c->consts); free(c->lines); free(c->labels); return NULL; }
+  if (p->failed) { cfunc_free(c); return NULL; }
   return finish(c, fi);
+}
+
+/* the function a direct eval runs: see parse_eval */
+static funcbc *compile_evalfunc(parser *p, node *top) {
+  cfunc cc, *c = &cc;
+  memset(c, 0, sizeof *c);
+  c->rt = p->rt; c->p = p;
+  funcinfo *fi = top->fn;
+  c->fi = fi;
+  scope *s = fi->sc;
+  c->result_slot = new_local(c);
+  op(c, OP_UNDEF, 1); emit_byte(c, OP_PUTLOC); emit_u16(c, c->result_slot); adj(c, -1);
+  if (s->kind != SC_SCRIPT) {
+    for (var *v = s->vars; v; v = v->next) v->slot = -1;
+    assign_scope_slots(c, s);
+  }
+  c->sc = s;
+  if (s->has_env) op16(c, OP_PUSHENV, s->nenv, 0);
+  if (s->kind == SC_SCRIPT) {
+    /* sloppy code: its new vars and functions go to the caller's var
+     * scope, the eval var object of the calling function (ev), or the
+     * global object at the top level; both are deletable */
+    for (var *v = s->vars; v; v = v->next) if (v->evnew) emit_evdef(c, OP_EVDEFVAR, v->evname);
+    for (var *v = s->vars; v; v = v->next) {
+      if (v->kind != VK_FUNC || !v->fdecl) continue;
+      funcbc *fb = compile_func(c, v->fdecl->fn);
+      if (!fb) return NULL;
+      op16(c, OP_CLOSURE, add_const(c, V_P(fb)), 1);
+      if (v->evto && !v->evnew) { emit_set_var(c, v->evname, v->evto, 1, 0); continue; }   /* the caller's own variable */
+      emit_evdef(c, OP_EVDEFFUNC, v->evname);
+    }
+  } else hoist_functions(c, s);
+  cstmts(c, fi->body);
+  emit_byte(c, OP_GETLOC); emit_u16(c, c->result_slot); adj(c, 1);
+  op(c, OP_RET, -1);
+  if (p->failed) { cfunc_free(c); return NULL; }
+  return finish(c, fi);
+}
+
+/* The var and function declarations of sloppy eval code belong to the
+ * caller's var scope: the function scope of the calling function (the
+ * nearest record scope with an evvar), or the global scope. On the way up
+ * to it, a let, const or class of the same name is a SyntaxError, as the
+ * standard says; a catch parameter is not (Annex B), and the code's own
+ * references then still see the parameter. In the var scope itself, a
+ * var, parameter or function of that name is the binding the code uses
+ * (evto); otherwise the eval makes a new one (evnew). */
+static void eval_bind_vars(parser *p, scope *top, scope *outer) {
+  scope *vs = NULL;
+  for (scope *s = outer; s && !vs; s = s->parent) if (s->evvar) vs = s;
+  for (var *v = top->vars; v; v = v->next) {
+    if (!v->name || (v->kind != VK_VAR && v->kind != VK_FUNC)) continue;
+    v->evname = v->name;
+    v->evnew = 1;
+    for (scope *s = outer; s; s = s->parent) {
+      var *w = scope_find(s, v->name);
+      if (w && w != s->evvar) {
+        if (s == vs) {
+          if (w->kind == VK_VAR || w->kind == VK_PARAM || w->kind == VK_FUNC) { v->evto = w; v->evnew = 0; break; }
+          if (w->kind == VK_HIDDEN && w->fdecl) break;   /* a function expression's name: the new var hides it */
+        }
+        if (w->kind == VK_CATCH && w->simple_catch) { if (!v->evto) v->evto = w; }
+        else {
+          if (!p->failed) {
+            p->failed = 1;
+            char *nm = str_to_utf8(p->rt, ATOM_STR(v->name), NULL);
+            snprintf(p->err, p->errsz, "Identifier '%s' has already been declared", nm ? nm : "");
+            free(nm);
+            p->errline = 1;
+          }
+          return;
+        }
+      }
+      if (s == vs) break;
+    }
+  }
+}
+
+/* Compiles the code of a direct eval. rec is the record its call site made
+ * (eval_record): the variables in sight of the call, by environment. */
+funcbc *js_compile_eval(js_rt *rt, const char *src, size_t len, jobj *rec, char *err, size_t errsz, int *errline) {
+  parser p;
+  memset(&p, 0, sizeof p);
+  p.rt = rt; p.src = src; p.len = len;
+  p.err = err; p.errsz = errsz;
+  p.file = "<eval>";
+  p.line = 1;
+  jstr *ss = str_alloc(rt, len);
+  for (size_t i = 0; i < len; i++) ss->p[i] = (unsigned char)src[i];
+  p.srcstr = ss;
+  rt->gc_inhibit++;
+  /* the caller's scopes, as far as they have environments */
+  const jsval *d = rec->u.arr.v;
+  int flags = (int)v_num(d[0]);
+  uint32_t nsc = (uint32_t)v_num(d[1]), at = 2;
+  funcinfo *ofi = pmalloc(&p, sizeof(funcinfo));   /* stands for the functions around the call */
+  scope *outer = NULL, **link = &outer;
+  for (uint32_t i = 0; i < nsc; i++) {
+    scope *s = pmalloc(&p, sizeof(scope));
+    s->kind = SC_BLOCK; s->fn = ofi; s->has_env = 1;
+    uint32_t nv = (uint32_t)v_num(d[at++]);
+    for (uint32_t k = 0; k < nv; k++, at += 3) {
+      var *v = pmalloc(&p, sizeof(var));
+      int kind = (int)v_num(d[at + 1]);
+      v->name = V_PTR(d[at]); v->kind = kind & 31; v->sc = s;
+      v->slot = (int)v_num(d[at + 2]);
+      v->captured = 1; v->inited = 1;
+      if (kind & 32) v->fdecl = (node *)ofi;   /* only tested, never read: the name cannot be assigned */
+      v->simple_catch = (kind & 64) != 0;
+      scope_link(&p, s, v, 0);
+      if (v->name == rt->a_evalvars) { s->evvar = v; p.any_ev = 1; }
+    }
+    s->nenv = (int)nv;
+    *link = s; link = &s->parent;
+  }
+  node *top = parse_eval(&p, outer, flags & 1);
+  funcbc *fb = NULL;
+  if (!p.failed && top->fn->sc->kind == SC_SCRIPT) eval_bind_vars(&p, top->fn->sc, outer);
+  if (!p.failed) {
+    rctx r = { rt, &p, top->fn, top->fn->sc, 0 };
+    for (var *v = top->fn->sc->vars; v; v = v->next) v->inited = 1;
+    resolve_list(&r, top->fn->body);
+  }
+  if (!p.failed) fb = compile_evalfunc(&p, top);
+  rt->gc_inhibit--;
+  while (p.ar) { arena *n = p.ar->next; free(p.ar); p.ar = n; }
+  if (!fb && errline) *errline = p.errline;
+  return fb;
 }
 
 funcbc *js_compile(js_rt *rt, const char *src, size_t len, const char *file, int flags, char *err, size_t errsz, int *errline) {

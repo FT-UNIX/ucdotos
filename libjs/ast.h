@@ -39,6 +39,7 @@ enum { PK_INIT, PK_GET, PK_SET, PK_METHOD, PK_SPREAD, PK_SHORTHAND, PK_FIELD, PK
 #define NF_AWAIT 64     /* for await */
 #define NF_PAREN 128    /* the expression was parenthesized */
 #define NF_TDZ 256      /* identifier reference needs a TDZ check */
+#define NF_EVAL 512     /* a call of the form eval(...): a direct eval when eval is the built-in function */
 
 /* declaration kinds */
 enum { VK_VAR = 1, VK_LET, VK_CONST, VK_FUNC, VK_PARAM, VK_CLASS, VK_CATCH, VK_HIDDEN, VK_CLASSNAME };
@@ -61,16 +62,23 @@ typedef struct var {
   struct scope *sc;
   struct node *fdecl; /* for VK_FUNC: the declaration to hoist */
   struct var *annexb; /* sloppy block function: the function-level var it also sets */
+  struct var *evto;   /* a var of sloppy eval code that is the caller's variable: that variable */
+  uint8_t evnew;      /* a var of sloppy eval code that the eval creates in the caller's var scope */
+  uint8_t simple_catch; /* the parameter of catch (e): a var of the same name may be declared inside (Annex B) */
+  jatom evname;       /* its name (the var may be hidden behind a catch parameter of the same name) */
 } var;
 
 typedef struct scope {
   struct scope *parent;
   struct funcinfo *fn;
   var *vars, *last;
+  struct var **htab;  /* names to variables, once there are more than a few (scope_find) */
+  uint32_t hmask, nvars;
   int kind;
   int nenv;          /* env slots */
   int has_env;
   int nlocal_base;
+  struct var *evvar;  /* a function scope whose sloppy direct evals may add vars: the variable that holds them */
 } scope;
 
 typedef struct node node;
@@ -91,6 +99,7 @@ typedef struct funcinfo {
   node *cls;         /* class constructors: the class node */
   int line;
   int strict;
+  int has_eval;      /* a direct eval somewhere in it: nothing in sight of it may be left out of the environments */
 } funcinfo;
 #define FI_ARROW 1
 #define FI_ASYNC 2
@@ -105,6 +114,7 @@ typedef struct funcinfo {
 #define FI_FIELDINIT 1024
 #define FI_DEFAULTCTOR 2048
 #define FI_STATICINIT 4096
+#define FI_EVAL 8192       /* the code of a direct eval */
 
 struct node {
   uint8_t k;
@@ -139,12 +149,26 @@ typedef struct parser {
   scope *sc;
   int in_func, in_gen, in_async, in_class_field;
   int depth;
+  int walk;                 /* depth of the resolver or the code generator in the tree */
   char *err; size_t errsz; int errline; int failed;
   const char *file;
   jstr *srcstr;
+  int any_ev;               /* some scope has an evvar: names that leave such a scope are looked up there first */
 } parser;
+
+/* Recursion limits. The parser, the resolver and the code generator recurse
+ * in C, and a UC.OS program has a 1 MiB stack. MAX_DEPTH bounds the parser
+ * (each nested construct counts two or three). MAX_WALK bounds the two tree
+ * walkers: a tree can be far deeper than the parser ever recursed, because
+ * a.b.c... and f()()... are built by loops. (a + b + c + ... is too, but
+ * both walkers go down such a chain in a loop, so its length is free.) */
+#define MAX_DEPTH 300
+#define MAX_WALK 1500
 
 void *pmalloc(parser *p, size_t n);
 node *parse_script(parser *p);
+node *parse_eval(parser *p, scope *outer, int strict);
+var *scope_find(scope *s, jatom name);
+void scope_link(parser *p, scope *s, var *v, int at_head);
 
 #endif

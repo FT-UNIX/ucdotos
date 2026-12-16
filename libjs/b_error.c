@@ -43,12 +43,16 @@ NATIVE(error_ctor) {
 NATIVE(error_to_string) {
   if (!V_ISOBJ(this_)) return THROW_TYPE("Error.prototype.toString called on non-object");
   jsval nm, msg;
-  if (get_prop(rt, this_, rt->a_name, &nm) < 0 || get_prop(rt, this_, rt->a_message, &msg) < 0) return -1;
+  uint32_t m = TMP_MARK(rt);   /* each step may run script code: keep what was read */
+  if (get_prop(rt, this_, rt->a_name, &nm) < 0) return -1;
+  tmp_push(rt, nm);
+  if (get_prop(rt, this_, rt->a_message, &msg) < 0) { TMP_RESET(rt, m); return -1; }
+  tmp_push(rt, msg);
   jstr *n = nm == V_UNDEF ? str_cstr(rt, "Error") : to_string(rt, nm);
-  if (!n) return -1;
+  if (!n) { TMP_RESET(rt, m); return -1; }
   tmp_push(rt, V_STR(n));
   jstr *ms = msg == V_UNDEF ? ATOM_STR(rt->a_empty) : to_string(rt, msg);
-  tmp_pop(rt, 1);
+  TMP_RESET(rt, m);
   if (!ms) return -1;
   if (!n->len) { *ret = V_STR(ms); return 0; }
   if (!ms->len) { *ret = V_STR(n); return 0; }
@@ -100,7 +104,7 @@ NATIVE(symbol_for) {
   s->registered = 1;
   if (rt->nsymreg == rt->symregcap) {
     rt->symregcap = rt->symregcap ? rt->symregcap * 2 : 16;
-    rt->symreg = realloc(rt->symreg, rt->symregcap * sizeof(jsym *));
+    rt->symreg = jm_xrealloc(rt->symreg, rt->symregcap * sizeof(jsym *));
   }
   rt->symreg[rt->nsymreg++] = s;
   *ret = V_SYM(s);

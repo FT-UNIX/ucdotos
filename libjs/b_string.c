@@ -69,8 +69,10 @@ static int change_case(js_rt *rt, jsval this_, int upper, jsval *ret) {
   if (!s) return -1;
   s = str_flat(rt, s);
   sb b; sb_init(&b);
+  tmp_push(rt, V_STR(s));
   for (uint32_t i = 0; i < s->len; i++) {
     uint32_t c = s->p[i];
+    if (POLL_CHARS(rt, i)) { sb_free(&b); tmp_pop(rt, 1); return -1; }
     if (upper && c == 0xdf) { sb_ascii(&b, "SS"); continue; }
     if (!upper && c == 0x3a3) {
       /* final sigma: after a letter and not before one */
@@ -80,8 +82,8 @@ static int change_case(js_rt *rt, jsval this_, int upper, jsval *ret) {
     }
     sb_unit(&b, upper ? to_upper_cp(c) : to_lower_cp(c));
   }
-  *ret = V_STR(sb_done(rt, &b));
-  return 0;
+  tmp_pop(rt, 1);
+  return sb_finish(rt, &b, ret);
 }
 NATIVE(str_to_upper) { return change_case(rt, this_, 1, ret); }
 NATIVE(str_to_lower) { return change_case(rt, this_, 0, ret); }
@@ -90,14 +92,17 @@ NATIVE(str_to_lower) { return change_case(rt, this_, 0, ret); }
 
 NATIVE(string_ctor) {
   jstr *s;
+  jsval nt = rt->new_target;   /* read now: the conversion below may run other calls, which reset it */
   if (argc == 0) s = ATOM_STR(rt->a_empty);
-  else if (V_ISSYM(argv[0]) && rt->new_target == V_UNDEF) {
+  else if (V_ISSYM(argv[0]) && nt == V_UNDEF) {
     jsym *y = V_PTR(argv[0]);
     s = str_concat(rt, str_cstr(rt, "Symbol("), y->desc ? y->desc : ATOM_STR(rt->a_empty));
     s = str_concat(rt, s, str_cstr(rt, ")"));
   } else { s = to_string(rt, argv[0]); if (!s) return -1; }
-  if (rt->new_target != V_UNDEF) {
-    jobj *o = obj_create_from_ctor(rt, rt->new_target, rt->string_proto, JC_STRING);
+  if (nt != V_UNDEF) {
+    tmp_push(rt, V_STR(s));   /* a getter for the prototype may run script code */
+    jobj *o = obj_create_from_ctor(rt, nt, rt->string_proto, JC_STRING);
+    tmp_pop(rt, 1);
     if (!o) return -1;
     o->u.prim.v = V_STR(s);
     *ret = V_OBJ(o);
@@ -111,45 +116,49 @@ NATIVE(string_from_char_code) {
   sb b; sb_init(&b);
   for (int i = 0; i < argc; i++) {
     uint32_t u;
-    if (to_uint32(rt, argv[i], &u) < 0) { sb_free(&b); return -1; }
+    if (native_poll(rt) < 0 || to_uint32(rt, argv[i], &u) < 0) { sb_free(&b); return -1; }
     sb_unit(&b, u & 0xffff);
   }
-  *ret = V_STR(sb_done(rt, &b));
-  return 0;
+  return sb_finish(rt, &b, ret);
 }
 
 NATIVE(string_from_code_point) {
   sb b; sb_init(&b);
   for (int i = 0; i < argc; i++) {
     double d;
-    if (to_number(rt, argv[i], &d) < 0) { sb_free(&b); return -1; }
+    if (native_poll(rt) < 0 || to_number(rt, argv[i], &d) < 0) { sb_free(&b); return -1; }
     if (d != trunc(d) || d < 0 || d > 0x10ffff) { sb_free(&b); return THROW_RANGE("Invalid code point %g", d); }
     sb_putc(&b, (uint32_t)d);
   }
-  *ret = V_STR(sb_done(rt, &b));
-  return 0;
+  return sb_finish(rt, &b, ret);
 }
 
 NATIVE(string_raw) {
   jobj *cooked = to_object(rt, A(0));
   if (!cooked) return -1;
+  /* the conversions below run script code: keep both objects alive */
+  uint32_t m = TMP_MARK(rt);
+  tmp_push(rt, V_OBJ(cooked));
   jsval raw;
-  if (get_prop(rt, V_OBJ(cooked), rt->a_raw, &raw) < 0) return -1;
+  if (get_prop(rt, V_OBJ(cooked), rt->a_raw, &raw) < 0) { TMP_RESET(rt, m); return -1; }
+  tmp_push(rt, raw);
   long long n = js_length(rt, raw);
-  if (n < 0) return -1;
+  if (n < 0) { TMP_RESET(rt, m); return -1; }
   sb b; sb_init(&b);
-  for (long long i = 0; i < n; i++) {
+  for (long long i = 0; i < n && !b.oom; i++) {
     jsval v;
-    if (get_index(rt, raw, (uint32_t)i, &v) < 0) { sb_free(&b); return -1; }
+    if (native_poll(rt) < 0 || get_elem(rt, raw, V_NUM((double)i), &v) < 0) { sb_free(&b); TMP_RESET(rt, m); return -1; }
     jstr *s = to_string(rt, v);
-    if (!s) { sb_free(&b); return -1; }
+    if (!s) { sb_free(&b); TMP_RESET(rt, m); return -1; }
     sb_str(rt, &b, s);
     if (i + 1 < n && i + 1 < argc) {
       jstr *t = to_string(rt, argv[i + 1]);
-      if (!t) { sb_free(&b); return -1; }
+      if (!t) { sb_free(&b); TMP_RESET(rt, m); return -1; }
       sb_str(rt, &b, t);
     }
   }
+  TMP_RESET(rt, m);
+  if (b.oom) { sb_free(&b); return THROW_RANGE("Invalid string length"); }
   *ret = V_STR(sb_done(rt, &b));
   return 0;
 }
@@ -198,24 +207,30 @@ NATIVE(sp_index_of) {
   THIS_STR(s);
   jstr *p = to_string(rt, A(0));
   if (!p) { DONE_STR(); return -1; }
+  tmp_push(rt, V_STR(p));   /* the next conversion may run script code */
   double pos;
   if (to_integer(rt, A(1), &pos) < 0) { DONE_STR(); return -1; }
   if (pos < 0) pos = 0;
   if (pos > s->len) pos = s->len;
-  *ret = V_NUM((double)str_index_of(rt, s, p, (uint32_t)pos));
+  int64_t at = str_index_of(rt, s, p, (uint32_t)pos);
   DONE_STR();
+  if (at < -1) return -1;
+  *ret = V_NUM((double)at);
   return 0;
 }
 NATIVE(sp_last_index_of) {
   THIS_STR(s);
   jstr *p = to_string(rt, A(0));
   if (!p) { DONE_STR(); return -1; }
+  tmp_push(rt, V_STR(p));   /* the next conversion may run script code */
   double pos;
   if (to_number(rt, A(1), &pos) < 0) { DONE_STR(); return -1; }
   pos = pos != pos ? INFINITY : trunc(pos);
   if (pos < 0) pos = 0;
-  *ret = V_NUM((double)str_last_index_of(rt, s, p, pos > s->len ? s->len : (int64_t)pos));
+  int64_t at = str_last_index_of(rt, s, p, pos > s->len ? s->len : (int64_t)pos);
   DONE_STR();
+  if (at < -1) return -1;
+  *ret = V_NUM((double)at);
   return 0;
 }
 
@@ -231,12 +246,15 @@ NATIVE(str_includes) {
   if (no_regexp(rt, A(0), "includes") < 0) { DONE_STR(); return -1; }
   jstr *p = to_string(rt, A(0));
   if (!p) { DONE_STR(); return -1; }
+  tmp_push(rt, V_STR(p));   /* the next conversion may run script code */
   double pos;
   if (to_integer(rt, A(1), &pos) < 0) { DONE_STR(); return -1; }
   if (pos < 0) pos = 0;
   if (pos > s->len) pos = s->len;
-  *ret = V_BOOL(str_index_of(rt, s, p, (uint32_t)pos) >= 0);
+  int64_t at = str_index_of(rt, s, p, (uint32_t)pos);
   DONE_STR();
+  if (at < -1) return -1;
+  *ret = V_BOOL(at >= 0);
   return 0;
 }
 
@@ -245,6 +263,7 @@ NATIVE(str_starts_with) {
   if (no_regexp(rt, A(0), "startsWith") < 0) { DONE_STR(); return -1; }
   jstr *p = to_string(rt, A(0));
   if (!p) { DONE_STR(); return -1; }
+  tmp_push(rt, V_STR(p));   /* the next conversion may run script code */
   p = str_flat(rt, p);
   double pos;
   if (to_integer(rt, A(1), &pos) < 0) { DONE_STR(); return -1; }
@@ -261,6 +280,7 @@ NATIVE(str_ends_with) {
   if (no_regexp(rt, A(0), "endsWith") < 0) { DONE_STR(); return -1; }
   jstr *p = to_string(rt, A(0));
   if (!p) { DONE_STR(); return -1; }
+  tmp_push(rt, V_STR(p));   /* the next conversion may run script code */
   p = str_flat(rt, p);
   double end = s->len;
   if (A(1) != V_UNDEF && to_integer(rt, A(1), &end) < 0) { DONE_STR(); return -1; }
@@ -318,6 +338,7 @@ static int trim(js_rt *rt, jsval this_, int where, jsval *ret) {
   uint32_t a = 0, b = s->len;
   if (where & 1) while (a < b && is_ws(s->p[a])) a++;
   if (where & 2) while (b > a && is_ws(s->p[b - 1])) b--;
+  if (a + (s->len - b) >= 256) native_work(rt, (a + (s->len - b)) >> 4);
   *ret = V_STR(str_sub(rt, s, a, b));
   return 0;
 }
@@ -339,11 +360,16 @@ static int pad(js_rt *rt, jsval this_, int argc, const jsval *argv, int at_start
   f = str_flat(rt, f);
   uint32_t need = (uint32_t)len - s->len;
   sb b; sb_init(&b);
+  uint32_t m = TMP_MARK(rt);
+  tmp_push(rt, V_STR(s)); tmp_push(rt, V_STR(f));
   if (!at_start) sb_str(rt, &b, s);
-  for (uint32_t i = 0; i < need; i++) sb_unit(&b, f->p[i % f->len]);
+  for (uint32_t i = 0; i < need; i++) {
+    if (POLL_CHARS(rt, i)) { sb_free(&b); TMP_RESET(rt, m); return -1; }
+    sb_unit(&b, f->p[i % f->len]);
+  }
   if (at_start) sb_str(rt, &b, s);
-  *ret = V_STR(sb_done(rt, &b));
-  return 0;
+  TMP_RESET(rt, m);
+  return sb_finish(rt, &b, ret);
 }
 NATIVE(str_pad_start) { return pad(rt, this_, argc, argv, 1, ret); }
 NATIVE(str_pad_end) { return pad(rt, this_, argc, argv, 0, ret); }
@@ -356,10 +382,13 @@ NATIVE(str_repeat) {
   if (n * s->len > STR_MAX) { DONE_STR(); return THROW_RANGE("Invalid string length"); }
   if (!s->len || !n) { DONE_STR(); *ret = V_STR(ATOM_STR(rt->a_empty)); return 0; }   /* ''.repeat(1e15) must not loop */
   sb b; sb_init(&b);
-  for (double i = 0; i < n; i++) sb_u16(&b, s->p, s->len);
-  *ret = V_STR(sb_done(rt, &b));
+  for (double i = 0; i < n; i++) {
+    if (native_poll_n(rt, 1 + (s->len >> 6)) < 0) { sb_free(&b); DONE_STR(); return -1; }
+    sb_u16(&b, s->p, s->len);
+  }
+  int e = sb_finish(rt, &b, ret);
   DONE_STR();
-  return 0;
+  return e;
 }
 
 NATIVE(sp_concat) {
@@ -401,7 +430,7 @@ jstr *get_substitution(js_rt *rt, jstr *matched, jstr *str, uint32_t pos, jobj *
   repl = str_flat(rt, repl); str = str_flat(rt, str); matched = str_flat(rt, matched);
   sb b; sb_init(&b);
   uint32_t m = caps ? caps->u.arr.len : 0;
-  for (uint32_t i = 0; i < repl->len; i++) {
+  for (uint32_t i = 0; i < repl->len && !b.oom; i++) {
     uint16_t c = repl->p[i];
     if (c != '$' || i + 1 >= repl->len) { sb_unit(&b, c); continue; }
     uint16_t d = repl->p[i + 1];
@@ -471,7 +500,9 @@ static int replace_impl(js_rt *rt, jsval this_, int argc, const jsval *argv, jsv
   sb b; sb_init(&b);
   uint32_t last = 0;
   int64_t pos = str_index_of(rt, s, ps, 0);
+  if (pos < -1) { sb_free(&b); TMP_RESET(rt, m); return -1; }
   while (pos >= 0) {
+    if (b.oom || native_poll_n(rt, fn ? POLL_CALL : 4) < 0) { if (b.oom) THROW_RANGE("Invalid string length"); sb_free(&b); TMP_RESET(rt, m); return -1; }
     sb_u16(&b, s->p + last, (uint32_t)pos - last);
     jstr *r;
     if (fn) {
@@ -480,16 +511,17 @@ static int replace_impl(js_rt *rt, jsval this_, int argc, const jsval *argv, jsv
       r = to_string(rt, rv);
       if (!r) { sb_free(&b); TMP_RESET(rt, m); return -1; }
     } else r = get_substitution(rt, ps, s, (uint32_t)pos, NULL, V_UNDEF, rs);
+    if (!r) { sb_free(&b); TMP_RESET(rt, m); return -1; }
     sb_str(rt, &b, r);
     last = (uint32_t)pos + ps->len;
     if (!all) break;
     pos = str_index_of(rt, s, ps, last + (ps->len ? 0 : 1));
+    if (pos < -1) { sb_free(&b); TMP_RESET(rt, m); return -1; }
     if (!ps->len && last >= s->len) { if (pos < 0) break; }
   }
   if (last <= s->len) sb_u16(&b, s->p + last, s->len - last);
   TMP_RESET(rt, m);
-  *ret = V_STR(sb_done(rt, &b));
-  return 0;
+  return sb_finish(rt, &b, ret);
 }
 NATIVE(str_replace) { return replace_impl(rt, this_, argc, argv, ret, 0); }
 NATIVE(str_replace_all) { return replace_impl(rt, this_, argc, argv, ret, 1); }
@@ -516,18 +548,21 @@ NATIVE(str_split) {
   s = str_flat(rt, s); ss = str_flat(rt, ss);
   if (!lim) { TMP_RESET(rt, m); *ret = V_OBJ(res); return 0; }
   if (!ss->len) {
-    for (uint32_t i = 0; i < s->len && res->u.arr.len < lim; i++) arr_push(rt, res, V_STR(str_char(rt, s->p[i])));
+    for (uint32_t i = 0; i < s->len && res->u.arr.len < lim; i++)
+      if (native_poll_n(rt, 2) < 0 || arr_push(rt, res, V_STR(str_char(rt, s->p[i]))) < 0) { TMP_RESET(rt, m); return -1; }
     TMP_RESET(rt, m);
     *ret = V_OBJ(res);
     return 0;
   }
   uint32_t last = 0;
   int64_t pos;
+  tmp_push(rt, V_STR(ss));
   while ((pos = str_index_of(rt, s, ss, last)) >= 0 && res->u.arr.len < lim) {
-    arr_push(rt, res, V_STR(str_sub(rt, s, last, (uint32_t)pos)));
+    if (native_poll_n(rt, 4) < 0 || arr_push(rt, res, V_STR(str_sub(rt, s, last, (uint32_t)pos))) < 0) { TMP_RESET(rt, m); return -1; }
     last = (uint32_t)pos + ss->len;
   }
-  if (res->u.arr.len < lim) arr_push(rt, res, V_STR(str_sub(rt, s, last, s->len)));
+  if (pos < -1) { TMP_RESET(rt, m); return -1; }
+  if (res->u.arr.len < lim && arr_push(rt, res, V_STR(str_sub(rt, s, last, s->len))) < 0) { TMP_RESET(rt, m); return -1; }
   TMP_RESET(rt, m);
   *ret = V_OBJ(res);
   return 0;
@@ -595,7 +630,9 @@ static int html(js_rt *rt, jsval this_, const char *tag, const char *attr, jsval
   sb b; sb_init(&b);
   sb_unit(&b, '<'); sb_ascii(&b, tag);
   if (attr) {
+    tmp_push(rt, V_STR(s));
     jstr *a = to_string(rt, av);
+    tmp_pop(rt, 1);
     if (!a) { sb_free(&b); return -1; }
     sb_unit(&b, ' '); sb_ascii(&b, attr); sb_ascii(&b, "=\"");
     a = str_flat(rt, a);
@@ -603,8 +640,7 @@ static int html(js_rt *rt, jsval this_, const char *tag, const char *attr, jsval
     sb_unit(&b, '"');
   }
   sb_unit(&b, '>'); sb_str(rt, &b, s); sb_ascii(&b, "</"); sb_ascii(&b, tag); sb_unit(&b, '>');
-  *ret = V_STR(sb_done(rt, &b));
-  return 0;
+  return sb_finish(rt, &b, ret);
 }
 NATIVE(str_anchor) { return html(rt, this_, "a", "name", A(0), ret); }
 NATIVE(str_link) { return html(rt, this_, "a", "href", A(0), ret); }

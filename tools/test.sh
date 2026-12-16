@@ -1,6 +1,8 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-or-later
-# Run the system test suites against a build directory and fail if any check fails.
+# Run the system test suites against a build directory and fail if any check fails:
+# kernel (twice), C library, uconf, shell, sound, network, router, platform, large files,
+# JavaScript, web engine.
 #   sh tools/test.sh [build-dir]        (normally through: make B=build-NAME test)
 B=${1:-build}
 fail=0
@@ -22,5 +24,7 @@ run "network  " node tools/run.mjs --build="$B" --init=/bin/nettest
 run "router   " node tools/tests/router-http.mjs --build="$B"
 run "platform " node tools/tests/platform-local.mjs --build="$B"
 run "large files" node tools/run.mjs --build="$B" --init=/bin/arenatest
+run "JavaScript" node tools/run.mjs --build="$B" --init=/bin/jstest --args="--api /usr/share/tests/js"
+run "web engine" node tools/run.mjs --build="$B" --init=/bin/webtest
 if [ $fail -eq 0 ]; then echo "all suites passed"; else echo "some suites failed"; fi
 exit $fail

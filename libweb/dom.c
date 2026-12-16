@@ -94,6 +94,34 @@ double web_now_ms(void) {
   clock_gettime(CLOCK_MONOTONIC, &t);
   return t.tv_sec * 1000.0 + t.tv_nsec / 1e6;
 }
+/* Long work (a script, a big picture) calls this now and then so that the rest of UC.OS
+ * keeps running: UC.OS switches processes only when one waits in the kernel, and a sleep
+ * of one nanosecond is the shortest wait there is. At most one sleep per WEB_YIELD_MS. */
+#define WEB_YIELD_MS 8.0
+static int yield_now(void) {   /* 1 when it slept */
+  static double last;
+  double now = web_now_ms();
+  if (now - last < WEB_YIELD_MS) return 0;
+  struct timespec one = {0, 1};
+  nanosleep(&one, NULL);
+  last = web_now_ms();
+  return 1;
+}
+void web_yield(void) { yield_now(); }
+int (*web_stop_hook)(void);
+int web_stopped(void) { return web_stop_hook && web_stop_hook(); }
+/* Every 256th call may yield. When it does (at most once per WEB_YIELD_MS), it
+ * also asks web_stopped(), so a close request is seen during a long parse,
+ * cascade or layout too. Returns 1 then: the loop ends early and leaves what
+ * it made so far in a state that can be used (a shorter document, elements
+ * without a style, boxes not placed). It does not remember the answer: a loop
+ * that must stay stopped keeps its own flag. */
+int web_poll_stop(void) {
+  static unsigned n;
+  if ((++n & 255) || !yield_now()) return 0;
+  return web_stopped();
+}
+void web_poll(void) { (void)web_poll_stop(); }
 
 /* -------------------------------------------------------------------- atoms */
 /* Open addressing, power-of-two table; strings live for the program's life. */
@@ -136,9 +164,26 @@ static int atom_add(const char *s, int n) {
   } else ahash_put(a);
   return a;
 }
+/* The names below atom_floor live as long as the program: the built-in ones and those
+ * of the browser's own style sheet. The rest came from pages; they go when the last
+ * node of the last document is freed (atoms_trim), so a long session does not keep
+ * every name it ever saw. */
+static int atom_floor;
 static void atoms_init(void) {
   if (nat) return;
   for (int i = 0; i < A__COUNT; i++) atom_add(atom_names[i], (int)strlen(atom_names[i]));
+  atom_floor = nat;
+  style_ua_sheet();   /* its names are made now, below the floor */
+  atom_floor = nat;
+}
+int web_atom_count(void) { atoms_init(); return nat; }
+static void atoms_trim(void) {
+  if (!nat || nat == atom_floor || dom_live) return;
+  style_forget(NULL);   /* the rule index names atoms */
+  for (int k = atom_floor; k < nat; k++) free(astr[k]);
+  nat = atom_floor;
+  memset(ahash, 0, sizeof *ahash * (size_t)hcap);
+  for (int k = 0; k < nat; k++) ahash_put(k);
 }
 int atom(const char *s, int n) {
   atoms_init();
@@ -219,6 +264,9 @@ static void unlink_node(wnode *c) {
   }
 }
 void dom_insert_before(wnode *p, wnode *c, wnode *ref) {
+  /* a node put before itself (body.prepend(body.firstChild), x.before(x)) goes before its
+   * next sibling: linking it to itself would make the sibling list a ring */
+  if (ref == c) ref = c->next;
   if (c->parent) unlink_node(c);
   if (c->type == N_FRAG) {          /* a fragment moves its children */
     while (c->first) dom_insert_before(p, c->first, ref);
@@ -288,8 +336,8 @@ static int sort_addrs(void **v, size_t n) {
 void web_free_end(void) {
   if (--batching > 0) return;
   if (batch.n > 1 && sort_addrs(batch.v, batch.n) == 0)
-    for (size_t i = batch.n; i-- > 0;) free(batch.v[i]);   /* highest address first */
-  else for (size_t i = 0; i < batch.n; i++) free(batch.v[i]);
+    for (size_t i = batch.n; i-- > 0;) { free(batch.v[i]); web_poll(); }   /* highest address first */
+  else for (size_t i = 0; i < batch.n; i++) { free(batch.v[i]); web_poll(); }
   free(batch.v);
   batch.v = NULL; batch.n = batch.cap = 0;
 }
@@ -424,7 +472,8 @@ static int raw_text_parent(const wnode *p) {
   if (!p || p->type != N_ELEM || p->ns != NS_HTML) return 0;
   switch (p->tag) {
   case A_style: case A_script: case A_xmp: case A_iframe: case A_noembed: case A_noframes:
-  case A_plaintext: case A_noscript: return 1;
+  case A_plaintext: return 1;
+  case A_noscript: return !(p->doc && p->doc->noscript);   /* raw text only when scripting is on */
   }
   return 0;
 }
@@ -435,7 +484,10 @@ static int ser_open(const wnode *n, wbuf *o) {
     if (raw_text_parent(n->parent)) wbuf_put(o, n->data, n->len);
     else escape(o, n->data, n->len, 0);
     return 0;
-  case N_COMMENT: wbuf_puts(o, "<!--"); wbuf_put(o, n->data, n->len); wbuf_puts(o, "-->"); return 0;
+  case N_COMMENT:
+    /* caret set: a processing instruction from the parser, data "target data" (html.c) */
+    if (n->caret) { wbuf_puts(o, "<?"); wbuf_put(o, n->data, n->len); wbuf_puts(o, ">"); return 0; }
+    wbuf_puts(o, "<!--"); wbuf_put(o, n->data, n->len); wbuf_puts(o, "-->"); return 0;
   case N_DOCTYPE: wbuf_puts(o, "<!DOCTYPE "); wbuf_put(o, n->data, n->len); wbuf_puts(o, ">"); return 0;
   case N_ELEM:
     wbuf_putc(o, '<'); wbuf_puts(o, web_atom_str(n->tag));
@@ -471,11 +523,21 @@ void dom_serialize(const wnode *n, wbuf *o, int inner) {
 }
 
 /* html5lib's tree format: "| " plus two spaces per level; attributes sorted. */
+typedef struct { char *name; const char *value; } dump_attr;
 static int cmp_attr(const void *a, const void *b) {
-  return strcmp(web_atom_str(((const wattr *)a)->name), web_atom_str(((const wattr *)b)->name));
+  return strcmp(((const dump_attr *)a)->name, ((const dump_attr *)b)->name);
 }
-static void dump(const wnode *n, wbuf *o, int depth) {
-  for (const wnode *c = n->first; c; c = c->next) {
+/* The attributes that the parser puts in a namespace on SVG and MathML
+ * elements. The tree format writes those as "xlink href". */
+static int ns_attr(const char *s) {
+  static const char *l[] = { "xlink:actuate", "xlink:arcrole", "xlink:href", "xlink:role", "xlink:show", "xlink:title",
+    "xlink:type", "xml:lang", "xml:space", "xmlns:xlink" };
+  for (unsigned i = 0; i < sizeof l / sizeof *l; i++) if (!strcmp(s, l[i])) return 1;
+  return 0;
+}
+/* one node's lines; returns the depth its children are written at */
+static int dump_one(const wnode *c, wbuf *o, int depth) {
+  {
     wbuf_puts(o, "| ");
     for (int i = 0; i < depth; i++) wbuf_puts(o, "  ");
     switch (c->type) {
@@ -485,13 +547,19 @@ static void dump(const wnode *n, wbuf *o, int depth) {
       else if (c->ns == NS_MATHML) wbuf_puts(o, "math ");
       wbuf_puts(o, web_atom_str(c->tag)); wbuf_puts(o, ">\n");
       if (c->nattrs) {
-        wattr *s = malloc(sizeof *s * (size_t)c->nattrs);
-        memcpy(s, c->attrs, sizeof *s * (size_t)c->nattrs);
+        dump_attr *s = malloc(sizeof *s * (size_t)c->nattrs);
+        for (int i = 0; i < c->nattrs; i++) {
+          const char *an = web_atom_str(c->attrs[i].name);
+          s[i].name = wstrndup(an, (int)strlen(an));
+          s[i].value = c->attrs[i].value;
+          if (c->ns != NS_HTML && ns_attr(an)) *strchr(s[i].name, ':') = ' ';
+        }
         qsort(s, (size_t)c->nattrs, sizeof *s, cmp_attr);
         for (int i = 0; i < c->nattrs; i++) {
           wbuf_puts(o, "| ");
           for (int k = 0; k <= depth; k++) wbuf_puts(o, "  ");
-          wbuf_printf(o, "%s=\"%s\"\n", web_atom_str(s[i].name), s[i].value);
+          wbuf_puts(o, s[i].name); wbuf_puts(o, "=\""); wbuf_puts(o, s[i].value); wbuf_puts(o, "\"\n");
+          free(s[i].name);
         }
         free(s);
       }
@@ -499,18 +567,40 @@ static void dump(const wnode *n, wbuf *o, int depth) {
         wbuf_puts(o, "| ");
         for (int k = 0; k <= depth; k++) wbuf_puts(o, "  ");
         wbuf_puts(o, "content\n");
-        dump(c, o, depth + 2);
-        continue;
+        return depth + 2;
       }
       break;
     case N_TEXT: wbuf_putc(o, '"'); wbuf_put(o, c->data, c->len); wbuf_puts(o, "\"\n"); break;
-    case N_COMMENT: wbuf_puts(o, "<!-- "); wbuf_put(o, c->data, c->len); wbuf_puts(o, " -->\n"); break;
+    case N_COMMENT:
+      if (c->caret) { wbuf_puts(o, "<?"); wbuf_put(o, c->data, c->len); wbuf_puts(o, "?>\n"); break; }
+      wbuf_puts(o, "<!-- "); wbuf_put(o, c->data, c->len); wbuf_puts(o, " -->\n"); break;
     case N_DOCTYPE: wbuf_puts(o, "<!DOCTYPE "); wbuf_put(o, c->data, c->len); wbuf_puts(o, ">\n"); break;
     }
-    dump(c, o, depth + 1);
   }
+  return depth + 1;
 }
-void dom_dump(const wnode *n, wbuf *o) { dump(n, o, 0); }
+/* The html5lib test format. Iterative: a page can nest 100,000 deep. */
+void dom_dump(const wnode *n, wbuf *o) {
+  int *ds = NULL, sp = 0, cap = 0, depth = 0;
+  const wnode *c = n->first;
+  while (c) {
+    int child = dump_one(c, o, depth);
+    if (c->first) {
+      if (sp == cap) { cap = cap ? cap * 2 : 64; int *v = realloc(ds, sizeof *v * (size_t)cap); if (!v) abort(); ds = v; }
+      ds[sp++] = depth;
+      depth = child; c = c->first;
+      continue;
+    }
+    while (c && !c->next) {
+      c = c->parent;
+      if (c == n || !sp) { c = NULL; break; }
+      depth = ds[--sp];
+    }
+    if (c) c = c->next;
+  }
+  free(ds);
+}
+
 
 void doc_free(wdoc *d) {
   if (!d) return;
@@ -524,6 +614,7 @@ void doc_free(wdoc *d) {
   free(d->url); free(d->base); free(d->title);
   free(d);
   web_free_end();
+  atoms_trim();
 }
 void doc_mark_dirty(wdoc *d, int what) {
   if (what & 1) d->style_dirty = 1;

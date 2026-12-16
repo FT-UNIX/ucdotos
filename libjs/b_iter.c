@@ -19,9 +19,10 @@ int iterate_to_array(js_rt *rt, jsval iterable, jobj **out) {
   tmp_push(rt, it); tmp_push(rt, nx);
   for (;;) {
     jsval v; int done;
+    if (native_poll_n(rt, POLL_CALL) < 0) { iter_close(rt, it); TMP_RESET(rt, m); return -1; }
     if (iter_step(rt, it, nx, &v, &done) < 0) { TMP_RESET(rt, m); return -1; }
     if (done) break;
-    arr_push(rt, a, v);
+    if (arr_push(rt, a, v) < 0) { iter_close(rt, it); TMP_RESET(rt, m); return -1; }   /* an iterator without an end */
   }
   TMP_RESET(rt, m);
   *out = a;
@@ -82,6 +83,26 @@ NATIVE(agen_return) { return agen_request(rt, this_, 2, A(0), ret); }
 NATIVE(wrap_not_done) { *ret = V_OBJ(iter_result(rt, A(0), 0)); return 0; }
 NATIVE(wrap_done) { *ret = V_OBJ(iter_result(rt, A(0), 1)); return 0; }
 
+/* the rest of next, return and throw once the sync iterator gave the result r:
+ * cap settles with r's value, awaited, and r's done */
+static void afs_continue(js_rt *rt, jobj *cap, jsval r) {
+  uint32_t m = TMP_MARK(rt);
+  jsval d, v;
+  int done = 0;
+  /* done is turned into a flag at once: the getter for value may run script code */
+  if (get_prop(rt, r, rt->a_done, &d) < 0 || (done = to_bool(d), get_prop(rt, r, rt->a_value, &v)) < 0) {
+    promise_settle(rt, cap, 1, js_exception(rt));
+    return;
+  }
+  jobj *p;
+  if (promise_resolve_value(rt, v, &p) < 0) { promise_settle(rt, cap, 1, js_exception(rt)); return; }
+  tmp_push(rt, V_OBJ(p));
+  jobj *wrap = native_new(rt, "", 1, done ? wrap_done : wrap_not_done, NULL);
+  tmp_push(rt, V_OBJ(wrap));
+  promise_then_internal(rt, p, V_OBJ(wrap), V_UNDEF, cap);
+  TMP_RESET(rt, m);
+}
+
 NATIVE(afs_next) {
   if (!V_ISOBJ(this_) || O(this_)->cls != JC_ASYNCFROMSYNC) return THROW_TYPE("not an async-from-sync iterator");
   jobj *w = O(this_);
@@ -97,22 +118,53 @@ NATIVE(afs_next) {
     TMP_RESET(rt, m);
     return 0;
   }
-  tmp_push(rt, r);
-  jsval d, v;
-  if (get_prop(rt, r, rt->a_done, &d) < 0 || get_prop(rt, r, rt->a_value, &v) < 0) {
-    promise_settle(rt, cap, 1, js_exception(rt));
-    TMP_RESET(rt, m);
-    return 0;
-  }
-  jobj *p;
-  if (promise_resolve_value(rt, v, &p) < 0) { promise_settle(rt, cap, 1, js_exception(rt)); TMP_RESET(rt, m); return 0; }
-  tmp_push(rt, V_OBJ(p));
-  jobj *wrap = native_new(rt, "", 1, to_bool(d) ? wrap_done : wrap_not_done, NULL);
-  tmp_push(rt, V_OBJ(wrap));
-  promise_then_internal(rt, p, V_OBJ(wrap), V_UNDEF, cap);
+  afs_continue(rt, cap, r);
   TMP_RESET(rt, m);
   return 0;
 }
+
+/* return and throw: the sync iterator's method of that name, if it has
+ * one, its result awaited as next's is. Without return, the value comes
+ * back done. Without throw, the sync iterator is closed and the promise
+ * rejected with a TypeError: the loop that called throw broke a protocol. */
+static int afs_method(js_rt *rt, jsval this_, int argc, const jsval *argv, jsval *ret, int is_throw) {
+  if (!V_ISOBJ(this_) || O(this_)->cls != JC_ASYNCFROMSYNC) return THROW_TYPE("not an async-from-sync iterator");
+  jsval it = O(this_)->u.it.obj, fn, r;
+  jobj *cap = promise_new(rt);
+  uint32_t m = TMP_MARK(rt);
+  tmp_push(rt, V_OBJ(cap));
+  *ret = V_OBJ(cap);
+  if (get_prop(rt, it, is_throw ? rt->a_throw_ : rt->a_return_, &fn) < 0) goto reject;
+  if (!V_ISNULLISH(fn) && !obj_is_callable(fn)) { THROW_TYPE("%s is not a function", is_throw ? "throw" : "return"); goto reject; }
+  if (V_ISNULLISH(fn)) {
+    if (!is_throw) {
+      promise_settle(rt, cap, 0, V_OBJ(iter_result(rt, A(0), 1)));
+      TMP_RESET(rt, m);
+      return 0;
+    }
+    jsval rf, rr;
+    if (get_prop(rt, it, rt->a_return_, &rf) < 0) goto reject;
+    if (!V_ISNULLISH(rf)) {
+      if (!obj_is_callable(rf)) { THROW_TYPE("return is not a function"); goto reject; }
+      if (vm_call(rt, rf, it, 0, NULL, &rr) < 0) goto reject;
+      if (!V_ISOBJ(rr)) { THROW_TYPE("Iterator result is not an object"); goto reject; }
+    }
+    THROW_TYPE("The iterator does not provide a 'throw' method");
+    goto reject;
+  }
+  if (vm_call(rt, fn, it, argc ? 1 : 0, argv, &r) < 0) goto reject;
+  if (!V_ISOBJ(r)) { THROW_TYPE("Iterator result is not an object"); goto reject; }
+  tmp_push(rt, r);
+  afs_continue(rt, cap, r);
+  TMP_RESET(rt, m);
+  return 0;
+reject:
+  promise_settle(rt, cap, 1, js_exception(rt));
+  TMP_RESET(rt, m);
+  return 0;
+}
+NATIVE(afs_return) { (void)data; return afs_method(rt, this_, argc, argv, ret, 0); }
+NATIVE(afs_throw) { (void)data; return afs_method(rt, this_, argc, argv, ret, 1); }
 
 void init_iter(js_rt *rt) {
   jobj *ip = obj_alloc(rt, JC_OBJECT, rt->object_proto);
@@ -160,4 +212,6 @@ void init_iter(js_rt *rt) {
   jobj *afs = obj_alloc(rt, JC_OBJECT, aip);
   rt->async_from_sync_proto = afs;
   rt->async_from_sync_next = V_OBJ(native_new(rt, "next", 1, afs_next, NULL));
+  define_native(rt, afs, "return", afs_return, 1);
+  define_native(rt, afs, "throw", afs_throw, 1);
 }

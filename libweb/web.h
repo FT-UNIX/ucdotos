@@ -139,6 +139,7 @@ enum { NS_HTML = 0, NS_SVG, NS_MATHML };
 /* Elements nested deeper than this get no style, so they make no boxes and
  * are not drawn (Firefox does the same). Layout and paint recurse once per
  * box level, and a WebAssembly stack is small. */
+#define WEB_MAX_ATTRS 1024   /* attributes one tag keeps (html.c) */
 #ifndef WEB_MAX_DEPTH
 #define WEB_MAX_DEPTH 512
 #endif
@@ -195,12 +196,16 @@ typedef struct wdoc {
   char *base;                               /* <base href>, if any */
   struct wsheet **sheets; int nsheets;      /* author style sheets, in document order */
   int quirks;
+  int noscript;                             /* scripting is off for this document: <noscript> is markup, scripts do not run */
+  int xml;                                  /* parsed with XML coercion (HTML_XML): text, comments and attribute values fit an XML infoset */
   unsigned gen;                             /* bumped whenever nodes are freed: cached node pointers must be checked */
   char *title;
   void *script;                             /* script.c state */
   int style_dirty, layout_dirty;
   wnode *focus, *hover, *active;
   struct wimage *images; int nimages;       /* image.c: decoded images by URL */
+  int *image_slot; int image_slots;         /* image.c: hash of the URLs, index + 1 into images */
+  unsigned long long image_px;              /* image.c: pixels decoded so far, against the page's budget */
   struct stable *styles;                    /* style.c: the shared computed styles */
 } wdoc;
 
@@ -233,6 +238,13 @@ int image_decode_jpeg(const unsigned char *p, unsigned long n, unsigned **out, i
 /* --------------------------------------------------------------------- HTML */
 /* Parse a whole document. charset may be NULL (sniffed: BOM, <meta>, UTF-8). */
 wdoc *html_parse(const char *bytes, int len, const char *url, const char *charset);
+/* the same with options: HTML_NOSCRIPT, scripting off (wdoc.noscript: <noscript> is parsed
+ * as markup and script_init gives the document no scripts); HTML_XML, XML coercion
+ * (wdoc.xml: characters XML does not allow become U+FFFD, U+000C a space, "--" in a
+ * comment "- -"), for output that must be XML. Fragments parsed into the document
+ * (innerHTML) follow the same flags. */
+enum { HTML_NOSCRIPT = 1, HTML_XML = 2 };
+wdoc *html_parse_with(const char *bytes, int len, const char *url, const char *charset, int flags);
 /* Parse a fragment in the context of an element (innerHTML). Children go to parent. */
 void html_parse_fragment(wnode *parent, const char *s, int len);
 /* Turn bytes in some encoding into UTF-8 (UTF-8, windows-1252, ISO-8859-1, UTF-16). */
@@ -343,7 +355,10 @@ struct wstyle {
   unsigned color, bg_color, deco_color;
   unsigned bg_grad[4]; int bg_ngrad; float bg_grad_angle;   /* linear-gradient(), up to 4 stops */
   wshadow shadow; int has_shadow;
-  int grid_ncols; wlen grid_cols[12];       /* grid-template-columns, simple tracks only */
+  /* grid-template-columns, simple tracks only, kept as runs: grid_cols[i] repeated
+   * grid_reps[i] times, grid_ncols runs (-1: auto-fill with grid_cols[0]). repeat(40, 1fr)
+   * is one run; twelve runs of different tracks is the most a list can have. */
+  int grid_ncols; wlen grid_cols[12]; unsigned short grid_reps[12];
   /* From here on: pointers and bookkeeping. Everything above is plain data,
    * compared and hashed as bytes when styles are shared (style.c). */
   char *content;                            /* ::before/::after, UTF-8, NULL = none */
@@ -451,6 +466,10 @@ typedef struct wresp {
   char *error;                               /* a message when status is 0 */
 } wresp;
 int net_fetch(const char *url, wresp *out);  /* 0 ok (any HTTP status), -1 failed */
+int net_fetch_for(const char *page, const char *url, wresp *out);  /* the same for a page's own loads: see net_allowed */
+int net_read_for(const char *page, const char *url, wresp *out);  /* for fetch and XMLHttpRequest: no local file at all */
+int net_allowed(const char *page, const char *url);  /* 0: a page from the web asking for a local file */
+int url_is_local(const char *url);
 void net_resp_free(wresp *r);
 char *url_resolve(const char *base, const char *rel);
 int url_split(const char *url, char *scheme, int ns, char *host, int nh, int *port, const char **path);
@@ -465,11 +484,21 @@ int script_dispatch(wdoc *d, wnode *target, const char *type, float x, float y, 
 int script_timers(wdoc *d, double now_ms);   /* run due timers; returns ms until the next, -1 none */
 void script_fire(wdoc *d, const char *type); /* DOMContentLoaded, load on window/document */
 void script_free(wdoc *d);
+int script_hold(wdoc *d, wnode *n);          /* keep n from being freed across dispatches; returns a mark */
+void script_release(wdoc *d, int mark);      /* let go of every hold since that mark */
 void script_set_layout_hook(wdoc *d, wlayout *(*get)(void *ctx), void *ctx); /* for getBoundingClientRect */
 char *script_take_navigation(wdoc *d);       /* a URL a script asked to go to ("reload:", "back:", "forward:"), malloc'd */
 float script_take_scroll(wdoc *d);           /* a scroll position a script asked for, -1 none */
 
 /* ---------------------------------------------------------------- utilities */
 double web_now_ms(void);
+void web_yield(void);     /* lets other UC.OS processes run, at most once every 8 ms */
+/* The program may give a function that says "stop what you are loading" (the window was
+ * closed, Escape was pressed). Fetches, picture loads and scripts ask it now and then. */
+int web_atom_count(void);  /* names known now: the built-in ones and those of the pages alive */
+extern int (*web_stop_hook)(void);
+int web_stopped(void);
+void web_poll(void);      /* for a loop over nodes or boxes: every 256th call is a web_yield */
+int web_poll_stop(void);  /* web_poll, and 1 when the yield it made found web_stopped(): end the loop */
 
 #endif

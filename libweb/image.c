@@ -5,10 +5,12 @@
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/random.h>
 #include "web.h"
 #include "arc.h"
 
 #define MAX_PIXELS (16u << 20)   /* 16 megapixels: 64 MiB decoded, the most one image may take */
+#define PAGE_PIXELS (32u << 20)  /* 32 megapixels: 128 MiB decoded, the most the images of one page may take */
 
 static unsigned be32(const unsigned char *p) { return (unsigned)p[0] << 24 | (unsigned)p[1] << 16 | (unsigned)p[2] << 8 | p[3]; }
 
@@ -25,6 +27,13 @@ static int paeth(int a, int b, int c) {
   int p = a + b - c, pa = abs(p - a), pb = abs(p - b), pc = abs(p - c);
   return pa <= pb && pa <= pc ? a : pb <= pc ? b : c;
 }
+/* One row of `bytes` bytes is done. The clock is asked (web_yield) once per 64 KiB of
+ * rows, not once per row: an image one pixel wide and 16 million high has 16 million rows. */
+static void row_done(unsigned long bytes) {
+  static unsigned long acc;
+  acc += bytes + 1;
+  if (acc >= 65536) { acc = 0; web_yield(); }
+}
 /* Undo the row filters of one (sub)image in place. Returns 0 on success. */
 static int unfilter(unsigned char *d, unsigned w, unsigned h, unsigned bpp_bits, unsigned long avail) {
   unsigned long stride = ((unsigned long)w * bpp_bits + 7) / 8;
@@ -32,6 +41,7 @@ static int unfilter(unsigned char *d, unsigned w, unsigned h, unsigned bpp_bits,
   if ((stride + 1) * h > avail) return -1;
   unsigned char *prev = NULL;
   for (unsigned y = 0; y < h; y++) {
+    row_done(stride);
     unsigned char *row = d + y * (stride + 1);
     int f = row[0];
     unsigned char *r = row + 1;
@@ -162,6 +172,7 @@ int image_decode_png(const unsigned char *p, unsigned long n, unsigned **out, in
     unsigned long stride = ((unsigned long)pw * bits + 7) / 8;
     if (unfilter(raw + at, pw, ph, bits, need - at) < 0) { free(raw); free(px); return -1; }
     for (unsigned y = 0; y < ph; y++) {
+      row_done(stride);
       const unsigned char *r = raw + at + y * (stride + 1) + 1;
       unsigned ty = interlace ? ay0[k] + y * ady[k] : y;
       for (unsigned x = 0; x < pw; x++) {
@@ -332,6 +343,7 @@ static int jpeg_scan(jdec *d, jcomp **sc, int ns, int ss, int se, int ah, int al
     jcomp *c = sc[0];
     int bw = (((d->w * c->h + d->hmax - 1) / d->hmax) + 7) / 8, bh = (((d->h * c->v + d->vmax - 1) / d->vmax) + 7) / 8;
     for (int by = 0; by < bh; by++) for (int bx = 0; bx < bw; bx++) {
+      if (!bx) web_yield();
       if (d->restart && count == d->restart) { jrestart(d); count = 0; }
       count++;
       if (jblock(d, c, c->coef + ((long)by * c->bxn + bx) * 64, ss, se, ah, al) < 0) return -1;
@@ -339,6 +351,7 @@ static int jpeg_scan(jdec *d, jcomp **sc, int ns, int ss, int se, int ah, int al
     return 0;
   }
   for (int my = 0; my < d->mcuy; my++) for (int mx = 0; mx < d->mcux; mx++) {
+    if (!mx) web_yield();
     if (d->restart && count == d->restart) { jrestart(d); count = 0; }
     count++;
     for (int i = 0; i < ns; i++) {
@@ -358,6 +371,7 @@ static int jpeg_finish(jdec *d, unsigned **out, int *ow, int *oh) {
     c->buf = malloc((size_t)c->bw * (size_t)c->bh);
     if (!c->buf) return -1;
     for (int by = 0; by < c->byn; by++) for (int bx = 0; bx < c->bxn; bx++) {
+      if (!bx) web_yield();
       const short *k = c->coef + ((long)by * c->bxn + bx) * 64;
       int blk[64];
       for (int z = 0; z < 64; z++) blk[zz[z]] = k[zz[z]] * d->q[c->tq][z];
@@ -367,6 +381,7 @@ static int jpeg_finish(jdec *d, unsigned **out, int *ow, int *oh) {
   unsigned *px = malloc(sizeof *px * (size_t)d->w * (size_t)d->h);
   if (!px) return -1;
   for (int y = 0; y < d->h; y++) for (int x = 0; x < d->w; x++) {
+    if (!x) web_yield();
     int Y = d->c[0].buf[(long)(y * d->c[0].v / d->vmax) * d->c[0].bw + x * d->c[0].h / d->hmax];
     if (d->nc == 1) { px[(long)y * d->w + x] = GFX_RGB(Y, Y, Y); continue; }
     int cb = d->c[1].buf[(long)(y * d->c[1].v / d->vmax) * d->c[1].bw + x * d->c[1].h / d->hmax] - 128;
@@ -377,6 +392,7 @@ static int jpeg_finish(jdec *d, unsigned **out, int *ow, int *oh) {
   *out = px; *ow = d->w; *oh = d->h;
   return 0;
 }
+#define JPEG_MAX_SCANS 48
 int image_decode_jpeg(const unsigned char *p, unsigned long n, unsigned **out, int *ow, int *oh) {
   if (n < 4 || p[0] != 0xFF || p[1] != 0xD8) return -1;
   jdec *d = calloc(1, sizeof *d);
@@ -396,7 +412,8 @@ int image_decode_jpeg(const unsigned char *p, unsigned long n, unsigned **out, i
     if (m == 0xDB) {   /* quantization tables */
       while (s < se) {
         int pq = *s >> 4, tq = *s & 3; s++;
-        for (int k = 0; k < 64 && s < se; k++) { d->q[tq][k] = pq ? (unsigned short)(s[0] << 8 | s[1]) : *s; s += pq ? 2 : 1; }
+        if (s + (pq ? 128 : 64) > se) goto done;   /* a table cut short */
+        for (int k = 0; k < 64; k++) { d->q[tq][k] = pq ? (unsigned short)(s[0] << 8 | s[1]) : *s; s += pq ? 2 : 1; }
       }
     } else if (m == 0xC4) {   /* Huffman tables */
       while (s + 17 <= se) {
@@ -416,6 +433,7 @@ int image_decode_jpeg(const unsigned char *p, unsigned long n, unsigned **out, i
       d->progressive = m == 0xC2;
       d->h = s[1] << 8 | s[2]; d->w = s[3] << 8 | s[4]; d->nc = s[5];
       if (d->nc != 1 && d->nc != 3) goto done;
+      if (len < 8u + (unsigned)d->nc * 3) goto done;   /* the component list is inside the segment */
       if (!d->w || !d->h || (unsigned long long)d->w * d->h > MAX_PIXELS) goto done;
       for (int i = 0; i < d->nc; i++) {
         d->c[i].id = s[6 + i * 3]; d->c[i].h = s[7 + i * 3] >> 4; d->c[i].v = s[7 + i * 3] & 15; d->c[i].tq = s[8 + i * 3] & 3;
@@ -435,6 +453,12 @@ int image_decode_jpeg(const unsigned char *p, unsigned long n, unsigned **out, i
     else if (m == 0xDD && len >= 4) d->restart = s[0] << 8 | s[1];
     else if (m == 0xDA) {   /* start of scan */
       if (!have_frame) goto done;
+      /* Every scan walks the whole picture, so a small file with thousands of empty scans
+       * is minutes of work. Real progressive files have about ten; past JPEG_MAX_SCANS the
+       * picture is shown as decoded so far. */
+      if (scans >= JPEG_MAX_SCANS) break;
+      web_yield();
+      if (len < 3) goto done;
       int ns = s[0];
       if (ns < 1 || ns > 3 || s + 1 + ns * 2 + 3 > se) goto done;
       jcomp *sc[3];
@@ -468,23 +492,66 @@ done:
 
 /* ---------------------------------------------------------- the image cache */
 struct wimage { char *url; unsigned *px; int w, h, failed; };
+/* The images of a page are found by a hash of their address: a page may name tens of
+ * thousands, and a walk over all of them for each one was 25 s for 80,000. */
+/* seeded once per process from the system's random bytes, so a page cannot prepare
+ * addresses that all land in one place */
+static unsigned url_hash(const char *s) {
+  static unsigned seed; static int seeded;
+  if (!seeded) { if (getrandom(&seed, sizeof seed, 0) != (long)sizeof seed) seed = (unsigned)(web_now_ms() * 1000.0) ^ 0x9E3779B9u; seeded = 1; }
+  unsigned h = 2166136261u ^ seed;
+  while (*s) h = (h ^ (unsigned char)*s++) * 16777619u;
+  h ^= h >> 15; h *= 0x2C1B3C6Du; h ^= h >> 12;
+  return h;
+}
 static struct wimage *find(wdoc *d, const char *url) {
-  for (int i = 0; i < d->nimages; i++) if (!strcmp(d->images[i].url, url)) return &d->images[i];
+  if (!d->image_slots) return NULL;
+  for (unsigned i = url_hash(url) & (unsigned)(d->image_slots - 1); d->image_slot[i]; i = (i + 1) & (unsigned)(d->image_slots - 1))
+    if (!strcmp(d->images[d->image_slot[i] - 1].url, url)) return &d->images[d->image_slot[i] - 1];
   return NULL;
+}
+static void slot_put(wdoc *d, int index) {
+  unsigned i = url_hash(d->images[index].url) & (unsigned)(d->image_slots - 1);
+  while (d->image_slot[i]) i = (i + 1) & (unsigned)(d->image_slots - 1);
+  d->image_slot[i] = index + 1;
+}
+static void remember(wdoc *d, int index) {
+  if ((d->nimages + 1) * 2 > d->image_slots) {   /* at most half full */
+    int cap = d->image_slots ? d->image_slots * 2 : 64;
+    int *v = calloc((size_t)cap, sizeof *v);
+    if (!v) abort();
+    free(d->image_slot);
+    d->image_slot = v; d->image_slots = cap;
+    for (int i = 0; i < index; i++) slot_put(d, i);
+  }
+  slot_put(d, index);
 }
 static void load_one(wdoc *d, const char *src) {
   char *url = doc_resolve_url(d, src);
   if (find(d, url)) { free(url); return; }
-  d->images = realloc(d->images, sizeof *d->images * (size_t)(d->nimages + 1));
-  struct wimage *im = &d->images[d->nimages++];
+  web_poll();
+  if (d->nimages == 0 || (d->nimages >= 64 && (d->nimages & (d->nimages - 1)) == 0)) {   /* room for 64, then doubling */
+    d->images = realloc(d->images, sizeof *d->images * (size_t)(d->nimages ? d->nimages * 2 : 64));
+    if (!d->images) abort();
+  }
+  struct wimage *im = &d->images[d->nimages];
   memset(im, 0, sizeof *im);
   im->url = url;
+  remember(d, d->nimages);
+  d->nimages++;
+  /* PAGE_PIXELS for all the images of one page: a page with many huge images (a few
+   * kilobytes each as data: URLs) would otherwise take hundreds of megabytes and
+   * minutes of decoding. Past the budget an image is not fetched and shows as missing. */
+  unsigned long long used = d->image_px;
+  if (used >= PAGE_PIXELS) { im->failed = 1; return; }
   wresp r;
-  if (net_fetch(url, &r) == 0 && r.status >= 200 && r.status < 300 && r.body) {
+  if (net_fetch_for(d->url, url, &r) == 0 && r.status >= 200 && r.status < 300 && r.body) {
     const unsigned char *b = (const unsigned char *)r.body;
     int ok = r.len > 3 && b[0] == 0xFF && b[1] == 0xD8 ? image_decode_jpeg(b, (unsigned long)r.len, &im->px, &im->w, &im->h)
                                                        : image_decode_png(b, (unsigned long)r.len, &im->px, &im->w, &im->h);
     if (ok < 0) im->failed = 1;
+    else if (used + (unsigned long long)im->w * (unsigned long long)im->h > PAGE_PIXELS) { free(im->px); im->px = NULL; im->failed = 1; }
+    else d->image_px = used + (unsigned long long)im->w * (unsigned long long)im->h;
   } else im->failed = 1;
   net_resp_free(&r);
 }
@@ -506,5 +573,7 @@ int doc_image(wdoc *d, const wnode *img, unsigned **px, int *w, int *h) {
 void doc_free_images(wdoc *d) {
   for (int i = 0; i < d->nimages; i++) { free(d->images[i].url); free(d->images[i].px); }
   free(d->images);
+  free(d->image_slot);
   d->images = NULL; d->nimages = 0;
+  d->image_slot = NULL; d->image_slots = 0; d->image_px = 0;
 }

@@ -264,13 +264,20 @@ int loose_eq(js_rt *rt, jsval a, jsval b, int *res) {
 /* a < b. res: 1 true, 0 false, 2 undefined (NaN involved). */
 int js_less(js_rt *rt, jsval a, jsval b, int left_first, int *res) {
   jsval pa, pb;
+  /* the second conversion may run script code: the first result, which may
+   * be a new string, is rooted meanwhile */
+  int e;
   if (left_first) {
     if (to_primitive(rt, a, 1, &pa) < 0) return -1;
-    if (to_primitive(rt, b, 1, &pb) < 0) return -1;
+    tmp_push(rt, pa);
+    e = to_primitive(rt, b, 1, &pb);
   } else {
     if (to_primitive(rt, b, 1, &pb) < 0) return -1;
-    if (to_primitive(rt, a, 1, &pa) < 0) return -1;
+    tmp_push(rt, pb);
+    e = to_primitive(rt, a, 1, &pa);
   }
+  tmp_pop(rt, 1);
+  if (e < 0) return -1;
   if (V_ISSTR(pa) && V_ISSTR(pb)) { *res = str_cmp(rt, S(pa), S(pb)) < 0; return 0; }
   double x, y;
   if (to_number(rt, pa, &x) < 0 || to_number(rt, pb, &y) < 0) return -1;
@@ -293,17 +300,22 @@ int ordinary_has_instance(js_rt *rt, jsval c, jsval v, int *res) {
 }
 
 int instance_of(js_rt *rt, jsval v, jsval c, int *res) {
-  if (!V_ISOBJ(c)) return THROW_TYPE("Right-hand side of 'instanceof' is not an object");
-  jsval h;
-  if (get_prop(rt, c, &rt->s_hasInstance->h, &h) < 0) return -1;
-  if (!V_ISNULLISH(h) && !(V_ISOBJ(h) && O(h)->cls == JC_NATIVE && O(h)->u.nat.data == (void *)rt)) {
-    jsval r;
-    if (vm_call(rt, h, c, 1, &v, &r) < 0) return -1;
-    *res = to_bool(r);
-    return 0;
+  for (;;) {
+    if (!V_ISOBJ(c)) return THROW_TYPE("Right-hand side of 'instanceof' is not an object");
+    jsval h;
+    if (get_prop(rt, c, &rt->s_hasInstance->h, &h) < 0) return -1;
+    if (!V_ISNULLISH(h) && !(V_ISOBJ(h) && O(h)->cls == JC_NATIVE && O(h)->u.nat.data == (void *)rt)) {
+      jsval r;
+      if (vm_call(rt, h, c, 1, &v, &r) < 0) return -1;
+      *res = to_bool(r);
+      return 0;
+    }
+    if (!obj_is_callable(c)) return THROW_TYPE("Right-hand side of 'instanceof' is not callable");
+    if (O(c)->cls != JC_BOUND) return ordinary_has_instance(rt, c, v, res);
+    /* a bound function: the same question for its target, in a loop (the chain can be long) */
+    if (native_poll(rt) < 0) return -1;
+    c = O(c)->u.bound.target;
   }
-  if (!obj_is_callable(c)) return THROW_TYPE("Right-hand side of 'instanceof' is not callable");
-  return ordinary_has_instance(rt, c, v, res);
 }
 
 /* ---- errors ---- */
@@ -334,7 +346,7 @@ void error_set_stack(js_rt *rt, jobj *e) {
   if (V_ISSTR(msg) && S(msg)->len) { sb_ascii(&b, ": "); sb_str(rt, &b, S(msg)); }
   jstr *st = build_stack(rt);
   if (st && st->len) { sb_unit(&b, '\n'); sb_str(rt, &b, st); }
-  jstr *s = sb_done(rt, &b);
+  jstr *s = sb_take(rt, &b);
   obj_def(rt, e, rt->a_stack, V_STR(s), P_HIDDEN);
   rt->has_exc = pend; rt->exc = pe;
 }

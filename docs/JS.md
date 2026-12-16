@@ -54,6 +54,17 @@ tests, section 6).
   only when native code calls JavaScript (a sort comparator, `forEach`, getters through
   `js_get`, Promise jobs, resuming a generator); it is limited to 160 levels and the call
   stack to 10,000 frames, both reported as `RangeError: Maximum call stack size exceeded`.
+- **Depth and size limits** for hostile input, each a `SyntaxError` or `RangeError` instead
+  of a crash: source nesting `MAX_DEPTH` 300 (chains of assignments and conditionals
+  count too), the compiler's tree walk `MAX_WALK` 1,500, regular expression groups
+  `RE_MAX_DEPTH` 200 and compiled patterns `RE_MAX_CODE` 2,000,000 words, and
+  `MAX_CALL_ARGS` 1,000,000 arguments for `apply`, `Reflect.apply` and `Reflect.construct`.
+  A pattern whose compiled code passes 2,000,000 units in all (alternatives counted
+  together) is refused. In practice the nesting limits are reached by about 50 nested
+  functions, 98 nested literals or parentheses, 148 nested calls, or an `else if` or `?:`
+  chain of about 296; some real code nests deeper, and the limits stay as they are.
+  Array and argument lists over 1,024 elements (`BIG_LIST`) are built one element at a
+  time.
 - **Exceptions** unwind a handler stack inside the VM. `finally` blocks are compiled
   inline at each exit (normal, `break`, `continue`, `return`) and once more on the
   exception path.
@@ -99,8 +110,9 @@ tests, section 6).
     engine charges per node walked, per 8 bytes of a long string, and by time for a
     forced layout);
   - long loops inside the built-ins (`fill`, `join`, `indexOf`, `map`, `reduce`, `sort`,
-    `slice`, `splice`, global `replace` and `match` ...) ask the hook about every 65,536
-    rounds (`native_poll`), so `new Array(1e9).fill(0)` can be stopped.
+    `slice`, `splice`, `copyWithin`, global `replace` and `match` ...) and regular
+    expression matching ask the hook about every 65,536 rounds (`native_poll`), so
+    `new Array(1e9).fill(0)` can be stopped.
 - **After a collection.** `js_set_gc_hook` runs a callback at the end of every
   collection, after all its finalizers. It must not run JavaScript or make values. The
   web engine uses it to free detached DOM subtrees once, instead of once per
@@ -110,7 +122,7 @@ tests, section 6).
   at the next loop iteration or call. The engine never refuses memory itself, except
   for single objects past its fixed limits: strings over 2^28 - 16 units and arrays
   whose dense part would pass 2^26 elements throw `RangeError`. Other allocation
-  failures end the program (`libjs: out of memory`).
+  failures, the engine's helpers included, end the program (`libjs: out of memory`).
 
 ## 4. Language and library
 
@@ -127,11 +139,19 @@ backtracking engine: classes, groups, named groups, backreferences, lookahead an
 lookbehind, lazy quantifiers, flags `gimsuy`), Map, Set, WeakMap, WeakSet, Promise (with
 `all`, `allSettled`, `race`, `any`, `finally`), Reflect, Error types with `cause` and a
 `stack` text, `globalThis`, `parseInt`, `parseFloat`, URI functions, `queueMicrotask`,
-`console`, `performance.now()`.
+`console`, `performance.now()`. `console.log` runs no script code (it does not call a
+value's `toString`). Private symbols (a promise's record, class `#names`) are never listed
+by reflection. Map and Set entries carry a 64-bit serial number (8 bytes more per entry), so
+an iteration in progress survives the table being packed. `Date.parse` is strict about
+fields out of range (`2020-13-01` is `NaN`). `this.#x` outside a class that declares `#x`
+is a `SyntaxError`. `new String(x)` and `new Number(x)` always give wrapper objects. On a
+String object an index past the length can be assigned, and assigning `length` throws a
+`TypeError` even in sloppy code (where V8 ignores it). A `prototype` getter that throws,
+on `new.target` for `RegExp` or on `this` for `Promise.resolve`, reaches the caller.
 
-Number formatting is exact: shortest round-trip output (Burger and Dybvig on big
-integers), `toFixed`/`toPrecision`/`toExponential` by exact digit generation, and a
-correctly rounded decimal parser.
+Number formatting is exact: shortest round-trip output (Burger and Dybvig on big integers,
+ties rounded to even), `toFixed`/`toPrecision`/`toExponential` by exact digit generation,
+and a correctly rounded decimal parser.
 
 ## 5. Not done, or different
 
@@ -153,14 +173,17 @@ correctly rounded decimal parser.
 - Searching a sparse array (`indexOf`, `includes`, `lastIndexOf` on `a = []; a[4e9] = 1`)
   visits every index up to the length, not only the ones that exist: on a huge length
   it runs until the host stops it.
+- Deleting a property from a large object in dictionary form costs time linear in its
+  size, so emptying a plain object of 300,000 indexed entries one by one is quadratic.
 
 ## 6. Tests
 
-| Suite | Command | Result (2026-12-01) |
+| Suite | Command | Result (2026-12-03) |
 |---|---|---|
-| language and library, in UC.OS | `make B=B PROGS="jstest js sh"`, then `node tools/run.mjs --build=B --init=/bin/jstest --args="--api /usr/share/tests/js"` | `jstest: 1312 passed, 0 failed` |
-| the same, natively with ASan and UBSan | `cc -g -fsanitize=address,undefined,float-cast-overflow -DJS_MALLOC_DEBUG -Ilibjs libjs/*.c bin/jstest/*.c -lm -o jstest && ./jstest --api rootfs/usr/share/tests/js` | 1312 passed, 0 failed |
-| collector stress | the native line plus `-DJS_GC_STRESS` (collects every 16 KiB of allocation) | every file passes (19-gc.js skipped: too slow under stress) |
+| language and library, in UC.OS | `make B=B PROGS="jstest js sh"`, then `node tools/run.mjs --build=B --init=/bin/jstest --args="--api /usr/share/tests/js"` | `jstest: 1508 passed, 0 failed` |
+| the same, natively with ASan and UBSan | `cc -g -fsanitize=address,undefined,float-cast-overflow -DJS_MALLOC_DEBUG -Ilibjs libjs/*.c bin/jstest/*.c -lm -o jstest && ./jstest --api rootfs/usr/share/tests/js` | 1508 passed, 0 failed (also in a 32-bit build, `cc -m32`) |
+| collector stress | the native line plus `-DJS_GC_STRESS` (collects every 16 KiB of allocation) | all 22 files pass |
+| the same with `-DJS_GC_STRESS_BYTES=0` (collects at every safe point after any allocation) | 21 of 22 pass; `19-gc.js` was stopped after 24 CPU minutes without finishing |
 
 The test files are `rootfs/usr/share/tests/js/*.js` (one area per file; `check`, `eq`,
 `throws`, `asyncTest`); `--api` adds the C interface tests in `bin/jstest/api.c`.
@@ -190,3 +213,7 @@ threaded version was slower, 771 ms against 520 ms on a five-instruction loop), 
 about 3 ns natively. Natively, libjs runs that loop as fast as a minimal interpreter
 (141 ms against 147 ms). So the lever left is fewer, larger instructions. Not measured:
 Chromium, Firefox.
+
+The hardening in the review (2026-12-03) cost, counted in instructions natively: hot
+loops unchanged (under 0.05%); string plus number, number compared with string, a regular
+expression literal and a generic property set 1 to 2.7% more; `reduce` 4% less.

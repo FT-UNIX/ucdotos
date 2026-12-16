@@ -1409,7 +1409,7 @@ The pipeline, one file per stage in `libweb/` (`web.h` is the one header):
 
 | Stage | File | What it does |
 |---|---|---|
-| bytes in | `net.c` | `file://` (a directory is listed), `data:`, `http://` and `https://` as HTTP/1.1 over a socket through `routerd` (redirects, chunked bodies, charset from Content-Type). `https://` goes to port 80: in a browser tab the host sends port-80 HTTP out as https (section 16), under Node it stays plain HTTP. No TLS. |
+| bytes in | `net.c` | `file://` (a directory is listed), `data:`, `http://` and `https://` as HTTP/1.1 over a socket through `routerd` (redirects, only to `http:` and `https:` in any letter case; chunked bodies; charset from Content-Type; 60 s per resource with all its redirects together, name lookup and connecting outside it; a page's resources load one after another; a `file:` address may carry `?query` and `#fragment`, which are ignored). Local files (decision 42): a page from the web or a `data:` page gets nothing from them; a page opened from disk may show local images and style sheets, run local scripts and follow links to local files; no page's script may read one (`fetch` and `XMLHttpRequest` of a `file:` address or plain path are refused); the browser itself opens anything (`net_allowed`, `net_read_for` in `net.c`). A local file named as a script that fails gives the page only the fact: the console shows "Script error." and the error's text is not read (reading it ran the page's getters and leaked part of the file). A local file that is valid JavaScript runs, and the page can read what it defined. `https://` goes to port 80: in a browser tab the host sends port-80 HTTP out as https (section 16), under Node it stays plain HTTP. No TLS. |
 | HTML | `html.c`, `entities.c` | the WHATWG tokenizer and tree builder: insertion modes, the stack of open elements, active formatting elements with the adoption agency, foster parenting, SVG and MathML with their integration points, fragment parsing for `innerHTML`. Encodings: BOM, `<meta charset>`, UTF-8, windows-1252, ISO-8859-1, UTF-16. |
 | DOM | `dom.c` | nodes, attributes with cached id and class atoms, serialization, the html5lib dump format. Names are atoms: small integers, so matching compares integers. |
 | CSS | `css.c` | CSS Syntax Level 3 tokenizer and parser with its error recovery; selectors (Selectors Level 4: combinators, attributes with all operators, `:nth-*`, `:not/:is/:where/:has`, `:hover/:focus/:checked` ...) with specificity, matched right to left. |
@@ -1454,11 +1454,26 @@ the time (node `--cpu-prof`).
   radix sort, and freed from the top: each block merges with the neighbour freed just
   before it. The same page now takes 0.38 s.
 
-`tools/tests/web/hostile.c` has 31 such pages (endless loops that catch the stop,
-memory bombs, 100,000-deep trees from script and from the parser, huge single
-allocations, loops of forced layouts, sparse arrays of length 4e9). All end within the
-limits, natively with AddressSanitizer and leak checking, and the page still runs a
-script afterwards.
+`tools/tests/web/hostile.c` has 31 such pages (endless loops that catch the stop, memory
+bombs, 100,000-deep trees from script and from the parser, huge single allocations, loops
+of forced layouts, sparse arrays of length 4e9). All end within the limits, natively with
+AddressSanitizer and leak checking, and the page still runs a script afterwards. Other
+limits for hostile pages: a tag keeps 1,024 attributes (`WEB_MAX_ATTRS`; 80,000 in one tag
+took 18.5 s to parse, now under 1 s), a `var()` expands to at most 65,536 bytes (one style
+pass allows 1 MiB of expansions over 1 KiB each, `VAR_PASS_MAX`; past that, values with
+`var()` are invalid for the rest of the pass), a JPEG to 48 scans, one image to 16
+megapixels and all the images of a page together to 32 megapixels (`PAGE_PIXELS`, 128 MiB
+decoded; past it an image is not fetched and shows as missing), a table to 1,024 rows and
+64 columns (the rest is dropped). The HTML parser (per token), the CSS parser (per rule),
+style, layout, the dump modes and freeing yield to the rest of UC.OS, with a 1 ns sleep at
+most every 8 ms; painting and image decoding inside a page load do not, and closing the
+window waits for a page load to finish. Timers run at least every 50 ms, even under a
+stream of input events. The longest stall of the host over the 31 hostile pages is 436 ms,
+against 5,218 ms before (median of 3 rounds under Node, `web --dump-layout`, measured as
+the longest gap of a 20 ms timer; the driver is not in the repository); still above 300
+ms: a huge `split` and `replace`, `indexOf` in a sparse giant array, a huge `join`, an
+endless `sort`. `prepend`, `before`, `after` and `replaceWith` follow the standard when
+the reference node is among the arguments.
 
 **Memory.** Computed styles are shared between elements (`style_intern()`): equal
 styles are one copy in the document's table. Nothing may write into a style once it is
@@ -1475,11 +1490,11 @@ ways.
 
 `bin/web/main.c` is the window: an address bar, a status line, history, scrolling,
 links, hover (`:hover` restyles only when some rule uses it), forms (text fields,
-check boxes, radio buttons, selects; GET submission), Tab navigation, zoom
+check boxes, radio buttons, `<select>` drop-down lists; GET submission), Tab navigation, zoom
 (`UI_EV_ZOOM`). It also has text modes for tests: `--dump-dom`, `--dump-css`,
 `--dump-layout`, `--bench`.
 
 What is not there: TLS of its own, cookies, POST, iframes, SVG drawing, GIF, WebP,
 video, CSS transforms, animations and transitions, multi-column layout, web fonts, the
 full table of 2,231 named character references (all of HTML 4's are in), template
-contents as separate fragments, `<select>` drop-down menus.
+contents as separate fragments.

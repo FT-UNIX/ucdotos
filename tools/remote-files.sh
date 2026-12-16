@@ -7,8 +7,9 @@
 #   BUILD/root/etc/remote-files  the manifest the kernel reads at boot: PATH SIZE SHA256 URL [gz]
 # Doom's game data: every *.wad in WAD_DIR (default bin/doom/wads/, git-ignored;
 # tools/get-doom-data.sh fetches the two free ones) becomes /usr/share/games/doom/NAME.
-# A directory without data still builds: the manifest then lists only the small test
-# files that bin/ktest.c uses.
+# The browser's page fonts: every fonts/liberation/*.ttf (12 files) becomes /usr/share/fonts/liberation/NAME.
+# A directory without game data still builds: the manifest then lists the fonts and the
+# small test files that bin/ktest.c uses.
 set -e
 B=${1:?usage: remote-files.sh BUILD_DIR [WAD_DIR]}
 W=${2:-bin/doom/wads}

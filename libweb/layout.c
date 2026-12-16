@@ -62,7 +62,9 @@ typedef struct {
   wdoc *doc;
   wbox **abs; int nabs, cabs;          /* absolutely positioned boxes, in tree order */
   float vw, vh;
+  int stopped;                         /* web_poll_stop said stop: boxes not built yet are left out, boxes not placed yet stay at 0 */
 } lctx;
+static int lstop(lctx *C) { if (!C->stopped && web_poll_stop()) C->stopped = 1; return C->stopped; }
 
 static void layout_box(lctx *C, wbox *b, float x, float y, float cbw, float cbh, fctx *fc);
 static void shift_box(wbox *b, float dx, float dy);
@@ -109,6 +111,7 @@ static void box_add(wbox *p, wbox *c) {
   p->last = c;
 }
 static void box_free(wbox *b) { (void)b; }   /* boxes live in the layout's arena */
+static int grid_tracks(const wstyle *s);
 static int is_block_level(int d) {
   switch (d) {
   case D_BLOCK: case D_LIST_ITEM: case D_TABLE: case D_FLEX: case D_GRID: case D_FLOW_ROOT:
@@ -190,6 +193,7 @@ static void build_children(lctx *C, wnode *n, wbox *b) {
   if (n->after) add_generated(b, n, n->after);
 }
 static void build(lctx *C, wnode *n, wbox *parent) {
+  if (lstop(C)) return;
   if (n->type == N_TEXT) {
     wstyle *ps = parent->st;
     add_text(parent, n->data, n->len, ps);
@@ -346,7 +350,7 @@ static float fc_clear(const fctx *fc, int side, float y) {
 }
 static float fc_bottom(const fctx *fc) { float y = 0; for (int i = 0; fc && i < fc->n; i++) y = maxf(y, fc->f[i].y + fc->f[i].h); return y; }
 static void fc_add(fctx *fc, float x, float y, float w, float h, int side) {
-  if (fc->n == fc->cap) { fc->cap = fc->cap ? fc->cap * 2 : 8; fc->f = realloc(fc->f, sizeof *fc->f * (size_t)fc->cap); }
+  if (fc->n == fc->cap) { fc->cap = fc->cap ? fc->cap * 2 : 8; fc->f = realloc(fc->f, sizeof *fc->f * (size_t)fc->cap); if (!fc->f) abort(); }
   frect r = {x, y, w, h, side};
   fc->f[fc->n++] = r;
 }
@@ -474,7 +478,7 @@ static void font_extents(const wstyle *s, wfont *f, float *asc, float *desc) {
 }
 static wfont *style_font(const wstyle *s) { return font_for((wstyle *)s); }
 static void inl_push(inl *I, item it) {
-  if (I->n == I->cap) { I->cap = I->cap ? I->cap * 2 : 64; I->it = realloc(I->it, sizeof *I->it * (size_t)I->cap); }
+  if (I->n == I->cap) { I->cap = I->cap ? I->cap * 2 : 64; I->it = realloc(I->it, sizeof *I->it * (size_t)I->cap); if (!I->it) abort(); }
   I->it[I->n++] = it;
 }
 static void add_frag(wbox *blk, wfrag f) {
@@ -636,7 +640,7 @@ static void finish_line(inl *I, int last) {
     fr.h = A + D + b->p[0] + b->p[2] + b->b[0] + b->b[2];
     fr.box = b;
     if (fr.w > 0) add_frag(I->blk, fr);
-    if (I->nopen == I->copen) { I->copen = I->copen ? I->copen * 2 : 8; I->open = realloc(I->open, sizeof *I->open * (size_t)I->copen); }
+    if (I->nopen == I->copen) { I->copen = I->copen ? I->copen * 2 : 8; I->open = realloc(I->open, sizeof *I->open * (size_t)I->copen); if (!I->open) abort(); }
     I->open[I->nopen++] = b;
   }
   I->max_used = maxf(I->max_used, I->used + (I->first_line ? I->indent : 0));
@@ -779,7 +783,7 @@ static void flow(inl *I, wbox *b) {
       line_band(I);
     } else {
       b->static_x = I->line_l + I->used; b->static_y = I->y;
-      if (C->nabs == C->cabs) { C->cabs = C->cabs ? C->cabs * 2 : 16; C->abs = realloc(C->abs, sizeof *C->abs * (size_t)C->cabs); }
+      if (C->nabs == C->cabs) { C->cabs = C->cabs ? C->cabs * 2 : 16; C->abs = realloc(C->abs, sizeof *C->abs * (size_t)C->cabs); if (!C->abs) abort(); }
       C->abs[C->nabs++] = b;
     }
     return;
@@ -925,7 +929,7 @@ static float layout_block_children(lctx *C, wbox *b, float y0, fctx *fc, int col
     }
     if (out_of_flow(c)) {
       c->static_x = cx(b); c->static_y = y + prev_mb;
-      if (C->nabs == C->cabs) { C->cabs = C->cabs ? C->cabs * 2 : 16; C->abs = realloc(C->abs, sizeof *C->abs * (size_t)C->cabs); }
+      if (C->nabs == C->cabs) { C->cabs = C->cabs ? C->cabs * 2 : 16; C->abs = realloc(C->abs, sizeof *C->abs * (size_t)C->cabs); if (!C->abs) abort(); }
       C->abs[C->nabs++] = c;
       continue;
     }
@@ -1203,7 +1207,7 @@ static void intrinsic(lctx *C, wbox *b, float *mn, float *mx) {
       k++;
     }
   } else if (b->display == D_GRID || b->display == D_INLINE_GRID) {
-    int cols = s->grid_ncols > 0 ? s->grid_ncols : 1;
+    int cols = grid_tracks(s);
     float gap = s->column_gap.kind == L_LEN ? s->column_gap.px : 0;
     float ca_max = 0, cz_max = 0;
     for (wbox *c = b->first; c; c = c->next) { if (out_of_flow(c)) continue; float ca, cz; intrinsic(C, c, &ca, &cz); resolve_frame(c, 0); ca_max = maxf(ca_max, ca + c->m[1] + c->m[3]); cz_max = maxf(cz_max, cz + c->m[1] + c->m[3]); }
@@ -1232,6 +1236,13 @@ static void intrinsic(lctx *C, wbox *b, float *mn, float *mx) {
 
 /* ------------------------------------------------------------------ tables */
 typedef struct { wbox *cell; int r, c, rs, cs; } tcell;
+/* the number of explicit grid columns of a style (its runs added up), at least 1 */
+static int grid_tracks(const wstyle *s) {
+  int n = 0;
+  for (int i = 0; i < s->grid_ncols; i++) n += s->grid_reps[i];
+  return n > 0 ? n : 1;
+}
+#define TABLE_GRID_MAX (4L << 20)   /* slots (rows x columns) in one table's grid: 4 MiB of bookkeeping */
 static void layout_table(lctx *C, wbox *b, float x, float y, float cbw, float cbh) {
   wstyle *s = b->st;
   resolve_frame(b, cbw);
@@ -1239,22 +1250,50 @@ static void layout_table(lctx *C, wbox *b, float x, float y, float cbw, float cb
   float sp = collapse ? 0 : s->border_spacing;
   if (collapse) { for (int k = 0; k < 4; k++) b->p[k] = 0; }
   /* gather rows: header groups first, footers last */
-  wbox *rows[1024]; int nrows = 0;
+  wbox **rows = NULL; int nrows = 0, crows = 0;
+#define ROW_ADD(r_) do { if (nrows == crows) { int nc_ = crows ? crows * 2 : 64; rows = agrow(rows, sizeof *rows * (size_t)crows, sizeof *rows * (size_t)nc_); crows = nc_; } rows[nrows++] = (r_); } while (0)
   wbox *captions[4]; int ncap = 0;
   for (int pass = 0; pass < 3; pass++)
     for (wbox *g = b->first; g; g = g->next) {
       int want = g->display == D_TABLE_HEADER_GROUP ? 0 : g->display == D_TABLE_FOOTER_GROUP ? 2 : 1;
       if (g->display == D_TABLE_CAPTION) { if (pass == 0 && ncap < 4) captions[ncap++] = g; continue; }
       if (want != pass) continue;
-      if (g->display == D_TABLE_ROW) { if (nrows < 1024) rows[nrows++] = g; }
+      if (g->display == D_TABLE_ROW) ROW_ADD(g);
       else if (g->display == D_TABLE_ROW_GROUP || g->display == D_TABLE_HEADER_GROUP || g->display == D_TABLE_FOOTER_GROUP) {
-        for (wbox *r = g->first; r; r = r->next) if (r->display == D_TABLE_ROW && nrows < 1024) rows[nrows++] = r;
+        for (wbox *r = g->first; r; r = r->next) if (r->display == D_TABLE_ROW) ROW_ADD(r);
       }
     }
   /* the grid */
   tcell *cells = NULL; int ncells = 0, ccells = 0;
   int ncols = 0;
-  unsigned char *taken = aalloc((size_t)(nrows ? nrows : 1) * 64);   /* row x column occupancy for rowspans, 64 columns tracked */
+#undef ROW_ADD
+  /* Row x column occupancy, for rowspans. Its width W is the widest a row can get: its
+   * own cells and those that reach down into it from the rows above. A span is at most
+   * 1000 columns, as in HTML, and the whole grid at most TABLE_GRID_MAX slots: past that
+   * (a table of millions of slots) the cells to the right are not laid out. */
+  int W = 1;
+  {
+    int maxown = 1, maxrs = 1;
+    for (int r = 0; r < nrows; r++) {
+      long own = 0;
+      for (wbox *cell = rows[r]->first; cell; cell = cell->next) {
+        int cs = 1, rs = 1;
+        if (cell->node) { const char *v = dom_attr(cell->node, A_colspan); if (v) cs = atoi(v); v = dom_attr(cell->node, A_rowspan); if (v) rs = atoi(v); }
+        if (cs < 1) cs = 1;
+        if (cs > 1000) cs = 1000;
+        if (rs < 1 || rs > nrows) rs = nrows;
+        if (rs > maxrs) maxrs = rs;
+        own += cs;
+        if (own > TABLE_GRID_MAX) { own = TABLE_GRID_MAX; break; }
+      }
+      if (own > maxown) maxown = (int)own;
+    }
+    long long w = (long long)maxown * maxrs;
+    if (w * (nrows ? nrows : 1) > TABLE_GRID_MAX) w = TABLE_GRID_MAX / (nrows ? nrows : 1);
+    if (w < 1) w = 1;
+    W = (int)w;
+  }
+  unsigned char *taken = aalloc((size_t)(nrows ? nrows : 1) * (size_t)W);
   for (int r = 0; r < nrows; r++) {
     int c = 0;
     for (wbox *cell = rows[r]->first; cell; cell = cell->next) {
@@ -1262,14 +1301,16 @@ static void layout_table(lctx *C, wbox *b, float x, float y, float cbw, float cb
         /* stray content in a row: treat as a cell */
         if (out_of_flow(cell)) continue;
       }
-      while (c < 64 && taken[r * 64 + c]) c++;
+      while (c < W && taken[(size_t)r * (size_t)W + (size_t)c]) c++;
+      if (c >= W) break;   /* past the grid (TABLE_GRID_MAX): the rest of the row is not laid out */
       int cs = 1, rs = 1;
       if (cell->node) { const char *v = dom_attr(cell->node, A_colspan); if (v) cs = atoi(v); v = dom_attr(cell->node, A_rowspan); if (v) rs = atoi(v); }
       if (cs < 1) cs = 1;
-      if (cs > 64) cs = 64;
+      if (cs > 1000) cs = 1000;
+      if (cs > W - c) cs = W - c;   /* every column a cell covers is inside the grid */
       if (rs < 1) rs = rs == 0 ? nrows - r : 1;
       if (r + rs > nrows) rs = nrows - r;
-      for (int i = 0; i < rs; i++) for (int k = 0; k < cs && c + k < 64; k++) taken[(r + i) * 64 + c + k] = 1;
+      for (int i = 0; i < rs; i++) for (int k = 0; k < cs && c + k < W; k++) taken[(size_t)(r + i) * (size_t)W + (size_t)(c + k)] = 1;
       if (ncells == ccells) { int nc = ccells ? ccells * 2 : 32; cells = agrow(cells, sizeof *cells * (size_t)ccells, sizeof *cells * (size_t)nc); ccells = nc; }
       tcell t = { cell, r, c, rs, cs };
       cells[ncells++] = t;
@@ -1277,7 +1318,7 @@ static void layout_table(lctx *C, wbox *b, float x, float y, float cbw, float cb
       if (c > ncols) ncols = c;
     }
   }
-  if (ncols > 64) ncols = 64;
+  if (ncols > W) ncols = W;
   /* column min/max widths */
   float *cmin = aalloc(((size_t)ncols + 1) * sizeof(float)), *cmax = aalloc(((size_t)ncols + 1) * sizeof(float)), *cpct = aalloc(((size_t)ncols + 1) * sizeof(float));
   for (int pass = 0; pass < 2; pass++)
@@ -1427,7 +1468,7 @@ static void layout_flex(lctx *C, wbox *b, float cbh) {
       if (c->is_float) { c->is_float = 0; }
       else {
         c->static_x = cx(b); c->static_y = cy(b);
-        if (C->nabs == C->cabs) { C->cabs = C->cabs ? C->cabs * 2 : 16; C->abs = realloc(C->abs, sizeof *C->abs * (size_t)C->cabs); }
+        if (C->nabs == C->cabs) { C->cabs = C->cabs ? C->cabs * 2 : 16; C->abs = realloc(C->abs, sizeof *C->abs * (size_t)C->cabs); if (!C->abs) abort(); }
         C->abs[C->nabs++] = c;
         continue;
       }
@@ -1651,25 +1692,29 @@ static void layout_grid(lctx *C, wbox *b, float cbh) {
   float cg = s->column_gap.kind == L_LEN ? res(s->column_gap, inner) : 0;
   float rg = s->row_gap.kind == L_LEN ? res(s->row_gap, inner) : 0;
   int ncols = s->grid_ncols;
-  float colw[64];
+  float *colw;
   if (ncols < 0) {   /* repeat(auto-fill, minmax(min, 1fr)) */
     float mn = s->grid_cols[0].kind == L_AUTO || s->grid_cols[0].kind == L_LEN ? res(s->grid_cols[0], inner) : 100;
     if (mn <= 0) mn = 100;
     ncols = (int)((inner + cg) / (mn + cg));
     if (ncols < 1) ncols = 1;
-    if (ncols > 64) ncols = 64;
+    if (ncols > 4096) ncols = 4096;   /* a gap or a minimum near zero: more tracks than pixels helps nobody */
+    colw = aalloc(sizeof *colw * (size_t)ncols);
     float w = (inner - cg * (ncols - 1)) / ncols;
     for (int k = 0; k < ncols; k++) colw[k] = w;
   } else {
-    if (ncols <= 0) ncols = 1;
+    ncols = grid_tracks(s);
+    colw = aalloc(sizeof *colw * (size_t)ncols);
     float fixed = cg * (ncols - 1), fr = 0;
-    for (int k = 0; k < ncols; k++) {
-      wlen t = s->grid_ncols > 0 ? s->grid_cols[k] : (wlen){1, 0, L_CONTENT};
-      if (t.kind == L_CONTENT) { fr += t.px; colw[k] = -t.px; }
-      else { colw[k] = t.kind == L_LEN ? res(t, inner) : 0; fixed += colw[k]; }
+    for (int run = 0, k = 0; k < ncols; run++) {
+      wlen t = s->grid_ncols > 0 ? s->grid_cols[run] : (wlen){1, 0, L_CONTENT};
+      int reps = s->grid_ncols > 0 ? s->grid_reps[run] : 1;
+      for (int q = 0; q < reps && k < ncols; q++, k++) {
+        if (t.kind == L_CONTENT) { fr += t.px; colw[k] = -t.px; }
+        else if (t.kind == L_AUTO) { colw[k] = -1; fr += 1; }   /* auto tracks share like 1fr */
+        else { colw[k] = t.kind == L_LEN ? res(t, inner) : 0; fixed += colw[k]; }
+      }
     }
-    /* auto tracks (L_AUTO) share like 1fr */
-    for (int k = 0; k < ncols; k++) if (s->grid_ncols > 0 && s->grid_cols[k].kind == L_AUTO) { colw[k] = -1; fr += 1; }
     float left = maxf(inner - fixed, 0);
     for (int k = 0; k < ncols; k++) if (colw[k] < 0) colw[k] = fr > 0 ? left * -colw[k] / fr : 0;
   }
@@ -1678,7 +1723,7 @@ static void layout_grid(lctx *C, wbox *b, float cbh) {
   for (wbox *c = b->first; c; c = c->next) {
     if (out_of_flow(c)) {
       c->static_x = cx(b); c->static_y = y;
-      if (C->nabs == C->cabs) { C->cabs = C->cabs ? C->cabs * 2 : 16; C->abs = realloc(C->abs, sizeof *C->abs * (size_t)C->cabs); }
+      if (C->nabs == C->cabs) { C->cabs = C->cabs ? C->cabs * 2 : 16; C->abs = realloc(C->abs, sizeof *C->abs * (size_t)C->cabs); if (!C->abs) abort(); }
       C->abs[C->nabs++] = c;
       continue;
     }
@@ -1700,6 +1745,7 @@ static void layout_grid(lctx *C, wbox *b, float cbh) {
 
 /* ---------------------------------------------------------- the dispatcher */
 static void layout_box(lctx *C, wbox *b, float x, float y, float cbw, float cbh, fctx *fc) {
+  if (lstop(C)) return;
   if (b->kind == BX_REPLACED) { layout_replaced(C, b, x, y, cbw, cbh); }
   else if (b->display == D_TABLE || b->display == D_INLINE_TABLE) layout_table(C, b, x, y, cbw, cbh);
   else if (b->display == D_FLEX || b->display == D_GRID || b->display == D_INLINE_FLEX || b->display == D_INLINE_GRID) {
@@ -1803,9 +1849,11 @@ wlayout *layout_document(wdoc *d, float vw, float vh) {
   memset(&C, 0, sizeof C);
   C.doc = d; C.vw = vw; C.vh = vh;
   wlayout *L = calloc(1, sizeof *L);
+  if (!L) abort();
   L->vw = vw; L->vh = vh; L->width = vw;
   L->sel_a = -1;
   larena *arena = calloc(1, sizeof *arena);
+  if (!arena) abort();
   L->arena = arena;
   larena *saved_arena = A;
   A = arena;
@@ -1831,6 +1879,7 @@ wlayout *layout_document(wdoc *d, float vw, float vh) {
   L->height = maxf(doc_bottom(root), vh);
   root->h = L->height;
   A = saved_arena;
+  if (C.stopped) d->style_dirty = 1;   /* cut short: the next relayout does style and layout again */
   return L;
 }
 void layout_free(wlayout *l) {
@@ -1898,6 +1947,7 @@ int layout_node_rect(wlayout *l, wnode *n, float r[4]) {
 /* ------------------------------------------------------------------ dump */
 static void dump_box(const wbox *b, wbuf *o, int depth) {
   static const char *kinds[] = { "", "block", "inline", "text", "replaced", "line", "marker", "br" };
+  web_poll();
   for (int i = 0; i < depth; i++) wbuf_puts(o, "  ");
   wbuf_printf(o, "%s", kinds[b->kind]);
   if (b->node && b->node->type == N_ELEM) wbuf_printf(o, " <%s>", web_atom_str(b->node->tag));
@@ -1918,7 +1968,7 @@ void layout_dump(wlayout *l, wbuf *o) { if (l && l->root) dump_box(l->root, o, 0
 static void order_walk(wlayout *l, wbox *b, int *cap) {
   for (int i = 0; i < b->nfrags; i++) {
     if (b->frags[i].kind != FR_TEXT || !b->frags[i].n) continue;
-    if (l->norder == *cap) { *cap = *cap ? *cap * 2 : 256; l->order = realloc(l->order, sizeof *l->order * (size_t)*cap); }
+    if (l->norder == *cap) { *cap = *cap ? *cap * 2 : 256; l->order = realloc(l->order, sizeof *l->order * (size_t)*cap); if (!l->order) abort(); }
     l->order[l->norder].blk = b; l->order[l->norder].idx = i; l->norder++;
   }
   for (wbox *c = b->first; c; c = c->next) order_walk(l, c, cap);

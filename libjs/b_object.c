@@ -42,7 +42,7 @@ static int own_enum(js_rt *rt, jsval v, int what, jsval *ret) {
   tmp_push(rt, V_OBJ(res));
   for (uint32_t i = 0; i < keys->u.arr.len; i++) {
     jsval k = keys->u.arr.v[i], pv;
-    if (get_elem(rt, V_OBJ(o), k, &pv) < 0) { TMP_RESET(rt, m); return -1; }
+    if (native_poll_n(rt, 4) < 0 || get_elem(rt, V_OBJ(o), k, &pv) < 0) { TMP_RESET(rt, m); return -1; }
     if (what == 1) arr_push(rt, res, pv);
     else {
       jsval pair[2] = { k, pv };
@@ -72,7 +72,7 @@ NATIVE(object_assign) {
     tmp_push(rt, V_OBJ(keys));
     for (uint32_t k = 0; k < keys->u.arr.len; k++) {
       jsval key = keys->u.arr.v[k], pv; uint32_t at; int found;
-      if (get_own_prop(rt, s, key, &pv, &at, &found) < 0) { TMP_RESET(rt, m); return -1; }
+      if (native_poll_n(rt, 4) < 0 || get_own_prop(rt, s, key, &pv, &at, &found) < 0) { TMP_RESET(rt, m); return -1; }
       if (!found || !(at & P_E)) continue;
       if (get_elem(rt, V_OBJ(s), key, &pv) < 0 || set_elem(rt, V_OBJ(t), key, pv) < 0) { TMP_RESET(rt, m); return -1; }
     }
@@ -83,7 +83,17 @@ NATIVE(object_assign) {
 }
 
 /* apply a property descriptor object to o[key] */
+static int define_from_desc2(js_rt *rt, jobj *o, jsval key, jsval desc);
 static int define_from_desc(js_rt *rt, jobj *o, jsval key, jsval desc) {
+  /* The descriptor's getters run script code. The key, the descriptor and
+   * every field read so far stay on the temporary root stack meanwhile. */
+  uint32_t m = TMP_MARK(rt);
+  tmp_push(rt, V_OBJ(o)); tmp_push(rt, key); tmp_push(rt, desc);
+  int r = define_from_desc2(rt, o, key, desc);
+  TMP_RESET(rt, m);
+  return r;
+}
+static int define_from_desc2(js_rt *rt, jobj *o, jsval key, jsval desc) {
   if (!V_ISOBJ(desc)) return THROW_TYPE("Property description must be an object");
   jatom names[6] = { rt->a_enumerable, rt->a_configurable, rt->a_value, rt->a_writable, rt->a_get, rt->a_set };
   jsval vals[6]; int has[6];
@@ -91,6 +101,7 @@ static int define_from_desc(js_rt *rt, jobj *o, jsval key, jsval desc) {
     has[i] = has_prop(rt, O(desc), names[i]);
     vals[i] = V_UNDEF;
     if (has[i] && get_prop(rt, desc, names[i], &vals[i]) < 0) return -1;
+    tmp_push(rt, vals[i]);
   }
   int is_acc = has[4] || has[5];
   if (is_acc && (has[2] || has[3])) return THROW_TYPE("Invalid property descriptor. Cannot both specify accessors and a value or writable attribute");
@@ -123,7 +134,8 @@ static int define_from_desc(js_rt *rt, jobj *o, jsval key, jsval desc) {
       if (!d_u32(d, &n)) return THROW_RANGE("Invalid array length");
       if (arr_set_len(rt, o, n) < 0) return -1;
     }
-    if (has[3] && !to_bool(vals[3])) o->of |= OF_FROZENARR | OF_SEALARR;
+    if (has[3] && to_bool(vals[3]) && (o->of & (OF_FROZENARR | OF_LENRO))) return THROW_TYPE("Cannot redefine property: length");
+    if (has[3] && !to_bool(vals[3])) o->of |= OF_LENRO;   /* the elements stay what they are */
     return 0;
   }
   if (is_acc) {
@@ -163,7 +175,7 @@ NATIVE(object_define_properties) {
   tmp_push(rt, V_OBJ(keys));
   for (uint32_t i = 0; i < keys->u.arr.len; i++) {
     jsval d;
-    if (get_elem(rt, V_OBJ(props), keys->u.arr.v[i], &d) < 0 || define_from_desc(rt, O(A(0)), keys->u.arr.v[i], d) < 0) { TMP_RESET(rt, m); return -1; }
+    if (native_poll_n(rt, 8) < 0 || get_elem(rt, V_OBJ(props), keys->u.arr.v[i], &d) < 0 || define_from_desc(rt, O(A(0)), keys->u.arr.v[i], d) < 0) { TMP_RESET(rt, m); return -1; }
   }
   TMP_RESET(rt, m);
   *ret = A(0);
@@ -239,8 +251,13 @@ NATIVE(object_gopd) {
   jobj *o = to_object(rt, A(0));
   if (!o) return -1;
   jsval k = A(1);
-  if (V_ISOBJ(k) && to_primitive(rt, k, 2, &k) < 0) return -1;
-  return make_desc(rt, o, k, ret);
+  uint32_t m = TMP_MARK(rt);
+  tmp_push(rt, V_OBJ(o));   /* converting the key may run script code; o may be a fresh wrapper */
+  if (V_ISOBJ(k) && to_primitive(rt, k, 2, &k) < 0) { TMP_RESET(rt, m); return -1; }
+  tmp_push(rt, k);
+  int e = make_desc(rt, o, k, ret);
+  TMP_RESET(rt, m);
+  return e;
 }
 
 NATIVE(object_gopds) {
@@ -254,7 +271,7 @@ NATIVE(object_gopds) {
   tmp_push(rt, V_OBJ(keys));
   for (uint32_t i = 0; i < keys->u.arr.len; i++) {
     jsval d;
-    if (make_desc(rt, o, keys->u.arr.v[i], &d) < 0) { TMP_RESET(rt, m); return -1; }
+    if (native_poll_n(rt, 8) < 0 || make_desc(rt, o, keys->u.arr.v[i], &d) < 0) { TMP_RESET(rt, m); return -1; }
     tmp_push(rt, d);
     def_elem(rt, res, keys->u.arr.v[i], d, P_DEFAULT);
     tmp_pop(rt, 1);
@@ -271,7 +288,7 @@ static void set_integrity(js_rt *rt, jobj *o, int freeze) {
     if (freeze && !(at & P_ACC)) at &= ~P_W;
     o->sh->props[i].attrs = at;
   }
-  if (o->cls == JC_ARRAY || o->cls == JC_ARGUMENTS) o->of |= OF_SEALARR | (freeze ? OF_FROZENARR : 0);
+  if (o->cls == JC_ARRAY || o->cls == JC_ARGUMENTS) { o->of |= OF_SEALARR | (freeze ? OF_FROZENARR : 0); if (freeze) arr_frozen(rt, o); }
   o->of &= ~OF_EXT;
   rt->ic_epoch++;
 }
@@ -293,7 +310,7 @@ static int test_integrity(js_rt *rt, jobj *o, int frozen) {
 
 NATIVE(object_freeze) { if (V_ISOBJ(A(0))) set_integrity(rt, O(A(0)), 1); *ret = A(0); return 0; }
 NATIVE(object_seal) { if (V_ISOBJ(A(0))) set_integrity(rt, O(A(0)), 0); *ret = A(0); return 0; }
-NATIVE(object_prevent_ext) { if (V_ISOBJ(A(0))) { O(A(0))->of &= ~OF_EXT; if (O(A(0))->cls == JC_ARRAY) { /* new indices refused */ } } *ret = A(0); return 0; }
+NATIVE(object_prevent_ext) { if (V_ISOBJ(A(0))) { O(A(0))->of &= ~OF_EXT; if (O(A(0))->cls == JC_ARRAY) O(A(0))->of |= OF_ARRSLOW; /* new indices refused */ } *ret = A(0); return 0; }
 NATIVE(object_is_frozen) { *ret = V_BOOL(!V_ISOBJ(A(0)) || test_integrity(rt, O(A(0)), 1)); return 0; }
 NATIVE(object_is_sealed) { *ret = V_BOOL(!V_ISOBJ(A(0)) || test_integrity(rt, O(A(0)), 0)); return 0; }
 NATIVE(object_is_ext) { *ret = V_BOOL(V_ISOBJ(A(0)) && (O(A(0))->of & OF_EXT)); return 0; }
@@ -308,14 +325,20 @@ NATIVE(object_from_entries) {
   tmp_push(rt, it); tmp_push(rt, nx);
   for (;;) {
     jsval e; int done;
+    if (native_poll_n(rt, POLL_CALL) < 0) { iter_close(rt, it); TMP_RESET(rt, m); return -1; }
     if (iter_step(rt, it, nx, &e, &done) < 0) { TMP_RESET(rt, m); return -1; }
     if (done) break;
     jsval k, v;
     tmp_push(rt, e);
-    if (get_index(rt, e, 0, &k) < 0 || get_index(rt, e, 1, &v) < 0) { TMP_RESET(rt, m); return -1; }
-    if (V_ISOBJ(k) && to_primitive(rt, k, 2, &k) < 0) { TMP_RESET(rt, m); return -1; }
-    if (def_elem(rt, o, k, v, P_DEFAULT) < 0) { TMP_RESET(rt, m); return -1; }
-    tmp_pop(rt, 1);
+    /* an error while an entry is read closes the iterator, and stays the error that is thrown */
+    if (!V_ISOBJ(e)) { throw_not_entry(rt, e); iter_close(rt, it); TMP_RESET(rt, m); return -1; }
+    if (get_index(rt, e, 0, &k) < 0) { iter_close(rt, it); TMP_RESET(rt, m); return -1; }
+    tmp_push(rt, k);
+    if (get_index(rt, e, 1, &v) < 0) { iter_close(rt, it); TMP_RESET(rt, m); return -1; }
+    tmp_push(rt, v);
+    if (V_ISOBJ(k) && to_primitive(rt, k, 2, &k) < 0) { iter_close(rt, it); TMP_RESET(rt, m); return -1; }
+    if (def_elem(rt, o, k, v, P_DEFAULT) < 0) { iter_close(rt, it); TMP_RESET(rt, m); return -1; }
+    tmp_pop(rt, 3);
   }
   TMP_RESET(rt, m);
   *ret = V_OBJ(o);
@@ -326,7 +349,10 @@ NATIVE(object_has_own) {
   jobj *o = to_object(rt, A(0));
   if (!o) return -1;
   jsval v; uint32_t at; int found;
-  if (get_own_prop(rt, o, A(1), &v, &at, &found) < 0) return -1;
+  tmp_push(rt, V_OBJ(o));   /* converting the key may run script code */
+  int e = get_own_prop(rt, o, A(1), &v, &at, &found);
+  tmp_pop(rt, 1);
+  if (e < 0) return -1;
   *ret = V_BOOL(found);
   return 0;
 }
@@ -357,7 +383,10 @@ NATIVE(proto_prop_is_enum) {
   jobj *o = to_object(rt, this_);
   if (!o) return -1;
   jsval v; uint32_t at; int found;
-  if (get_own_prop(rt, o, A(0), &v, &at, &found) < 0) return -1;
+  tmp_push(rt, V_OBJ(o));   /* converting the key may run script code */
+  int e = get_own_prop(rt, o, A(0), &v, &at, &found);
+  tmp_pop(rt, 1);
+  if (e < 0) return -1;
   *ret = V_BOOL(found && (at & P_E));
   return 0;
 }
@@ -383,13 +412,15 @@ NATIVE(proto_to_string) {
   jobj *o = to_object(rt, this_);
   if (!o) return -1;
   jsval tag;
-  if (get_prop(rt, V_OBJ(o), &rt->s_toStringTag->h, &tag) < 0) return -1;
+  tmp_push(rt, V_OBJ(o));   /* a getter for the tag may run script code */
+  int e = get_prop(rt, V_OBJ(o), &rt->s_toStringTag->h, &tag);
+  tmp_pop(rt, 1);
+  if (e < 0) return -1;
   sb b; sb_init(&b);
   sb_ascii(&b, "[object ");
   if (V_ISSTR(tag)) sb_str(rt, &b, S(tag)); else sb_ascii(&b, class_tag(o));
   sb_unit(&b, ']');
-  *ret = V_STR(sb_done(rt, &b));
-  return 0;
+  return sb_finish(rt, &b, ret);
 }
 
 NATIVE(proto_to_locale_string) { return call_method(rt, this_, rt->a_toString, 0, NULL, ret); }
@@ -469,6 +500,7 @@ NATIVE(function_ctor) {
   }
   sb_ascii(&b, "\n})");
   jstr *src = sb_done(rt, &b);
+  if (!src) return -1;
   size_t n;
   char *u = str_to_utf8(rt, src, &n);
   char err[256]; int line;
@@ -502,7 +534,7 @@ jstr *func_to_string(js_rt *rt, jobj *f) {
   jsval nm = func_name(rt, f);
   if (V_ISSTR(nm)) sb_str(rt, &b, S(nm));
   sb_ascii(&b, "() { [native code] }");
-  return sb_done(rt, &b);
+  return sb_take(rt, &b);
 }
 
 NATIVE(function_to_string) {
@@ -516,57 +548,69 @@ NATIVE(function_call) {
   return vm_call(rt, this_, A(0), argc > 1 ? argc - 1 : 0, argv + 1, ret);
 }
 
-/* array-like to a malloc'd argument list */
-static int list_from_arraylike(js_rt *rt, jsval a, jsval **out, int *n) {
-  *out = NULL; *n = 0;
-  if (V_ISNULLISH(a)) return 0;
+/* An array-like as an argument list: a new dense array that no script can
+ * reach, so its elements stay put and stay alive while the call runs. The
+ * caller keeps it rooted. Getters of the array-like run script code, so the
+ * list is rooted here while it is filled. */
+int list_from_arraylike(js_rt *rt, jsval a, jobj **out) {
   if (!V_ISOBJ(a)) return THROW_TYPE("CreateListFromArrayLike called on non-object");
+  if (O(a)->cls == JC_ARRAY && O(a)->u.arr.dlen == O(a)->u.arr.len && !(O(a)->of & OF_SPARSE)) {
+    jobj *ar = O(a);
+    if (ar->u.arr.len > MAX_CALL_ARGS) return THROW_RANGE("Too many arguments in function call");
+    jobj *l = arr_from(rt, ar->u.arr.v, ar->u.arr.len);
+    uint32_t i = 0;
+    for (; i < l->u.arr.len; i++) {
+      if (l->u.arr.v[i] != V_HOLE) continue;
+      if (rt->proto_idx) break;   /* a prototype may hold this index: read every element the long way */
+      l->u.arr.v[i] = V_UNDEF;
+    }
+    if (i == l->u.arr.len) { *out = l; return 0; }
+  }
   long long len = js_length(rt, a);
   if (len < 0) return -1;
-  if (len > 1000000) return THROW_RANGE("Too many arguments in function call");
-  jsval *v = malloc((len + 1) * sizeof(jsval));
-  for (long long i = 0; i < len; i++) if (get_index(rt, a, (uint32_t)i, &v[i]) < 0) { free(v); return -1; }
-  *out = v; *n = (int)len;
+  if (len > MAX_CALL_ARGS) return THROW_RANGE("Too many arguments in function call");
+  jobj *l = arr_new(rt, (uint32_t)len);
+  tmp_push(rt, V_OBJ(l));
+  for (long long i = 0; i < len; i++) {
+    jsval v;
+    if (native_poll(rt) < 0 || get_index(rt, a, (uint32_t)i, &v) < 0 || arr_push(rt, l, v) < 0) { tmp_pop(rt, 1); return -1; }
+  }
+  tmp_pop(rt, 1);
+  *out = l;
   return 0;
 }
 
 NATIVE(function_apply) {
   if (!obj_is_callable(this_)) return THROW_TYPE("Function.prototype.apply was called on a non-function");
-  jsval *args; int n;
-  jsval a1 = A(1);
-  if (V_ISOBJ(a1) && O(a1)->cls == JC_ARRAY && O(a1)->u.arr.dlen == O(a1)->u.arr.len) {
-    /* the dense array is reachable from the caller */
-    jobj *ar = O(a1);
-    int hole = 0;
-    for (uint32_t i = 0; i < ar->u.arr.dlen; i++) if (ar->u.arr.v[i] == V_HOLE) { hole = 1; break; }
-    if (!hole) {
-      uint32_t len = ar->u.arr.len;
-      jsval *cp = malloc((len + 1) * sizeof(jsval));
-      memcpy(cp, ar->u.arr.v, len * sizeof(jsval));
-      tmp_push(rt, a1);
-      int r = vm_call(rt, this_, A(0), len, cp, ret);
-      tmp_pop(rt, 1);
-      free(cp);
-      return r;
-    }
-  }
-  if (list_from_arraylike(rt, a1, &args, &n) < 0) return -1;
-  tmp_push(rt, a1);
-  int r = vm_call(rt, this_, A(0), n, args, ret);
+  if (V_ISNULLISH(A(1))) return vm_call(rt, this_, A(0), 0, NULL, ret);
+  jobj *l;
+  if (list_from_arraylike(rt, A(1), &l) < 0) return -1;
+  tmp_push(rt, V_OBJ(l));
+  int r = vm_call(rt, this_, A(0), (int)l->u.arr.len, l->u.arr.v, ret);
   tmp_pop(rt, 1);
-  free(args);
   return r;
 }
 
 NATIVE(function_bind) {
   if (!obj_is_callable(this_)) return THROW_TYPE("Bind must be called on a function");
   jobj *t = O(this_);
+  int nb = argc > 1 ? argc - 1 : 0;
+  /* the chain is flattened here, so a call never walks it: a bound target
+   * gives its own callee and this (the this given now is never used then),
+   * and its arguments come before ours */
+  bargs *up = t->cls == JC_BOUND ? t->u.bound.ba : NULL;
+  bargs *ba = jm_alloc(rt, sizeof(bargs) + (size_t)nb * sizeof(jsval));
+  ba->n = (uint32_t)nb;
+  ba->next = up ? (up->n ? up : up->next) : NULL;
+  ba->depth = up ? (up->depth < UINT32_MAX ? up->depth + 1 : UINT32_MAX) : 1;
+  uint64_t tot = (up ? up->total : 0) + (uint64_t)nb;
+  ba->total = tot > MAX_CALL_ARGS ? MAX_CALL_ARGS + 1 : (uint32_t)tot;
+  if (nb) memcpy(ba->v, argv + 1, nb * sizeof(jsval));
   jobj *b = obj_alloc(rt, JC_BOUND, obj_proto(t));
   b->u.bound.target = this_;
-  b->u.bound.thisv = A(0);
-  int nb = argc > 1 ? argc - 1 : 0;
-  b->u.bound.nargs = nb;
-  if (nb) { b->u.bound.args = jm_alloc(rt, nb * sizeof(jsval)); memcpy(b->u.bound.args, argv + 1, nb * sizeof(jsval)); }
+  b->u.bound.callee = up ? t->u.bound.callee : this_;
+  b->u.bound.thisv = up ? t->u.bound.thisv : A(0);
+  b->u.bound.ba = ba;
   tmp_push(rt, V_OBJ(b));
   jsval len, nm;
   double l = 0;

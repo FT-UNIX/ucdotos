@@ -13,6 +13,11 @@ int is_regexp(js_rt *rt, jsval v) {
   return V_ISOBJ(v) && O(v)->cls == JC_REGEXP;
 }
 
+/* re_exec gave up: too many steps (-1), or the host stopped it (-2, already thrown) */
+static int re_fail(js_rt *rt, int r) {
+  return r == -2 ? -1 : throw_err(rt, E_RANGE, "regular expression is too complex");
+}
+
 static int set_last_index(js_rt *rt, jsval re, double v) { return set_prop(rt, re, rt->a_lastIndex, V_NUM(v)); }
 static int get_last_index(js_rt *rt, jsval re, double *v) {
   jsval l;
@@ -22,16 +27,20 @@ static int get_last_index(js_rt *rt, jsval re, double *v) {
 
 int regexp_create(js_rt *rt, jsval pattern, jsval flags, jsval *out) {
   jstr *src, *fl;
+  /* The conversions run script code, and the caller may hold the only
+   * reference to the pattern or the flags (matchAll makes its own "g"). */
+  uint32_t m = TMP_MARK(rt);
+  tmp_push(rt, pattern); tmp_push(rt, flags);
   if (V_ISOBJ(pattern) && O(pattern)->cls == JC_REGEXP) {
     src = S(O(pattern)->u.re.src);
     fl = flags == V_UNDEF ? S(O(pattern)->u.re.flags) : to_string(rt, flags);
   } else {
     src = pattern == V_UNDEF ? ATOM_STR(rt->a_empty) : to_string(rt, pattern);
-    if (!src) return -1;
+    if (!src) { TMP_RESET(rt, m); return -1; }
     tmp_push(rt, V_STR(src));
     fl = flags == V_UNDEF ? ATOM_STR(rt->a_empty) : to_string(rt, flags);
-    tmp_pop(rt, 1);
   }
+  TMP_RESET(rt, m);
   if (!fl) return -1;
   char err[160];
   void *prog = re_compile(rt, src, fl, err, sizeof err);
@@ -47,12 +56,18 @@ int regexp_create(js_rt *rt, jsval pattern, jsval flags, jsval *out) {
 
 NATIVE(regexp_ctor) {
   jsval p = A(0), f = A(1);
-  if (rt->new_target == V_UNDEF && is_regexp(rt, p) && f == V_UNDEF) { *ret = p; return 0; }
+  int isre = is_regexp(rt, p);
+  if (isre < 0) return -1;
+  if (rt->new_target == V_UNDEF && isre && f == V_UNDEF) { *ret = p; return 0; }
   jsval nt = rt->new_target;
   if (regexp_create(rt, p, f, ret) < 0) return -1;
   if (nt != V_UNDEF) {
     jsval pp;
-    if (get_prop(rt, nt, rt->a_prototype, &pp) == 0 && V_ISOBJ(pp) && O(pp) != rt->regexp_proto) obj_set_proto(rt, O(*ret), O(pp));
+    tmp_push(rt, *ret);   /* a getter for the prototype may run script code */
+    int e = get_prop(rt, nt, rt->a_prototype, &pp);
+    tmp_pop(rt, 1);
+    if (e < 0) return -1;
+    if (V_ISOBJ(pp) && O(pp) != rt->regexp_proto) obj_set_proto(rt, O(*ret), O(pp));
   }
   return 0;
 }
@@ -80,9 +95,9 @@ int regexp_exec(js_rt *rt, jsval re, jstr *s, jsval *out) {
     return 0;
   }
   int ng = re_ncaps(prog);
-  int32_t capbuf[64], *caps = ng * 2 <= 64 ? capbuf : malloc(ng * 2 * sizeof(int32_t));
-  int r = re_exec(prog, s->p, s->len, (uint32_t)li, caps);
-  if (r < 0) { if (caps != capbuf) free(caps); TMP_RESET(rt, m); return throw_err(rt, E_RANGE, "regular expression is too complex"); }
+  int32_t capbuf[64], *caps = ng * 2 <= 64 ? capbuf : jm_xmalloc((size_t)ng * 2 * sizeof(int32_t));
+  int r = re_exec(rt, prog, s->p, s->len, (uint32_t)li, caps);
+  if (r < 0) { if (caps != capbuf) free(caps); TMP_RESET(rt, m); return re_fail(rt, r); }
   if (r == 0) {
     if (caps != capbuf) free(caps);
     if ((g || y) && set_last_index(rt, re, 0) < 0) { TMP_RESET(rt, m); return -1; }
@@ -141,23 +156,33 @@ static jstr *escaped_source(js_rt *rt, jstr *src) {
     else if (c == '\r') sb_ascii(&b, "\\r");
     else sb_unit(&b, c);
   }
-  return sb_done(rt, &b);
+  return sb_take(rt, &b);
+}
+
+/* for console output: /source/flags from the object itself. Runs no script code. */
+jstr *regexp_text(js_rt *rt, jobj *re) {
+  sb s; sb_init(&s);
+  sb_unit(&s, '/'); sb_str(rt, &s, escaped_source(rt, S(re->u.re.src))); sb_unit(&s, '/'); sb_str(rt, &s, S(re->u.re.flags));
+  return sb_take(rt, &s);
 }
 
 NATIVE(regexp_to_string) {
   if (!V_ISOBJ(this_)) return THROW_TYPE("RegExp.prototype.toString called on non-object");
   jsval src, fl;
-  if (get_prop(rt, this_, rt->a_source, &src) < 0 || get_prop(rt, this_, rt->a_flags, &fl) < 0) return -1;
+  uint32_t m = TMP_MARK(rt);   /* each step may run script code: keep what was read */
+  if (get_prop(rt, this_, rt->a_source, &src) < 0) return -1;
+  tmp_push(rt, src);
+  if (get_prop(rt, this_, rt->a_flags, &fl) < 0) { TMP_RESET(rt, m); return -1; }
+  tmp_push(rt, fl);
   jstr *a = to_string(rt, src);
-  if (!a) return -1;
+  if (!a) { TMP_RESET(rt, m); return -1; }
   tmp_push(rt, V_STR(a));
   jstr *b = to_string(rt, fl);
-  tmp_pop(rt, 1);
+  TMP_RESET(rt, m);
   if (!b) return -1;
   sb s; sb_init(&s);
   sb_unit(&s, '/'); sb_str(rt, &s, a); sb_unit(&s, '/'); sb_str(rt, &s, b);
-  *ret = V_STR(sb_done(rt, &s));
-  return 0;
+  return sb_finish(rt, &s, ret);
 }
 
 NATIVE(regexp_source) {
@@ -215,7 +240,7 @@ static int rx_replace_fast(js_rt *rt, jsval re, void *prog, jstr *s, jstr *rs, j
   int unicode = re_flag(prog, 'u'), ng = re_ncaps(prog);
   int dollar = 0;
   for (uint32_t i = 0; i < rs->len; i++) if (rs->p[i] == '$') { dollar = 1; break; }
-  int32_t capbuf[64], *caps = ng * 2 <= 64 ? capbuf : malloc(ng * 2 * sizeof(int32_t));
+  int32_t capbuf[64], *caps = ng * 2 <= 64 ? capbuf : malloc((size_t)ng * 2 * sizeof(int32_t));
   if (!caps) return throw_err(rt, E_RANGE, "out of memory");
   uint32_t m = TMP_MARK(rt);
   sb b; sb_init(&b);
@@ -223,8 +248,8 @@ static int rx_replace_fast(js_rt *rt, jsval re, void *prog, jstr *s, jstr *rs, j
   int err = 0;
   while (li <= s->len) {
     if (native_poll(rt) < 0) { err = 1; break; }
-    int r = re_exec(prog, s->p, s->len, li, caps);
-    if (r < 0) { throw_err(rt, E_RANGE, "regular expression is too complex"); err = 1; break; }
+    int r = re_exec(rt, prog, s->p, s->len, li, caps);
+    if (r < 0) { re_fail(rt, r); err = 1; break; }
     if (!r) break;
     uint32_t st = (uint32_t)caps[0], en = (uint32_t)caps[1];
     if (st >= next) sb_u16(&b, s->p + next, st - next);
@@ -237,6 +262,7 @@ static int rx_replace_fast(js_rt *rt, jsval re, void *prog, jstr *s, jstr *rs, j
       for (int i = 1; i < ng; i++)
         arr_push(rt, ca, caps[2 * i] >= 0 && caps[2 * i + 1] >= 0 ? V_STR(str_sub(rt, s, caps[2 * i], caps[2 * i + 1])) : V_UNDEF);
       jstr *repl = get_substitution(rt, matched, s, st, ca, V_UNDEF, rs);
+      if (!repl) { err = 1; break; }
       sb_str(rt, &b, repl);
       TMP_RESET(rt, m);
     }
@@ -255,7 +281,7 @@ static int rx_replace_fast(js_rt *rt, jsval re, void *prog, jstr *s, jstr *rs, j
 }
 static int rx_match_fast(js_rt *rt, jsval re, void *prog, jstr *s, jsval *ret) {
   int unicode = re_flag(prog, 'u'), ng = re_ncaps(prog);
-  int32_t capbuf[64], *caps = ng * 2 <= 64 ? capbuf : malloc(ng * 2 * sizeof(int32_t));
+  int32_t capbuf[64], *caps = ng * 2 <= 64 ? capbuf : malloc((size_t)ng * 2 * sizeof(int32_t));
   if (!caps) return throw_err(rt, E_RANGE, "out of memory");
   uint32_t m = TMP_MARK(rt);
   jobj *a = arr_new(rt, 0);
@@ -264,8 +290,8 @@ static int rx_match_fast(js_rt *rt, jsval re, void *prog, jstr *s, jsval *ret) {
   int err = 0;
   while (li <= s->len) {
     if (native_poll(rt) < 0) { err = 1; break; }
-    int r = re_exec(prog, s->p, s->len, li, caps);
-    if (r < 0) { throw_err(rt, E_RANGE, "regular expression is too complex"); err = 1; break; }
+    int r = re_exec(rt, prog, s->p, s->len, li, caps);
+    if (r < 0) { re_fail(rt, r); err = 1; break; }
     if (!r) break;
     uint32_t st = (uint32_t)caps[0], en = (uint32_t)caps[1];
     if (arr_push(rt, a, V_STR(str_sub(rt, s, st, en))) < 0) { err = 1; break; }
@@ -304,9 +330,9 @@ static int rx_replace(js_rt *rt, jsval re, jstr *s, jsval rep, jsval *ret) {
   tmp_push(rt, V_OBJ(results));
   for (;;) {
     jsval r;
-    if (regexp_exec(rt, re, s, &r) < 0) { TMP_RESET(rt, m); return -1; }
+    if (native_poll_n(rt, POLL_CALL) < 0 || regexp_exec(rt, re, s, &r) < 0) { TMP_RESET(rt, m); return -1; }
     if (r == V_NULL) break;
-    arr_push(rt, results, r);
+    if (arr_push(rt, results, r) < 0) { TMP_RESET(rt, m); return -1; }
     if (!global) break;
     jsval m0;
     get_index(rt, r, 0, &m0);
@@ -322,6 +348,8 @@ static int rx_replace(js_rt *rt, jsval re, jstr *s, jsval rep, jsval *ret) {
   uint32_t next = 0;
   for (uint32_t k = 0; k < results->u.arr.len; k++) {
     jsval r = results->u.arr.v[k], idx, groups, m0;
+    if (b.oom) { THROW_RANGE("Invalid string length"); goto fail; }
+    if (native_poll_n(rt, POLL_CALL) < 0) goto fail;
     if (get_index(rt, r, 0, &m0) < 0) goto fail;
     jstr *matched = to_string(rt, m0);
     if (!matched) goto fail;
@@ -339,7 +367,7 @@ static int rx_replace(js_rt *rt, jsval re, jstr *s, jsval rep, jsval *ret) {
     jstr *repl;
     if (fn) {
       int na = 0;
-      jsval *args = malloc((ncap + 4) * sizeof(jsval));
+      jsval *args = jm_xmalloc(((size_t)ncap + 4) * sizeof(jsval));
       args[na++] = V_STR(matched);
       for (uint32_t i = 0; i < caps->u.arr.len; i++) args[na++] = caps->u.arr.v[i];
       args[na++] = V_NUM(pos);
@@ -352,6 +380,7 @@ static int rx_replace(js_rt *rt, jsval re, jstr *s, jsval rep, jsval *ret) {
       repl = to_string(rt, rv);
       if (!repl) goto fail;
     } else repl = get_substitution(rt, matched, s, (uint32_t)pos, caps, groups, rs);
+    if (!repl) goto fail;
     tmp_pop(rt, 1);
     if (pos >= next) {
       sb_u16(&b, s->p + next, (uint32_t)pos - next);
@@ -361,8 +390,7 @@ static int rx_replace(js_rt *rt, jsval re, jstr *s, jsval rep, jsval *ret) {
   }
   if (next < s->len) sb_u16(&b, s->p + next, s->len - next);
   TMP_RESET(rt, m);
-  *ret = V_STR(sb_done(rt, &b));
-  return 0;
+  return sb_finish(rt, &b, ret);
 fail:
   sb_free(&b);
   TMP_RESET(rt, m);
@@ -382,11 +410,11 @@ static int rx_split(js_rt *rt, jsval re, jstr *s, jsval limit, jsval *ret) {
   *ret = V_OBJ(a);
   if (!lim) { TMP_RESET(rt, m); return 0; }
   int ng = re_ncaps(prog);
-  int32_t *caps = malloc(ng * 2 * sizeof(int32_t));
+  int32_t *caps = jm_xmalloc((size_t)ng * 2 * sizeof(int32_t));
   /* the program must not be sticky or global for this search */
   if (!s->len) {
-    int r = re_exec(prog, s->p, 0, 0, caps);
-    if (r < 0) { free(caps); TMP_RESET(rt, m); return throw_err(rt, E_RANGE, "regular expression is too complex"); }
+    int r = re_exec(rt, prog, s->p, 0, 0, caps);
+    if (r < 0) { free(caps); TMP_RESET(rt, m); return re_fail(rt, r); }
     if (r == 0) arr_push(rt, a, V_STR(s));
     free(caps);
     TMP_RESET(rt, m);
@@ -395,13 +423,14 @@ static int rx_split(js_rt *rt, jsval re, jstr *s, jsval limit, jsval *ret) {
   uint32_t p = 0, q = 0;
   int sticky = re_flag(prog, 'y');
   while (q < s->len) {
-    int r = re_exec(prog, s->p, s->len, q, caps);
-    if (r < 0) { free(caps); TMP_RESET(rt, m); return throw_err(rt, E_RANGE, "regular expression is too complex"); }
+    if (native_poll(rt) < 0) { free(caps); TMP_RESET(rt, m); return -1; }
+    int r = re_exec(rt, prog, s->p, s->len, q, caps);
+    if (r < 0) { free(caps); TMP_RESET(rt, m); return re_fail(rt, r); }
     if (r == 0) { if (sticky) { q++; continue; } break; }
     uint32_t ms = caps[0], me = caps[1];
     if (ms >= s->len) break;
     if (me == ms && ms == p) { q = ms + 1; continue; }
-    arr_push(rt, a, V_STR(str_sub(rt, s, p, ms)));
+    if (arr_push(rt, a, V_STR(str_sub(rt, s, p, ms))) < 0) { free(caps); TMP_RESET(rt, m); return -1; }
     if (a->u.arr.len >= lim) { free(caps); TMP_RESET(rt, m); return 0; }
     for (int i = 1; i < ng; i++) {
       jsval v = caps[2 * i] >= 0 ? V_STR(str_sub(rt, s, caps[2 * i], caps[2 * i + 1])) : V_UNDEF;
@@ -437,10 +466,9 @@ static int rx_match(js_rt *rt, jsval re, jstr *s, jsval *ret) {
   tmp_push(rt, V_OBJ(a));
   for (;;) {
     jsval r, m0;
-    if (regexp_exec(rt, re, s, &r) < 0) { TMP_RESET(rt, m); return -1; }
+    if (native_poll_n(rt, POLL_CALL) < 0 || regexp_exec(rt, re, s, &r) < 0) { TMP_RESET(rt, m); return -1; }
     if (r == V_NULL) break;
-    get_index(rt, r, 0, &m0);
-    arr_push(rt, a, m0);
+    if (get_index(rt, r, 0, &m0) < 0 || arr_push(rt, a, m0) < 0) { TMP_RESET(rt, m); return -1; }
     if (V_ISSTR(m0) && !S(m0)->len) {
       double li;
       if (get_last_index(rt, re, &li) < 0) { TMP_RESET(rt, m); return -1; }
@@ -462,11 +490,11 @@ static int rx_search(js_rt *rt, jsval re, jstr *s, jsval *ret) {
   /* search ignores g and y for the start position but keeps sticky semantics */
   s = str_flat(rt, s);
   int ng = re_ncaps(prog);
-  int32_t *caps = malloc(ng * 2 * sizeof(int32_t));
-  int x = re_exec(prog, s->p, s->len, 0, caps);
+  int32_t *caps = jm_xmalloc((size_t)ng * 2 * sizeof(int32_t));
+  int x = re_exec(rt, prog, s->p, s->len, 0, caps);
   int pos = x == 1 ? caps[0] : -1;
   free(caps);
-  if (x < 0) return throw_err(rt, E_RANGE, "regular expression is too complex");
+  if (x < 0) return re_fail(rt, x);
   if (set_last_index(rt, re, prev) < 0) return -1;
   (void)r;
   *ret = V_NUM(pos);

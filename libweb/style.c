@@ -21,7 +21,7 @@ static const char ua_css[] =
   "html, address, blockquote, body, center, dialog, div, figure, figcaption, footer, form, header, hr,"
   " legend, listing, main, p, plaintext, pre, search, xmp, details, summary, article, aside, h1, h2, h3, h4, h5, h6,"
   " hgroup, nav, section, dir, dd, dl, dt, menu, ol, ul, fieldset, optgroup { display: block; }"
-  "head, script, style, title, meta, link, base, template, noscript, datalist, param, source, track, area, map,"
+  "head, script, style, title, meta, link, base, template, datalist, param, source, track, area, map,"
   " noframes, noembed, [hidden], input[type=hidden], dialog:not([open]), rp { display: none; }"
   "li { display: list-item; }"
   "table { display: table; border-spacing: 2px; border-collapse: separate; box-sizing: border-box; text-indent: 0; }"
@@ -388,7 +388,9 @@ static void custom_set(wstyle *s, const char *name, const char *val) {
   for (int i = 0; i < s->ncustom; i++)
     if (!strcmp(s->custom_name[i], name)) { free(s->custom_val[i]); s->custom_val[i] = wstrndup(val, (int)strlen(val)); return; }
   s->custom_name = realloc(s->custom_name, sizeof(char *) * (size_t)(s->ncustom + 1));
+  if (!s->custom_name) abort();
   s->custom_val = realloc(s->custom_val, sizeof(char *) * (size_t)(s->ncustom + 1));
+  if (!s->custom_val) abort();
   s->custom_name[s->ncustom] = wstrndup(name, (int)strlen(name));
   s->custom_val[s->ncustom] = wstrndup(val, (int)strlen(val));
   s->ncustom++;
@@ -423,8 +425,12 @@ static void tokens_to_text(const ctoken *t, int n, wbuf *o) {
   }
 }
 /* Substitute var(--x, fallback) into text, recursively (depth-limited). */
+/* A value that grows past VAR_MAX bytes is invalid, as in the browsers: twenty
+ * variables that each name the one before twice would otherwise make a megabyte. */
+#define VAR_MAX 65536
 static int substitute(const wstyle *s, const ctoken *t, int n, wbuf *o, int depth) {
   for (int i = 0; i < n; i++) {
+    if (o->len > VAR_MAX) return 0;
     if (t[i].type == CT_FUNCTION && t[i].n == 3 && wstrnieq(t[i].s, "var", 3)) {
       int j = skipws(t, n, i + 1);
       if (j >= n || t[j].type != CT_IDENT) return 0;
@@ -449,7 +455,7 @@ static int substitute(const wstyle *s, const ctoken *t, int n, wbuf *o, int dept
     }
     tokens_to_text(t + i, 1, o);
   }
-  return 1;
+  return o->len <= VAR_MAX;
 }
 
 /* ------------------------------------------------------------- the values */
@@ -1011,9 +1017,18 @@ static void apply(vctx *c, int prop, const ctoken *t, int n) {
   }
   case A_grid_template_columns: {
     s->grid_ncols = 0;
-    for (; i < n && s->grid_ncols < 12; i++) {
+    memset(s->grid_reps, 0, sizeof s->grid_reps);
+    int total = 0;
+/* one more track, cnt times: joins the run before it when it is the same track */
+#define TRACK(tr_, cnt_) do { wlen w_ = (tr_); int k_ = (cnt_); if (k_ > 4096 - total) k_ = 4096 - total; if (k_ <= 0) break; \
+      wlen *last_ = s->grid_ncols ? &s->grid_cols[s->grid_ncols - 1] : NULL; \
+      if (last_ && last_->px == w_.px && last_->pct == w_.pct && last_->kind == w_.kind) s->grid_reps[s->grid_ncols - 1] = (unsigned short)(s->grid_reps[s->grid_ncols - 1] + k_); \
+      else if (s->grid_ncols < 12) { s->grid_cols[s->grid_ncols] = w_; s->grid_reps[s->grid_ncols++] = (unsigned short)k_; } \
+      else break; \
+      total += k_; } while (0)
+    for (; i < n; i++) {
       if (t[i].type == CT_WS) continue;
-      if (t[i].type == CT_DIMENSION && t[i].n == 2 && wstrnieq(t[i].s, "fr", 2)) { wlen f = {t[i].num, 0, L_CONTENT}; s->grid_cols[s->grid_ncols++] = f; continue; }
+      if (t[i].type == CT_DIMENSION && t[i].n == 2 && wstrnieq(t[i].s, "fr", 2)) { wlen f = {t[i].num, 0, L_CONTENT}; TRACK(f, 1); continue; }
       if (t[i].type == CT_FUNCTION && t[i].n == 6 && wstrnieq(t[i].s, "repeat", 6)) {
         int j = skipws(t, n, i + 1), cnt = 0;
         if (j < n && t[j].type == CT_NUMBER) cnt = (int)t[j].num;
@@ -1026,15 +1041,16 @@ static void apply(vctx *c, int prop, const ctoken *t, int n) {
           int q = skipws(t, n, j + 1); wlen mm;
           if (parse_len(t, n, &q, fs, c, &mm, 1) && mm.kind == L_LEN) { tr = mm; tr.kind = L_AUTO; }   /* auto-fill: the minimum */
         } else { int q = j; wlen mm; if (parse_len(t, n, &q, fs, c, &mm, 1)) tr = mm; }
-        if (cnt < 0) { s->grid_ncols = -1; s->grid_cols[0] = tr; break; }
-        for (int k = 0; k < cnt && s->grid_ncols < 12; k++) s->grid_cols[s->grid_ncols++] = tr;
+        if (cnt < 0) { s->grid_ncols = -1; s->grid_cols[0] = tr; s->grid_reps[0] = 1; break; }
+        TRACK(tr, cnt);
         int d = 0;
         for (i = i + 1; i < n; i++) { if (t[i].type == CT_FUNCTION || t[i].type == CT_LPAREN) d++; else if (t[i].type == CT_RPAREN) { if (!d) break; d--; } }
         continue;
       }
       int j = i;
-      if (parse_len(t, n, &j, fs, c, &l, 1)) { s->grid_cols[s->grid_ncols++] = l; i = j - 1; }
+      if (parse_len(t, n, &j, fs, c, &l, 1)) { TRACK(l, 1); i = j - 1; }
     }
+#undef TRACK
     break;
   }
   default: break;
@@ -1053,11 +1069,17 @@ typedef struct {
 
 static unsigned hkey(int k) { return (unsigned)k * 2654435761u; }
 static bucket *bucket_get(ruleidx *x, int key, int create) {
-  if (!x->capb) { if (!create) return NULL; x->capb = 256; x->b = calloc((size_t)x->capb, sizeof *x->b); for (int i = 0; i < x->capb; i++) x->b[i].key = -1; }
+  if (!x->capb) {
+    if (!create) return NULL;
+    x->capb = 256; x->b = calloc((size_t)x->capb, sizeof *x->b);
+    if (!x->b) abort();
+    for (int i = 0; i < x->capb; i++) x->b[i].key = -1;
+  }
   if (create && x->nb * 2 >= x->capb) {
     bucket *old = x->b; int oc = x->capb;
     x->capb *= 2;
     x->b = calloc((size_t)x->capb, sizeof *x->b);
+    if (!x->b) abort();
     for (int i = 0; i < x->capb; i++) x->b[i].key = -1;
     for (int i = 0; i < oc; i++) if (old[i].key >= 0) {
       unsigned h = hkey(old[i].key) & (unsigned)(x->capb - 1);
@@ -1074,7 +1096,7 @@ static bucket *bucket_get(ruleidx *x, int key, int create) {
   return &x->b[h];
 }
 static void entry_add(ientry **v, int *n, int *cap, ientry e) {
-  if (*n == *cap) { *cap = *cap ? *cap * 2 : 8; *v = realloc(*v, sizeof **v * (size_t)*cap); }
+  if (*n == *cap) { *cap = *cap ? *cap * 2 : 8; *v = realloc(*v, sizeof **v * (size_t)*cap); if (!*v) abort(); }
   (*v)[(*n)++] = e;
 }
 static int sel_dynamic(const csel *s) {
@@ -1487,7 +1509,7 @@ static void add_matches_from(styler *S, const ientry *v, int n, const wnode *e, 
   for (int i = 0; i < n; i++) {
     if (v[i].sel->pe != pe) continue;
     if (!css_match(v[i].sel, e)) continue;
-    if (S->nm == S->cm) { S->cm = S->cm ? S->cm * 2 : 64; S->m = realloc(S->m, sizeof *S->m * (size_t)S->cm); }
+    if (S->nm == S->cm) { S->cm = S->cm ? S->cm * 2 : 64; S->m = realloc(S->m, sizeof *S->m * (size_t)S->cm); if (!S->m) abort(); }
     match *m = &S->m[S->nm++];
     m->d = v[i].rule->decl; m->nd = v[i].rule->ndecl; m->spec = v[i].sel->spec; m->order = v[i].order; m->origin = v[i].origin;
   }
@@ -1505,33 +1527,99 @@ static void collect(styler *S, const wnode *e, int pe) {
   if ((b = bucket_get(&S->idx, 3 << 24 | e->tag, 0))) add_matches_from(S, b->v, b->n, e, pe);
   qsort(S->m, (size_t)S->nm, sizeof *S->m, cmp_match);
 }
+/* var() work in one pass over the document.
+ * A declaration from a style sheet gives the same tokens for every element whose custom
+ * properties are the same, so the result is remembered (decl, hash of the custom
+ * properties) and an icon variable used by 700 elements is expanded once.
+ * What is not remembered (inline styles, elements with their own custom properties)
+ * is counted: after VAR_PASS_MAX bytes of expansions in one pass a value with var() is
+ * invalid. A page of ordinary size does not get there; one built to (a variable of a
+ * kilobyte in sixteen properties of twenty thousand elements, each with its own custom
+ * property) stops costing after about two seconds. */
+#define VAR_PASS_MAX (16u << 20)
+#define VMEMO_SLOTS 4096
+#define VMEMO_BYTES (4u << 20)
+typedef struct { const cdecl_ *d; unsigned long long h; ctoken *t; int n; int ok; } vmemo;
+static vmemo vmemo_t[VMEMO_SLOTS];
+static int vmemo_n;
+static size_t vmemo_bytes, var_spent;
+static unsigned long long cur_chash;   /* the element in hand: hash of its custom properties */
+static int cur_chash_ok, var_cacheable;
+static void vmemo_clear(void) {
+  for (int i = 0; i < VMEMO_SLOTS; i++) if (vmemo_t[i].d && vmemo_t[i].t) css_free_tokens(vmemo_t[i].t, vmemo_t[i].n);
+  memset(vmemo_t, 0, sizeof vmemo_t);
+  vmemo_n = 0; vmemo_bytes = 0;
+}
+static unsigned long long custom_hash(const wstyle *s) {
+  unsigned a = 2166136261u, b = 0x9747b28cu;
+  for (int k = 0; k < s->ncustom; k++) {
+    for (const char *p = s->custom_name[k]; *p; p++) { a = (a ^ (unsigned char)*p) * 16777619u; b = (b + (unsigned char)*p) * 0x01000193u ^ (b >> 15); }
+    a = (a ^ 0xff) * 16777619u; b = (b + 0x100) * 0x01000193u ^ (b >> 15);
+    for (const char *p = s->custom_val[k]; *p; p++) { a = (a ^ (unsigned char)*p) * 16777619u; b = (b + (unsigned char)*p) * 0x01000193u ^ (b >> 15); }
+    a = (a ^ 0xfe) * 16777619u; b = (b + 0x101) * 0x01000193u ^ (b >> 15);
+  }
+  return ((unsigned long long)a << 32) | b;
+}
+static int substitute_top(const wstyle *s, const ctoken *t, int n, wbuf *o) {
+  if (var_spent > VAR_PASS_MAX) return 0;
+  web_poll();
+  int ok = substitute(s, t, n, o, 0);
+  var_spent += (size_t)o->len + 16;
+  return ok;
+}
+static void apply_unset(vctx *c, int prop) {   /* invalid at computed-value time: unset */
+  if (is_inherited(prop)) apply_inherit(c, prop);
+  else apply_initial(c, prop);
+}
 /* Apply one declaration, substituting var() first. */
 static void apply_decl(vctx *c, const cdecl_ *d) {
   int has_var = 0;
   for (int k = 0; k < d->nv; k++) if (d->v[k].type == CT_FUNCTION && d->v[k].n == 3 && wstrnieq(d->v[k].s, "var", 3)) { has_var = 1; break; }
   if (!has_var) { apply(c, d->prop, d->v, d->nv); return; }
+  unsigned slot = 0; int free_slot = -1;
+  if (var_cacheable) {
+    if (!cur_chash_ok) { cur_chash = custom_hash(c->s); cur_chash_ok = 1; }
+    slot = (unsigned)(((unsigned long long)(uintptr_t)d >> 3) * 0x9E3779B1u ^ cur_chash ^ (cur_chash >> 32)) & (VMEMO_SLOTS - 1);
+    for (int k = 0; k < 16; k++) {
+      vmemo *m = &vmemo_t[(slot + (unsigned)k) & (VMEMO_SLOTS - 1)];
+      if (!m->d) { free_slot = (int)((slot + (unsigned)k) & (VMEMO_SLOTS - 1)); break; }
+      if (m->d == d && m->h == cur_chash) {
+        if (m->ok) apply(c, d->prop, m->t, m->n - 1); else apply_unset(c, d->prop);
+        return;
+      }
+    }
+  }
   wbuf b = {0};
-  if (substitute(c->s, d->v, d->nv, &b, 0)) {
-    ctoken *t; int n = css_tokenize(b.p ? b.p : "", b.len, &t);
-    apply(c, d->prop, t, n - 1);
-    css_free_tokens(t, n);
-  } else if (is_inherited(d->prop)) apply_inherit(c, d->prop);   /* invalid at computed-value time: unset */
-  else apply_initial(c, d->prop);
+  ctoken *t = NULL; int n = 0;
+  int ok = substitute_top(c->s, d->v, d->nv, &b);
+  if (ok) { n = css_tokenize(b.p ? b.p : "", b.len, &t); apply(c, d->prop, t, n - 1); }
+  else apply_unset(c, d->prop);
+  if (free_slot >= 0 && vmemo_n < VMEMO_SLOTS / 2 && vmemo_bytes + (size_t)b.len <= VMEMO_BYTES) {
+    vmemo *m = &vmemo_t[free_slot];
+    m->d = d; m->h = cur_chash; m->t = t; m->n = n; m->ok = ok;
+    vmemo_n++; vmemo_bytes += (size_t)b.len;
+  } else if (t) css_free_tokens(t, n);
   wbuf_free(&b);
 }
 /* Font size first (em depends on it), then custom properties, then the rest. */
 static void run_cascade(styler *S, vctx *c, const cdecl_ *pres, int npres, const cdecl_ *inl, int ninl) {
+  cur_chash_ok = 0;
   for (int pass = 0; pass < 3; pass++) {
     for (int imp = 0; imp < 2; imp++) {
 #define DO(d) do { const cdecl_ *_d = (d); if (_d->important != imp) break; \
         int is_custom = _d->prop < 0, is_fs = _d->prop == A_font_size || _d->prop == A_font_ || _d->prop == A_font_family; \
-        if (pass == 0 && is_custom) { wbuf _b = {0}; if (substitute(c->s, _d->v, _d->nv, &_b, 0)) custom_set(c->s, _d->name, _b.p ? _b.p : ""); wbuf_free(&_b); } \
+        if (pass == 0 && is_custom) { wbuf _b = {0}; if (substitute_top(c->s, _d->v, _d->nv, &_b)) custom_set(c->s, _d->name, _b.p ? _b.p : ""); wbuf_free(&_b); } \
         else if (pass == 1 && is_fs) apply_decl(c, _d); \
         else if (pass == 2 && !is_custom && !is_fs) apply_decl(c, _d); } while (0)
       /* the user agent sheet, then presentational hints, then authors, then inline */
+      /* only style sheet declarations stay where they are for the whole pass: those are remembered */
+      var_cacheable = pass > 0;
       for (int i = 0; i < S->nm; i++) if (S->m[i].origin == 0) for (int k = 0; k < S->m[i].nd; k++) DO(&S->m[i].d[k]);
+      var_cacheable = 0;
       for (int k = 0; k < npres; k++) DO(&pres[k]);
+      var_cacheable = pass > 0;
       for (int i = 0; i < S->nm; i++) if (S->m[i].origin == 1) for (int k = 0; k < S->m[i].nd; k++) DO(&S->m[i].d[k]);
+      var_cacheable = 0;
       for (int k = 0; k < ninl; k++) DO(&inl[k]);
 #undef DO
     }
@@ -1553,6 +1641,9 @@ static void compute(styler *S, wnode *e, const wstyle *parent) {
   const char *sa = dom_attr(e, A_style);
   if (sa) ninl = css_parse_decls(sa, (int)strlen(sa), &inl);
   run_cascade(S, &c, pres, npres, inl, ninl);
+  /* the standard's @media (scripting) { noscript { display: none !important } }: hidden
+   * when the page runs scripts, an ordinary element when scripting is off */
+  if (e->ns == NS_HTML && e->tag == A_noscript && !(e->doc && e->doc->noscript)) s->display = D_NONE;
   css_free_decls(pres, npres);
   css_free_decls(inl, ninl);
   /* cells of a table with border=1, and cellpadding */
@@ -1611,14 +1702,19 @@ static void unstyle(wnode *n) {
 }
 /* Every element under root, in document order, without recursion. display:
  * none hides a subtree, but its styles are still computed (cheap, and script
- * may ask). Past WEB_MAX_DEPTH nothing is styled, and old styles are dropped. */
-static void walk(styler *S, wnode *root) {
+ * may ask). Past WEB_MAX_DEPTH + 1 nothing is styled, and old styles are
+ * dropped. The + 1: the parser puts elements at most one level below the
+ * 512th open element (html.c, PARSE_DEPTH), and those are drawn.
+ * Returns 0 when asked to stop (web_poll_stop): the elements not reached yet
+ * keep the style they had, or none. */
+static int walk(styler *S, wnode *root) {
   wnode *x = root->first;
   int depth = 1;
   while (x) {
     int down = 0;
+    if (web_poll_stop()) return 0;
     if (x->type == N_ELEM) {
-      if (depth > WEB_MAX_DEPTH) unstyle(x);
+      if (depth > WEB_MAX_DEPTH + 1) unstyle(x);
       else { compute(S, x, x->parent == root ? NULL : x->parent->style); down = x->first != NULL; }
     }
     if (down) { x = x->first; depth++; continue; }
@@ -1626,6 +1722,7 @@ static void walk(styler *S, wnode *root) {
     if (!x || x == root) break;
     x = x->next;
   }
+  return 1;
 }
 
 static ruleidx cached;
@@ -1647,12 +1744,15 @@ void style_document(wdoc *d, float vw, float vh) {
     cached_doc = d; cached_nsheets = d->nsheets; cached_vw = vw; cached_vh = vh; cached_zoom = zoom;
   }
   S.idx = cached;
-  walk(&S, d->root);
+  var_spent = 0;
+  vmemo_clear();
+  int whole = walk(&S, d->root);
+  vmemo_clear();   /* the declarations it points at may go before the next pass */
   free(S.m);
-  d->style_dirty = 0;
+  d->style_dirty = !whole;   /* cut short: the next pass does it all again */
 }
 int style_has_dynamic_rules(void) { return cached.dynamic; }
-void style_forget(wdoc *d) { if (cached_doc == d) { index_free(&cached); cached_doc = NULL; } }
+void style_forget(wdoc *d) { if (!d || cached_doc == d) { index_free(&cached); cached_doc = NULL; } }   /* NULL: whatever it holds */
 
 /* getComputedStyle, for the properties scripts ask about most */
 static void put_color(wbuf *o, unsigned c) {

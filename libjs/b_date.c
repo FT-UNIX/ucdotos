@@ -68,140 +68,309 @@ static void split_time(double t, dparts *p) {
 static const char *wdays[] = { "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat" };
 static const char *months[] = { "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec" };
 
-/* ---- parsing ---- */
+/* ---- parsing ----
+ * Date.parse takes the ISO format of the standard, and falls back to a
+ * loose reading of everything else. What the loose reading accepts is not
+ * in any standard; scripts rely on what browsers do. This one follows the
+ * rules V8 documents for its parser, so that a string gives the same time
+ * here as in Chrome and Node:
+ *   - a word before the first number is ignored, text in parentheses too;
+ *   - a number followed by ':' is part of the time, any other number is
+ *     part of the date (up to three: month day year, or year month day
+ *     when the first cannot be a day);
+ *   - words: month names by their first three letters, am and pm, the
+ *     zone names below; any other word after a number makes the text
+ *     invalid;
+ *   - + or - after a time or after UTC starts an offset (h, hh, hmm, hhmm,
+ *     hh:mm).
+ * Local time is UTC here, so a text without a zone is read as UTC. */
 
-static int digits(const char *s, int n, int *out) {
-  int v = 0;
-  for (int i = 0; i < n; i++) { if (s[i] < '0' || s[i] > '9') return 0; v = v * 10 + (s[i] - '0'); }
-  *out = v;
-  return 1;
+enum { DT_END, DT_NUM, DT_SYM, DT_WORD, DT_SPACE, DT_OTHER, DT_INVALID };
+enum { KW_NONE, KW_MONTH, KW_AMPM, KW_ZONE, KW_T };
+typedef struct { int type, n, len, kw, kwval; uint16_t sym; } dtok;
+typedef struct { const uint16_t *s; uint32_t len, pos; dtok next; js_rt *rt; int stop; } dscan;   /* stop: the host stopped a long text */
+
+#define D_NONE 0x7fffffff
+
+static int d_space(uint16_t c) {
+  return c == ' ' || (c >= 9 && c <= 13) || c == 0xa0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200a) ||
+         c == 0x2028 || c == 0x2029 || c == 0x202f || c == 0x205f || c == 0x3000 || c == 0xfeff;
 }
 
-static double parse_iso(const char *s) {
-  int sign = 1, y, mo = 1, d = 1, h = 0, mi = 0, sec = 0, ms = 0;
-  const char *p = s;
-  if (*p == '+' || *p == '-') {
-    sign = *p == '-' ? -1 : 1;
-    p++;
-    if (!digits(p, 6, &y)) return NAN;
-    p += 6;
-  } else { if (!digits(p, 4, &y)) return NAN; p += 4; }
-  y *= sign;
-  int date_only = 1;
-  if (*p == '-') { p++; if (!digits(p, 2, &mo)) return NAN; p += 2;
-    if (*p == '-') { p++; if (!digits(p, 2, &d)) return NAN; p += 2; } }
-  int tz_given = 0; double off = 0;
-  if (*p == 'T' || *p == 't' || *p == ' ') {
-    date_only = 0;
-    p++;
-    if (!digits(p, 2, &h) || p[2] != ':' || !digits(p + 3, 2, &mi)) return NAN;
-    p += 5;
-    if (*p == ':') {
-      p++;
-      if (!digits(p, 2, &sec)) return NAN;
-      p += 2;
-      if (*p == '.' || *p == ',') {
-        p++;
-        int n = 0;
-        ms = 0;
-        while (*p >= '0' && *p <= '9') { if (n < 3) ms = ms * 10 + (*p - '0'); n++; p++; }
-        if (!n) return NAN;
-        while (n < 3) { ms *= 10; n++; }
+/* what ends a word: white space, but not the two Unicode line separators (V8 reads those as letters) */
+static int d_wordbreak(uint16_t c) { return d_space(c) && c != 0x2028 && c != 0x2029; }
+
+static const struct { char w[4]; int type, val; } d_words[] = {
+  { "jan", KW_MONTH, 1 }, { "feb", KW_MONTH, 2 }, { "mar", KW_MONTH, 3 }, { "apr", KW_MONTH, 4 }, { "may", KW_MONTH, 5 },
+  { "jun", KW_MONTH, 6 }, { "jul", KW_MONTH, 7 }, { "aug", KW_MONTH, 8 }, { "sep", KW_MONTH, 9 }, { "oct", KW_MONTH, 10 },
+  { "nov", KW_MONTH, 11 }, { "dec", KW_MONTH, 12 }, { "am", KW_AMPM, 0 }, { "pm", KW_AMPM, 12 }, { "ut", KW_ZONE, 0 },
+  { "utc", KW_ZONE, 0 }, { "z", KW_ZONE, 0 }, { "gmt", KW_ZONE, 0 }, { "cdt", KW_ZONE, -5 }, { "cst", KW_ZONE, -6 },
+  { "edt", KW_ZONE, -4 }, { "est", KW_ZONE, -5 }, { "mdt", KW_ZONE, -6 }, { "mst", KW_ZONE, -7 }, { "pdt", KW_ZONE, -7 },
+  { "pst", KW_ZONE, -8 }, { "t", KW_T, 0 },
+};
+
+static dtok d_scan(dscan *sc) {
+  dtok t = { DT_END, 0, 0, KW_NONE, 0, 0 };
+  if (sc->pos >= sc->len) return t;
+  uint32_t start = sc->pos;
+  uint16_t c = sc->s[sc->pos];
+  if (c >= '0' && c <= '9') {
+    /* leading zeros count for the length, and only nine digits for the value */
+    int n = 0, sig = 0;
+    while (sc->pos < sc->len && sc->s[sc->pos] == '0') sc->pos++;
+    while (sc->pos < sc->len && sc->s[sc->pos] >= '0' && sc->s[sc->pos] <= '9') {
+      if (sig < 9) n = n * 10 + (sc->s[sc->pos] - '0');
+      sig++; sc->pos++;
+    }
+    t.type = DT_NUM; t.n = n; t.len = (int)(sc->pos - start);
+    return t;
+  }
+  if (c == ':' || c == '-' || c == '+' || c == '.' || c == ')') { sc->pos++; t.type = DT_SYM; t.sym = c; return t; }
+  if (c >= 'A' && !d_wordbreak(c)) {
+    /* a word: letters and anything above them; its first three, in lower case, name it */
+    uint32_t pre[3] = { 0, 0, 0 };
+    int len = 0;
+    while (sc->pos < sc->len && sc->s[sc->pos] >= 'A' && !d_wordbreak(sc->s[sc->pos])) {
+      if (len < 3) pre[len] = sc->s[sc->pos] | 0x20;
+      len++; sc->pos++;
+    }
+    t.type = DT_WORD; t.len = len;
+    for (size_t i = 0; i < sizeof d_words / sizeof *d_words; i++) {
+      const char *w = d_words[i].w;
+      if (pre[0] == (uint32_t)w[0] && pre[1] == (uint32_t)w[1] && pre[2] == (uint32_t)w[2] && (len <= 3 || d_words[i].type == KW_MONTH)) {
+        t.kw = d_words[i].type; t.kwval = d_words[i].val;
+        break;
       }
     }
-    if (*p == 'Z' || *p == 'z') { tz_given = 1; p++; }
-    else if (*p == '+' || *p == '-') {
-      int sg = *p == '-' ? -1 : 1, oh, om;
-      p++;
-      if (!digits(p, 2, &oh)) return NAN;
-      p += 2;
-      if (*p == ':') p++;
-      if (!digits(p, 2, &om)) return NAN;
-      p += 2;
-      off = sg * (oh * 60 + om);
-      tz_given = 1;
-    }
+    return t;
   }
-  (void)date_only; (void)tz_given;
-  if (*p) return NAN;
-  if (mo < 1 || mo > 12 || d < 1 || d > 31 || h > 24 || mi > 59 || sec > 59 || (h == 24 && (mi || sec || ms))) return NAN;
-  return make_time(y, mo - 1, d, h, mi, sec, ms) - off * 60000.0;
+  if (d_space(c)) { sc->pos++; t.type = DT_SPACE; return t; }
+  if (c == '(') {
+    int balance = 0;
+    do {
+      if (POLL_CHARS(sc->rt, sc->pos - start)) { sc->stop = 1; sc->pos = sc->len; break; }
+      if (sc->s[sc->pos] == ')') balance--;
+      else if (sc->s[sc->pos] == '(') balance++;
+      sc->pos++;
+    } while (balance > 0 && sc->pos < sc->len);
+    t.type = DT_OTHER;
+    return t;
+  }
+  sc->pos++;
+  t.type = DT_OTHER;
+  return t;
+}
+static dtok d_next(dscan *sc) { dtok t = sc->next; sc->next = d_scan(sc); return t; }
+static int d_skip(dscan *sc, uint16_t sym) {
+  if (sc->next.type == DT_SYM && sc->next.sym == sym) { sc->next = d_scan(sc); return 1; }
+  return 0;
+}
+static int d_fixed(const dtok *t, int len) { return t->type == DT_NUM && t->len == len; }
+static int d_sign(const dtok *t) { return t->type == DT_SYM && (t->sym == '+' || t->sym == '-'); }
+static int d_is_z(const dtok *t) { return t->type == DT_WORD && t->kw == KW_ZONE && t->len == 1; }
+
+typedef struct {
+  int day[3], nday, month, iso;         /* date numbers in the order read; a month given by name */
+  int time[4], ntime, hour_offset;      /* hour, minute, second, millisecond; 0 or 12 for am and pm */
+  int tz_sign, tz_hour, tz_min;
+} dstate;
+
+static int in_range(int x, int lo, int hi) { return x >= lo && x <= hi; }
+static int day_add(dstate *d, int n) { if (d->nday >= 3) return 0; d->day[d->nday++] = n; return 1; }
+static int time_add(dstate *d, int n) { if (d->ntime >= 4) return 0; d->time[d->ntime++] = n; return 1; }
+static int time_add_final(dstate *d, int n) { if (!time_add(d, n)) return 0; while (d->ntime < 4) d->time[d->ntime++] = 0; return 1; }
+static int time_expects(const dstate *d, int n) {
+  return (d->ntime == 1 && in_range(n, 0, 59)) || (d->ntime == 2 && in_range(n, 0, 59)) || (d->ntime == 3 && in_range(n, 0, 999));
+}
+static void tz_set(dstate *d, int hours) { d->tz_sign = hours < 0 ? -1 : 1; d->tz_hour = hours * d->tz_sign; d->tz_min = 0; }
+static int tz_expects(const dstate *d, int n) { return d->tz_hour != D_NONE && d->tz_min == D_NONE && in_range(n, 0, 59); }
+
+/* the digits after the decimal point of the seconds, as milliseconds */
+static int d_millis(const dtok *t) {
+  int n = t->n, len = t->len;
+  if (len == 1) return n * 100;
+  if (len == 2) return n * 10;
+  if (len > 3) {
+    if (len > 9) len = 9;
+    int f = 1;
+    do { f *= 10; len--; } while (len > 3);
+    n /= f;
+  }
+  return n;
 }
 
-/* forms like "Tue Dec 01 2026 10:00:00 GMT+0000", "Tue, 01 Dec 2026 10:00:00 GMT", "December 1, 2026", "2026/12/01 10:00" */
-static double parse_loose(const char *s) {
-  int y = -1, mo = -1, d = -1, h = 0, mi = 0, sec = 0, nums[3], nn = 0;
-  double off = 0;
-  int pm = -1;
-  const char *p = s;
-  while (*p) {
-    if ((*p | 32) >= 'a' && (*p | 32) <= 'z') {
-      char w[16]; int n = 0;
-      while ((*p | 32) >= 'a' && (*p | 32) <= 'z') { if (n < 15) w[n++] = *p | 32; p++; }
-      w[n] = 0;
-      if (n >= 3) for (int i = 0; i < 12; i++) if (w[0] == (months[i][0] | 32) && w[1] == months[i][1] && w[2] == months[i][2]) mo = i;
-      if (!strcmp(w, "pm")) pm = 1;
-      else if (!strcmp(w, "am")) pm = 0;
-      continue;
+/* The ISO format. Returns the first token it could not use (the loose
+ * reading goes on from there, with what was read so far), DT_END when all
+ * of the text was an ISO date, DT_INVALID when it started a time and broke
+ * its rules. */
+static dtok parse_iso(dscan *sc, dstate *d) {
+  dtok bad = { DT_INVALID, 0, 0, KW_NONE, 0, 0 }, end = { DT_END, 0, 0, KW_NONE, 0, 0 };
+  if (d_sign(&sc->next)) {
+    dtok sign = d_next(sc);
+    if (!d_fixed(&sc->next, 6)) return sign;
+    int year = d_next(sc).n;
+    if (sign.sym == '-' && year == 0) return sign;
+    day_add(d, sign.sym == '-' ? -year : year);
+  } else if (d_fixed(&sc->next, 4)) day_add(d, d_next(sc).n);
+  else return d_next(sc);
+  if (d_skip(sc, '-')) {
+    if (!d_fixed(&sc->next, 2) || !in_range(sc->next.n, 1, 12)) return d_next(sc);
+    day_add(d, d_next(sc).n);
+    if (d_skip(sc, '-')) {
+      if (!d_fixed(&sc->next, 2) || !in_range(sc->next.n, 1, 31)) return d_next(sc);
+      day_add(d, d_next(sc).n);
     }
-    if (*p >= '0' && *p <= '9') {
-      int v = 0, n = 0;
-      while (*p >= '0' && *p <= '9') { v = v * 10 + (*p - '0'); p++; n++; }
-      if (*p == ':') {
-        h = v; p++;
-        mi = 0; while (*p >= '0' && *p <= '9') { mi = mi * 10 + (*p - '0'); p++; }
-        if (*p == ':') { p++; sec = 0; while (*p >= '0' && *p <= '9') { sec = sec * 10 + (*p - '0'); p++; } }
-        if (*p == '.') { p++; while (*p >= '0' && *p <= '9') p++; }
-        continue;
-      }
-      if (*p == '/' || *p == '-') {
-        /* y/m/d or m/d/y */
-        int a = v, b = 0, c = 0, nb = 0;
-        p++;
-        while (*p >= '0' && *p <= '9') { b = b * 10 + (*p - '0'); p++; }
-        if (*p == '/' || *p == '-') { p++; while (*p >= '0' && *p <= '9') { c = c * 10 + (*p - '0'); p++; nb++; } }
-        if (n == 4) { y = a; mo = b - 1; d = nb ? c : 1; }
-        else { mo = a - 1; d = b; y = nb ? c : y; }
-        continue;
-      }
-      if (nn < 3) nums[nn++] = v;
-      if (n >= 3 && y < 0) y = v;
-      continue;
-    }
-    if ((*p == '+' || *p == '-') && p > s && (p[-1] == 'T' || p[-1] == 'C' || p[-1] == ' ')) {
-      int sg = *p == '-' ? -1 : 1, v = 0, n = 0;
-      p++;
-      while (*p >= '0' && *p <= '9') { v = v * 10 + (*p - '0'); p++; n++; }
-      if (n == 4) off = sg * ((v / 100) * 60 + v % 100);
-      else if (n <= 2) off = sg * v * 60;
-      continue;
-    }
-    p++;
   }
-  for (int i = 0; i < nn; i++) {
-    if (nums[i] == y) continue;
-    if (d < 0 && nums[i] <= 31) d = nums[i];
-    else if (y < 0) y = nums[i];
+  if (!(sc->next.type == DT_WORD && sc->next.kw == KW_T)) {
+    if (sc->next.type != DT_END) return d_next(sc);
+  } else {
+    d_next(sc);
+    if (!d_fixed(&sc->next, 2) || !in_range(sc->next.n, 0, 24)) return bad;
+    int h24 = sc->next.n == 24;   /* 24:00:00.000 only */
+    time_add(d, d_next(sc).n);
+    if (!d_skip(sc, ':')) return bad;
+    if (!d_fixed(&sc->next, 2) || !in_range(sc->next.n, 0, 59) || (h24 && sc->next.n > 0)) return bad;
+    time_add(d, d_next(sc).n);
+    if (d_skip(sc, ':')) {
+      if (!d_fixed(&sc->next, 2) || !in_range(sc->next.n, 0, 59) || (h24 && sc->next.n > 0)) return bad;
+      time_add(d, d_next(sc).n);
+      if (d_skip(sc, '.')) {
+        if (sc->next.type != DT_NUM || (h24 && sc->next.n > 0)) return bad;
+        dtok ms = d_next(sc);
+        time_add(d, d_millis(&ms));
+      }
+    }
+    if (d_is_z(&sc->next)) { d_next(sc); tz_set(d, 0); }
+    else if (d_sign(&sc->next)) {
+      d->tz_sign = d_next(sc).sym == '+' ? 1 : -1;
+      if (d_fixed(&sc->next, 4)) {
+        int hm = d_next(sc).n;
+        if (!in_range(hm / 100, 0, 23) || !in_range(hm % 100, 0, 59)) return bad;
+        d->tz_hour = hm / 100; d->tz_min = hm % 100;
+      } else {
+        if (!d_fixed(&sc->next, 2) || !in_range(sc->next.n, 0, 23)) return bad;
+        d->tz_hour = d_next(sc).n;
+        if (!d_skip(sc, ':')) return bad;
+        if (!d_fixed(&sc->next, 2) || !in_range(sc->next.n, 0, 59)) return bad;
+        d->tz_min = d_next(sc).n;
+      }
+    }
+    if (sc->next.type != DT_END) return bad;
   }
-  if (y < 0 || mo < 0) return NAN;
-  if (d < 0) d = 1;
-  if (y < 100 && y >= 0) y += y < 50 ? 2000 : 1900;
-  if (pm == 1 && h < 12) h += 12;
-  if (pm == 0 && h == 12) h = 0;
-  return make_time(y, mo, d, h, mi, sec, 0) - off * 60000.0;
+  /* a date alone is UTC; a date and time without a zone is local time (which is UTC here) */
+  if (d->tz_hour == D_NONE && d->ntime == 0) tz_set(d, 0);
+  d->iso = 1;
+  return end;
 }
 
-static double parse_date(js_rt *rt, jstr *str) {
-  char buf[128];
+static double parse_date2(js_rt *rt, dscan *scp);
+/* *out is the time, or NaN; -1 when the host stopped the script on a long text */
+static int parse_date(js_rt *rt, jstr *str, double *out) {
   str = str_flat(rt, str);
-  uint32_t n = 0, i = 0;
-  while (i < str->len && (str->p[i] == ' ' || str->p[i] == '\t')) i++;
-  for (; i < str->len && n < sizeof buf - 1; i++) buf[n++] = str->p[i] < 128 ? (char)str->p[i] : ' ';
-  while (n && buf[n - 1] == ' ') n--;
-  buf[n] = 0;
-  double t = parse_iso(buf);
-  if (t != t) t = parse_loose(buf);
-  return time_clip(t);
+  dscan sc = { str->p, str->len, 0, { DT_END, 0, 0, KW_NONE, 0, 0 }, rt, 0 };
+  *out = parse_date2(rt, &sc);
+  return sc.stop ? -1 : 0;
+}
+static double parse_date2(js_rt *rt, dscan *scp) {
+  dscan sc = *scp;
+  double r = NAN;
+  sc.next = d_scan(&sc);
+  dstate d;
+  memset(&d, 0, sizeof d);
+  d.month = d.hour_offset = d.tz_sign = d.tz_hour = d.tz_min = D_NONE;
+  dtok t = parse_iso(&sc, &d);
+  if (t.type == DT_INVALID) goto done;
+  int has_number = d.nday > 0;
+  for (; t.type != DT_END; t = d_next(&sc)) {
+    if (native_poll(rt) < 0) { sc.stop = 1; goto done; }
+    if (t.type == DT_NUM) {
+      has_number = 1;
+      int n = t.n;
+      if (d_skip(&sc, ':')) {
+        if (d_skip(&sc, ':')) {   /* n:: */
+          if (d.ntime) goto done;
+          time_add(&d, n); time_add(&d, 0);
+        } else {
+          if (!time_add(&d, n)) goto done;
+          if (sc.next.type == DT_SYM && sc.next.sym == '.') d_next(&sc);
+        }
+      } else if (d_skip(&sc, '.') && time_expects(&d, n)) {
+        time_add(&d, n);
+        if (sc.next.type != DT_NUM) goto done;
+        dtok ms = d_next(&sc);
+        time_add_final(&d, d_millis(&ms));
+      } else if (tz_expects(&d, n)) {
+        d.tz_min = n;
+      } else if (time_expects(&d, n)) {
+        time_add_final(&d, n);
+        /* the time must end here: the end, a space, Z, + or - */
+        if (sc.next.type != DT_END && sc.next.type != DT_SPACE && !d_is_z(&sc.next) && !d_sign(&sc.next)) goto done;
+      } else {
+        if (!day_add(&d, n)) goto done;
+        d_skip(&sc, '-');
+      }
+    } else if (t.type == DT_WORD) {
+      if (t.kw == KW_AMPM && d.ntime) d.hour_offset = t.kwval;
+      else if (t.kw == KW_MONTH) { d.month = t.kwval; d_skip(&sc, '-'); }
+      else if (t.kw == KW_ZONE && has_number) tz_set(&d, t.kwval);
+      else {
+        /* any other word: fine before the first number, if something stands between them */
+        if (has_number) goto done;
+        if (sc.next.type == DT_NUM) goto done;
+      }
+    } else if (d_sign(&t) && ((d.tz_hour == 0 && d.tz_min == 0) || d.ntime)) {
+      /* an offset from UTC: after UTC, or after a time */
+      d.tz_sign = t.sym == '-' ? -1 : 1;
+      int n = 0, len = 0;
+      if (sc.next.type == DT_NUM) { dtok nt = d_next(&sc); len = nt.len; n = nt.n; }
+      has_number = 1;
+      if (sc.next.type == DT_SYM && sc.next.sym == ':') { d.tz_hour = n; d.tz_min = D_NONE; }
+      else if (len == 2 || len == 1) { d.tz_hour = n; d.tz_min = 0; }
+      else if (len == 4 || len == 3) { d.tz_hour = n / 100; d.tz_min = n % 100; }
+      else goto done;
+    } else if ((d_sign(&t) || (t.type == DT_SYM && t.sym == ')')) && has_number) {
+      goto done;
+    }
+  }
+  /* the date */
+  if (d.nday < 1) goto done;
+  while (d.nday < 3) d.day[d.nday++] = 1;
+  int year = 0, month, day;
+  if (d.month == D_NONE) {
+    if (d.iso || !in_range(d.day[0], 1, 31)) { year = d.day[0]; month = d.day[1]; day = d.day[2]; }
+    else { month = d.day[0]; day = d.day[1]; year = d.day[2]; }
+  } else {
+    month = d.month;
+    if (!in_range(d.day[0], 1, 31)) { year = d.day[0]; day = d.day[1]; }
+    else { day = d.day[0]; year = d.day[1]; }
+  }
+  if (!d.iso) {
+    if (in_range(year, 0, 49)) year += 2000;
+    else if (in_range(year, 50, 99)) year += 1900;
+  }
+  if (!in_range(month, 1, 12) || !in_range(day, 1, 31)) goto done;
+  /* the time */
+  while (d.ntime < 4) d.time[d.ntime++] = 0;
+  int h = d.time[0], mi = d.time[1], sec = d.time[2], ms = d.time[3];
+  if (d.hour_offset != D_NONE) {
+    if (!in_range(h, 0, 12)) goto done;
+    h = h % 12 + d.hour_offset;
+  }
+  if (!in_range(h, 0, 23) || !in_range(mi, 0, 59) || !in_range(sec, 0, 59) || !in_range(ms, 0, 999)) {
+    if (h != 24 || mi || sec || ms) goto done;
+  }
+  double tv = make_time(year, month - 1, day, h, mi, sec, ms);
+  if (d.tz_sign != D_NONE) {
+    double th = d.tz_hour == D_NONE ? 0 : d.tz_hour, tm = d.tz_min == D_NONE ? 0 : d.tz_min;
+    double secs = th * 3600 + tm * 60;
+    if (secs > 1073741823.0) goto done;
+    tv -= d.tz_sign * secs * 1000.0;
+  }
+  r = time_clip(tv);
+done:
+  if (sc.stop) r = NAN;
+  scp->stop = sc.stop;
+  return r;
 }
 
 /* ---- methods ---- */
@@ -230,7 +399,7 @@ NATIVE(date_ctor) {
     else {
       jsval p;
       if (to_primitive(rt, v, 0, &p) < 0) return -1;
-      if (V_ISSTR(p)) t = parse_date(rt, S(p));
+      if (V_ISSTR(p)) { if (parse_date(rt, S(p), &t) < 0) return -1; }
       else { if (to_number(rt, p, &t) < 0) return -1; t = time_clip(t); }
     }
   } else {
@@ -247,7 +416,14 @@ NATIVE(date_ctor) {
 }
 
 NATIVE(date_now_fn) { *ret = V_NUM(date_now()); return 0; }
-NATIVE(date_parse) { jstr *s = to_string(rt, A(0)); if (!s) return -1; *ret = V_NUM(parse_date(rt, s)); return 0; }
+NATIVE(date_parse) {
+  jstr *s = to_string(rt, A(0));
+  if (!s) return -1;
+  double t;
+  if (parse_date(rt, s, &t) < 0) return -1;
+  *ret = V_NUM(t);
+  return 0;
+}
 NATIVE(date_utc) {
   double f[7] = { NAN, 0, 1, 0, 0, 0, 0 };
   for (int i = 0; i < 7 && i < argc; i++) if (to_number(rt, argv[i], &f[i]) < 0) return -1;
@@ -346,6 +522,14 @@ static int fmt(js_rt *rt, jsval this_, int kind, jsval *ret) {
   return 0;
 }
 NATIVE(date_fmt) { return fmt(rt, this_, (int)(intptr_t)data, ret); }
+
+/* for console output: the ISO text of a Date object, NULL when it is invalid. Runs no script code. */
+jstr *date_iso_text(js_rt *rt, jobj *d) {
+  jsval r;
+  double t = v_num(d->u.prim.v);
+  if (t != t || fmt(rt, V_OBJ(d), 0, &r) < 0) return NULL;
+  return S(r);
+}
 
 NATIVE(date_to_json) {
   jsval tv;

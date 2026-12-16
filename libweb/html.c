@@ -5,8 +5,10 @@
  * (with the adoption agency algorithm) and foster parenting for tables.
  *
  * Simplifications, on purpose: template contents are ordinary children (and
- * hidden by the style sheet); the scripting flag is on, so <noscript> is raw
- * text; a document's encoding is decided once, before parsing (no restart). */
+ * hidden by the style sheet); the scripting flag is the document's (wdoc.noscript
+ * set before the parse turns it off: <noscript> is then parsed as markup); a document's encoding is decided once, before parsing (no restart);
+ * scripts run after the parse, not during it; a processing instruction is
+ * kept as a marked comment node (see insert_comment). */
 #include <stdlib.h>
 #include <string.h>
 #include "web.h"
@@ -50,7 +52,9 @@ static int prescan(const char *b, int len) {
   }
   return 0;
 }
-char *html_decode(const char *bytes, int len, const char *charset, int *outlen) {
+/* nul: what U+0000 becomes. The parser asks for 0 and deals with it by
+ * state, as the standard says; everyone else gets U+FFFD. */
+static char *decode(const char *bytes, int len, const char *charset, int *outlen, unsigned nul) {
   const unsigned char *u = (const unsigned char *)bytes;
   int kind = 0, skip = 0;
   if (len >= 3 && u[0] == 0xEF && u[1] == 0xBB && u[2] == 0xBF) { kind = 1; skip = 3; }
@@ -76,7 +80,7 @@ char *html_decode(const char *bytes, int len, const char *charset, int *outlen) 
       if (p >= e) break;
       unsigned char c = (unsigned char)*p;
       if (c == '\r') { wbuf_putc(&o, '\n'); p++; if (p < e && *p == '\n') p++; continue; }
-      if (c == 0) { wbuf_utf8(&o, 0xFFFD); p++; continue; }
+      if (c == 0) { if (nul) wbuf_utf8(&o, nul); else wbuf_putc(&o, 0); p++; continue; }
       if (c < 0x80) { wbuf_putc(&o, c); p++; continue; }
       const char *q = p;
       unsigned cp = wutf8_next(&p, e);
@@ -87,8 +91,8 @@ char *html_decode(const char *bytes, int len, const char *charset, int *outlen) 
       unsigned c = u[i];
       if (c == '\r') { wbuf_putc(&o, '\n'); if (i + 1 < len && u[i + 1] == '\n') i++; continue; }
       if (c >= 0x80 && c < 0xA0) c = cp1252[c - 0x80];
-      if (c == 0) c = 0xFFFD;
-      wbuf_utf8(&o, c);
+      if (c == 0) c = nul;
+      if (c) wbuf_utf8(&o, c); else wbuf_putc(&o, 0);
     }
   } else {
     int be = kind == 4;
@@ -100,23 +104,30 @@ char *html_decode(const char *bytes, int len, const char *charset, int *outlen) 
         else c = 0xFFFD;
       } else if (c >= 0xD800 && c < 0xE000) c = 0xFFFD;
       if (c == '\r') { wbuf_putc(&o, '\n'); continue; }
-      if (c == 0) c = 0xFFFD;
-      wbuf_utf8(&o, c);
+      if (c == 0) c = nul;
+      if (c) wbuf_utf8(&o, c); else wbuf_putc(&o, 0);
     }
   }
   *outlen = o.len;
   return wbuf_take(&o);
 }
+char *html_decode(const char *bytes, int len, const char *charset, int *outlen) { return decode(bytes, len, charset, outlen, 0xFFFD); }
 
 /* ---------------------------------------------------------------- tokenizer */
-enum { TK_START = 1, TK_END, TK_TEXT, TK_COMMENT, TK_DOCTYPE, TK_EOF };
+/* The tokenizer of section 13.2.5, written as scanners instead of one state
+ * per character: text comes in runs, a tag or a comment is read in one go.
+ * U+0000 becomes U+FFFD wherever the standard says so; in the data state and
+ * in CDATA sections it is passed on as written (has_nul) and the tree builder
+ * drops or replaces it. */
+enum { TK_START = 1, TK_END, TK_TEXT, TK_COMMENT, TK_PI, TK_DOCTYPE, TK_EOF };
 enum { TS_DATA = 0, TS_RCDATA, TS_RAWTEXT, TS_SCRIPT, TS_PLAINTEXT };
 
 typedef struct {
   int type, tag, self_closing, force_quirks;
-  char *name; int namelen;           /* the tag name as written, lowercased (also doctype name) */
+  int has_nul;                       /* text: it holds U+0000 bytes */
+  char *name; int namelen;           /* the tag name, lowercased; the doctype name; the target of a processing instruction */
   wattr *attrs; int nattrs, cattrs;
-  wbuf text;                         /* text, comment data */
+  wbuf text;                         /* text, comment data, processing instruction data */
   int has_public, has_system;
   char *public_id, *system_id;
 } token;
@@ -124,8 +135,9 @@ typedef struct {
 typedef struct {
   const char *s, *e, *p;
   int state;
-  int last_start;                    /* atom of the last start tag, for the end of raw text */
+  const char *last_name; int last_len; /* the last start tag, for the end of raw text; NULL: no end tag ends it (fragments) */
   int foreign;                       /* the adjusted current node is SVG or MathML (CDATA is real) */
+  int xml;                           /* XML coercion: tokens are made fit for an XML infoset (see xml_coerce) */
   token t;
 } tokenizer;
 
@@ -141,8 +153,40 @@ static void tok_reset(token *t) {
   free(t->name); t->name = NULL; t->namelen = 0;
   free(t->public_id); free(t->system_id); t->public_id = t->system_id = NULL;
   t->has_public = t->has_system = 0;
-  t->self_closing = t->force_quirks = 0;
+  t->self_closing = t->force_quirks = t->has_nul = 0;
   t->tag = 0;
+}
+
+/* Appends s..f with every U+0000 replaced by U+FFFD. */
+static void put_fix(wbuf *o, const char *s, const char *f) {
+  while (s < f) {
+    const char *z = memchr(s, 0, (size_t)(f - s));
+    if (!z) { wbuf_put(o, s, (int)(f - s)); return; }
+    wbuf_put(o, s, (int)(z - s));
+    wbuf_utf8(o, 0xFFFD);
+    s = z + 1;
+  }
+}
+/* A name as the tokenizer keeps it: ASCII lowercased, U+0000 as U+FFFD. */
+static char *lower_name(const char *s, int n, int *outlen) {
+  char *r = malloc((size_t)n + 1);
+  if (!r) abort();
+  int k = 0, nul = 0;
+  for (; k < n && s[k]; k++) { int c = (unsigned char)s[k]; r[k] = (char)(c >= 'A' && c <= 'Z' ? c + 32 : c); }
+  if (k == n) { r[n] = 0; *outlen = n; return r; }
+  /* the rare case: U+0000 in the name */
+  for (int i = 0; i < n; i++) if (!s[i]) nul++;
+  r = realloc(r, (size_t)n + 2 * (size_t)nul + 1);
+  if (!r) abort();
+  k = 0;
+  for (int i = 0; i < n; i++) {
+    int c = (unsigned char)s[i];
+    if (!c) { r[k++] = (char)0xEF; r[k++] = (char)0xBF; r[k++] = (char)0xBD; }
+    else r[k++] = (char)(c >= 'A' && c <= 'Z' ? c + 32 : c);
+  }
+  r[k] = 0;
+  *outlen = k;
+  return r;
 }
 
 /* Character references. p points after '&'. Appends the result and returns
@@ -187,42 +231,46 @@ static const char *charref(const char *p, const char *e, wbuf *o, int in_attr) {
   return p + used;
 }
 
-static void add_attr(token *t, const char *n, int nl) {
-  int a = atom_lower(n, nl);
-  for (int i = 0; i < t->nattrs; i++) if (t->attrs[i].name == a) { t->attrs[i].name = -1; return; } /* duplicate: dropped below */
-  if (t->nattrs == t->cattrs) { t->cattrs = t->cattrs ? t->cattrs * 2 : 8; t->attrs = realloc(t->attrs, sizeof *t->attrs * (size_t)t->cattrs); }
+/* Returns the index of the new attribute, or -1 when it is not kept. */
+static int add_attr(token *t, const char *n, int nl, int has_nul) {
+  /* A tag keeps WEB_MAX_ATTRS attributes; the rest are ignored. The search for a
+   * duplicate below is a walk, and 80,000 attributes in one tag took 18 s of it. */
+  if (t->nattrs >= WEB_MAX_ATTRS) return -1;
+  int a;
+  if (has_nul) { int fl; char *f = lower_name(n, nl, &fl); a = atom(f, fl); free(f); }
+  else a = atom_lower(n, nl);
+  for (int i = 0; i < t->nattrs; i++) if (t->attrs[i].name == a) return -1;   /* a duplicate: the first one stays, this one is ignored */
+  if (t->nattrs == t->cattrs) { t->cattrs = t->cattrs ? t->cattrs * 2 : 8; t->attrs = realloc(t->attrs, sizeof *t->attrs * (size_t)t->cattrs); if (!t->attrs) abort(); }
   t->attrs[t->nattrs].name = a;
   t->attrs[t->nattrs].value = NULL;
-  t->nattrs++;
+  return t->nattrs++;
 }
 
-/* A tag, from just after '<' (or "</"). Implements the tag name, attribute
- * name and value states. */
+/* A tag, from its name (just after '<' or "</"). Implements the tag name,
+ * attribute name and attribute value states. A tag cut off by the end of
+ * input is dropped: the token is then the end of file. */
 static void read_tag(tokenizer *z, int end) {
   token *t = &z->t;
   const char *p = z->p, *e = z->e;
   const char *n0 = p;
   while (p < e && !is_space((unsigned char)*p) && *p != '/' && *p != '>') p++;
   t->type = end ? TK_END : TK_START;
-  t->namelen = (int)(p - n0);
-  t->name = malloc((size_t)t->namelen + 1);
-  for (int i = 0; i < t->namelen; i++) { int c = (unsigned char)n0[i]; t->name[i] = (char)(c >= 'A' && c <= 'Z' ? c + 32 : c); }
-  t->name[t->namelen] = 0;
+  t->name = lower_name(n0, (int)(p - n0), &t->namelen);
   t->tag = atom(t->name, t->namelen);
   for (;;) {
+    /* between attributes: a '/' counts only when '>' follows it */
     while (p < e && (is_space((unsigned char)*p) || *p == '/')) {
       if (*p == '/' && p + 1 < e && p[1] == '>') { t->self_closing = 1; p++; break; }
       p++;
     }
-    if (p >= e) { t->type = TK_EOF; z->p = e; return; }   /* EOF in a tag: dropped */
+    if (p >= e) { t->type = TK_EOF; z->p = e; return; }
     if (*p == '>') { p++; break; }
     /* attribute name (a leading '=' belongs to the name) */
     const char *a0 = p;
+    int nul = 0;
     if (*p == '=') p++;
-    while (p < e && !is_space((unsigned char)*p) && *p != '/' && *p != '>' && *p != '=') p++;
-    int idx = t->nattrs;
-    add_attr(t, a0, (int)(p - a0));
-    int keep = t->nattrs > idx;
+    while (p < e && !is_space((unsigned char)*p) && *p != '/' && *p != '>' && *p != '=') { if (!*p) nul = 1; p++; }
+    int idx = add_attr(t, a0, (int)(p - a0), nul);
     while (p < e && is_space((unsigned char)*p)) p++;
     wbuf v = {0};
     if (p < e && *p == '=') {
@@ -232,246 +280,453 @@ static void read_tag(tokenizer *z, int end) {
         char q = *p++;
         while (p < e && *p != q) {
           if (*p == '&') p = charref(p + 1, e, &v, 1);
-          else { const char *s = p; while (p < e && *p != q && *p != '&') p++; wbuf_put(&v, s, (int)(p - s)); }
+          else { const char *s = p; while (p < e && *p != q && *p != '&') p++; put_fix(&v, s, p); }
         }
         if (p < e) p++;
       } else {
         while (p < e && !is_space((unsigned char)*p) && *p != '>') {
           if (*p == '&') p = charref(p + 1, e, &v, 1);
-          else wbuf_putc(&v, *p++);
+          else { const char *s = p; while (p < e && !is_space((unsigned char)*p) && *p != '>' && *p != '&') p++; put_fix(&v, s, p); }
         }
       }
     }
-    if (keep) t->attrs[idx].value = wbuf_take(&v); else wbuf_free(&v);
+    if (idx >= 0) t->attrs[idx].value = wbuf_take(&v); else wbuf_free(&v);
   }
-  /* drop duplicates marked with -1 */
-  int k = 0;
-  for (int i = 0; i < t->nattrs; i++) {
-    if (t->attrs[i].name < 0) { free(t->attrs[i].value); continue; }
-    if (!t->attrs[i].value) t->attrs[i].value = calloc(1, 1);
-    t->attrs[k++] = t->attrs[i];
-  }
-  t->nattrs = k;
-  if (end) { for (int i = 0; i < t->nattrs; i++) free(t->attrs[i].value); t->nattrs = 0; }
+  if (end) { for (int i = 0; i < t->nattrs; i++) free(t->attrs[i].value); t->nattrs = 0; t->self_closing = 0; }
   z->p = p;
 }
 
+/* A comment, from just after "<!--": the comment states. */
 static void read_comment(tokenizer *z, const char *p) {
   token *t = &z->t;
   const char *e = z->e;
+  wbuf *o = &t->text;
   t->type = TK_COMMENT;
-  /* "<!-->" and "<!--->" are empty comments */
+  enum { TEXT, DASH, END, BANG } st = TEXT;
+  /* the start: "<!-->" and "<!--->" are empty comments */
   if (p < e && *p == '>') { z->p = p + 1; return; }
-  if (p + 1 < e && p[0] == '-' && p[1] == '>') { z->p = p + 2; return; }
-  const char *s = p;
-  while (p < e) {
-    if (p + 2 < e + 0 && p[0] == '-' && p + 1 < e && p[1] == '-') {
-      if (p + 2 < e && p[2] == '>') { wbuf_put(&t->text, s, (int)(p - s)); z->p = p + 3; return; }
-      if (p + 3 < e && p[2] == '!' && p[3] == '>') { wbuf_put(&t->text, s, (int)(p - s)); z->p = p + 4; return; }
-    }
+  if (p < e && *p == '-') {
     p++;
+    if (p < e && *p == '>') { z->p = p + 1; return; }
+    if (p < e && *p == '-') { p++; st = END; }
+    else if (p < e) wbuf_putc(o, '-');
+  }
+  while (p < e) {
+    switch (st) {
+    case TEXT: {
+      const char *s = p;
+      while (p < e && *p != '-') p++;
+      put_fix(o, s, p);
+      if (p < e) { p++; st = DASH; }
+      break;
+    }
+    case DASH:   /* one '-' seen */
+      if (*p == '-') { p++; st = END; } else { wbuf_putc(o, '-'); st = TEXT; }
+      break;
+    case END:    /* "--" seen */
+      if (*p == '>') { z->p = p + 1; return; }
+      if (*p == '!') { p++; st = BANG; }
+      else if (*p == '-') { wbuf_putc(o, '-'); p++; }
+      else { wbuf_puts(o, "--"); st = TEXT; }
+      break;
+    case BANG:   /* "--!" seen */
+      if (*p == '>') { z->p = p + 1; return; }
+      if (*p == '-') { wbuf_puts(o, "--!"); p++; st = DASH; }
+      else { wbuf_puts(o, "--!"); st = TEXT; }
+      break;
+    }
   }
   /* end of input inside a comment: dashes that may have started "-->" are not data */
-  const char *f = e;
-  if (f - s >= 2 && f[-1] == '-' && f[-2] == '-') f -= 2;
-  else if (f - s >= 1 && f[-1] == '-') f -= 1;
-  wbuf_put(&t->text, s, (int)(f - s));
   z->p = e;
 }
-
-static char *quoted_id(const char **pp, const char *e) {
-  const char *p = *pp;
-  while (p < e && is_space((unsigned char)*p)) p++;
-  if (p >= e || (*p != '"' && *p != '\'')) { *pp = p; return NULL; }
-  char q = *p++;
-  const char *s = p;
-  while (p < e && *p != q && *p != '>') p++;
-  char *r = wstrndup(s, (int)(p - s));
-  if (p < e && *p == q) p++;
-  *pp = p;
-  return r;
+/* A bogus comment: everything from s to the next '>'. */
+static void read_bogus(tokenizer *z, const char *s) {
+  token *t = &z->t;
+  const char *q = s, *e = z->e;
+  while (q < e && *q != '>') q++;
+  t->type = TK_COMMENT;
+  put_fix(&t->text, s, q);
+  z->p = q < e ? q + 1 : e;
 }
+
+/* A doctype, from just after "<!DOCTYPE": the DOCTYPE states. */
 static void read_doctype(tokenizer *z, const char *p) {
   token *t = &z->t;
   const char *e = z->e;
   t->type = TK_DOCTYPE;
+  z->p = e;                          /* every early return below is the end of input */
   while (p < e && is_space((unsigned char)*p)) p++;
+  if (p >= e || *p == '>') { t->force_quirks = 1; if (p < e) z->p = p + 1; return; }
   const char *s = p;
   while (p < e && !is_space((unsigned char)*p) && *p != '>') p++;
-  t->namelen = (int)(p - s);
-  t->name = malloc((size_t)t->namelen + 1);
-  for (int i = 0; i < t->namelen; i++) { int c = (unsigned char)s[i]; t->name[i] = (char)(c >= 'A' && c <= 'Z' ? c + 32 : c); }
-  t->name[t->namelen] = 0;
-  if (!t->namelen) t->force_quirks = 1;
+  t->name = lower_name(s, (int)(p - s), &t->namelen);
   while (p < e && is_space((unsigned char)*p)) p++;
-  if (p + 6 <= e && wstrnieq(p, "public", 6)) {
-    p += 6;
-    t->public_id = quoted_id(&p, e);
-    t->has_public = t->public_id != NULL;
-    if (!t->public_id) t->force_quirks = 1;
-    char *sid = t->public_id ? quoted_id(&p, e) : NULL;
-    if (sid) { t->has_system = 1; t->system_id = sid; }
-  } else if (p + 6 <= e && wstrnieq(p, "system", 6)) {
-    p += 6;
-    t->system_id = quoted_id(&p, e);
-    t->has_system = t->system_id != NULL;
-    if (!t->system_id) t->force_quirks = 1;
-  } else if (p < e && *p != '>') t->force_quirks = 1;
+  if (p >= e) { t->force_quirks = 1; return; }
+  if (*p == '>') { z->p = p + 1; return; }
+  int kw = e - p >= 6 && wstrnieq(p, "public", 6) ? 1 : e - p >= 6 && wstrnieq(p, "system", 6) ? 2 : 0;
+  if (!kw) { t->force_quirks = 1; goto bogus; }
+  p += 6;
+  for (int which = kw; which <= 2; which++) {
+    /* after the keyword, or between the two identifiers */
+    while (p < e && is_space((unsigned char)*p)) p++;
+    if (p >= e) { t->force_quirks = 1; return; }
+    if (*p == '>') { if (which == kw) t->force_quirks = 1; z->p = p + 1; return; }
+    if (*p != '"' && *p != '\'') { t->force_quirks = 1; goto bogus; }
+    char q = *p++;
+    s = p;
+    while (p < e && *p != q && *p != '>') p++;
+    wbuf b = {0};
+    put_fix(&b, s, p);
+    if (which == 1) { t->public_id = wbuf_take(&b); t->has_public = 1; }
+    else { t->system_id = wbuf_take(&b); t->has_system = 1; }
+    if (p >= e) { t->force_quirks = 1; return; }
+    if (*p == '>') { t->force_quirks = 1; z->p = p + 1; return; }
+    p++;
+  }
+  while (p < e && is_space((unsigned char)*p)) p++;
+  if (p >= e) { t->force_quirks = 1; return; }
+  if (*p == '>') { z->p = p + 1; return; }
+bogus:
   while (p < e && *p != '>') p++;
-  if (p >= e) t->force_quirks = 1; else p++;
-  z->p = p;
+  z->p = p < e ? p + 1 : e;
+}
+
+/* A processing instruction, from just after "<?". The target is letters,
+ * digits, '-' and '_' and starts with a letter or '_'; "xml" and
+ * "xml-stylesheet" are not allowed. Anything else is a bogus comment that
+ * starts with the '?'. One cut off by the end of input is dropped. */
+static void read_pi(tokenizer *z, const char *p) {
+  token *t = &z->t;
+  const char *e = z->e, *s = p;
+  if (p >= e) { t->type = TK_EOF; z->p = e; return; }
+  if (is_alpha((unsigned char)*p) || *p == '_') {
+    while (p < e && (is_alnum((unsigned char)*p) || *p == '-' || *p == '_')) p++;
+    if (p >= e) { t->type = TK_EOF; z->p = e; return; }
+    int n = (int)(p - s);
+    if ((is_space((unsigned char)*p) || *p == '?' || *p == '>') &&
+        !(n == 3 && wstrnieq(s, "xml", 3)) && !(n == 14 && wstrnieq(s, "xml-stylesheet", 14))) {
+      t->name = wstrndup(s, n); t->namelen = n;
+      while (p < e && is_space((unsigned char)*p)) p++;
+      const char *d = p;
+      for (;; p++) {
+        while (p < e && *p != '>' && *p != '?') p++;
+        if (p >= e) { t->type = TK_EOF; z->p = e; return; }
+        if (*p == '>' || (p + 1 < e && p[1] == '>')) break;   /* a '?' right before the '>' is not data */
+      }
+      t->type = TK_PI;
+      put_fix(&t->text, d, p);
+      z->p = p + (*p == '>' ? 1 : 2);
+      return;
+    }
+  }
+  read_bogus(z, s - 1);
+}
+
+/* p is at '<': is this the end tag that ends RCDATA, RAWTEXT or script data? */
+static int raw_end(const tokenizer *z, const char *p) {
+  int nl = z->last_len;
+  if (!z->last_name || z->e - p <= 2 + nl || p[1] != '/' || !wstrnieq(p + 2, z->last_name, nl)) return 0;
+  int c = (unsigned char)p[2 + nl];
+  return is_space(c) || c == '/' || c == '>';
+}
+/* p is at the first letter after '<' or "</" inside escaped script data: is
+ * it "script" followed by a space, '/' or '>'? *next is where to go on. */
+static int script_word(const char *p, const char *e, const char **next) {
+  const char *q = p;
+  while (q < e && is_alpha((unsigned char)*q)) q++;
+  if (q < e && (is_space((unsigned char)*q) || *q == '/' || *q == '>')) {
+    *next = q + 1;
+    return q - p == 6 && wstrnieq(p, "script", 6);
+  }
+  *next = q;
+  return 0;
+}
+/* RCDATA, RAWTEXT and script data: text up to the matching end tag. */
+static void read_raw(tokenizer *z) {
+  token *t = &z->t;
+  const char *p = z->p, *e = z->e, *s = p;
+  int rc = z->state == TS_RCDATA, script = z->state == TS_SCRIPT;
+  int esc = 0;   /* script data: 1 escaped ("<!--" seen), 2 double escaped ("<script" inside that) */
+  for (;;) {
+    while (p < e && *p != '<' && !(rc && *p == '&') && !(esc && *p == '-')) p++;
+    if (p >= e) break;
+    if (*p == '-') {   /* only when escaped: "-->" leaves the escape */
+      while (p < e && *p == '-') p++;
+      if (p < e && *p == '>' && p[-2] == '-') { esc = 0; p++; }
+      continue;
+    }
+    if (*p == '&') {
+      put_fix(&t->text, s, p);
+      p = charref(p + 1, e, &t->text, 0);
+      s = p;
+      continue;
+    }
+    if (esc != 2 && raw_end(z, p)) break;
+    if (!script) { p++; continue; }
+    if (!esc) {
+      if (e - p >= 4 && p[1] == '!' && p[2] == '-' && p[3] == '-') {
+        p += 4;
+        while (p < e && *p == '-') p++;
+        if (p < e && *p == '>') p++; else esc = 1;
+      } else p++;
+    } else if (esc == 1) {
+      if (p + 1 < e && is_alpha((unsigned char)p[1])) { if (script_word(p + 1, e, &p)) esc = 2; }
+      else p++;
+    } else {
+      if (p + 1 < e && p[1] == '/') { if (script_word(p + 2, e, &p)) esc = 1; }
+      else p++;
+    }
+  }
+  put_fix(&t->text, s, p);
+  if (t->text.len) { t->type = TK_TEXT; z->p = p; return; }
+  if (p >= e) { t->type = TK_EOF; z->p = e; return; }
+  z->state = TS_DATA;
+  z->p = p + 2;
+  read_tag(z, 1);
 }
 
 /* The next token. Text comes in runs. */
+/* XML coercion (the standard's "coercing an HTML DOM into an infoset", the html5lib
+ * tests' xmlViolation): a character XML does not allow becomes U+FFFD, U+000C becomes a
+ * space, and in a comment "--" becomes "- -" and a final "-" gets a space after it.
+ * U+0000 is left alone: the tree builder deals with it by state. Returns a new string
+ * (len in *out_len), or NULL when nothing changes. */
+static char *xml_coerce(const char *s, int n, int comment, int *out_len) {
+  int change = 0;
+  for (int i = 0; i < n && !change; i++) {
+    unsigned char c = (unsigned char)s[i];
+    if ((c < 0x20 && c != 0 && c != '\t' && c != '\n' && c != '\r') || (comment && c == '-' && (i + 1 == n || s[i + 1] == '-'))) change = 1;
+    else if (c == 0xEF && i + 2 < n && (unsigned char)s[i + 1] == 0xBF && ((unsigned char)s[i + 2] == 0xBE || (unsigned char)s[i + 2] == 0xBF)) change = 1;
+  }
+  if (!change) return NULL;
+  wbuf o = {0};
+  for (int i = 0; i < n; i++) {
+    unsigned char c = (unsigned char)s[i];
+    if (c == '\f') wbuf_putc(&o, ' ');
+    else if (c < 0x20 && c != 0 && c != '\t' && c != '\n' && c != '\r') wbuf_utf8(&o, 0xFFFD);
+    else if (c == 0xEF && i + 2 < n && (unsigned char)s[i + 1] == 0xBF && ((unsigned char)s[i + 2] == 0xBE || (unsigned char)s[i + 2] == 0xBF)) { wbuf_utf8(&o, 0xFFFD); i += 2; }
+    else if (comment && c == '-' && (i + 1 == n || s[i + 1] == '-')) wbuf_puts(&o, "- ");
+    else wbuf_putc(&o, (char)c);
+  }
+  *out_len = o.len;
+  return wbuf_take(&o);
+}
+static void next_token_raw(tokenizer *z);
 static void next_token(tokenizer *z) {
+  next_token_raw(z);
+  if (!z->xml) return;
+  token *t = &z->t;
+  int n;
+  if (t->type == TK_TEXT || t->type == TK_COMMENT) {
+    char *r = xml_coerce(t->text.p ? t->text.p : "", t->text.len, t->type == TK_COMMENT, &n);
+    if (r) { t->text.len = 0; wbuf_put(&t->text, r, n); free(r); }
+  } else if (t->type == TK_START) {
+    for (int i = 0; i < t->nattrs; i++) if (t->attrs[i].value) {
+      char *r = xml_coerce(t->attrs[i].value, (int)strlen(t->attrs[i].value), 0, &n);
+      if (r) { free(t->attrs[i].value); t->attrs[i].value = r; }
+    }
+  }
+}
+static void next_token_raw(tokenizer *z) {
   token *t = &z->t;
   tok_reset(t);
   const char *p = z->p, *e = z->e;
   if (p >= e) { t->type = TK_EOF; return; }
-  if (z->state == TS_PLAINTEXT) { t->type = TK_TEXT; wbuf_put(&t->text, p, (int)(e - p)); z->p = e; return; }
-  if (z->state != TS_DATA) {
-    /* RCDATA, RAWTEXT and script data end at "</name" + space, '/' or '>' */
-    const char *name = web_atom_str(z->last_start);
-    int nl = (int)strlen(name);
-    const char *s = p;
-    int esc = 0;   /* script data: 1 escaped ("<!--" seen), 2 double escaped ("<script" inside that) */
-    for (;;) {
-      while (p < e && *p != '<' && !(*p == '&' && z->state == TS_RCDATA) && !(esc && *p == '-')) p++;
-      if (p >= e) break;
-      if (*p == '-') {   /* only when escaped: "-->" leaves the escape */
-        if (p + 2 < e && p[1] == '-' && p[2] == '>') { esc = 0; p += 3; } else p++;
-        continue;
-      }
-      if (z->state == TS_SCRIPT && *p == '<') {
-        if (!esc && p + 3 < e && p[1] == '!' && p[2] == '-' && p[3] == '-') { esc = 1; p += 4; while (p < e && *p == '-') { if (p + 1 < e && p[1] == '>') break; p++; } continue; }
-        if (esc == 1 && p + 7 < e && wstrnieq(p + 1, "script", 6) && (is_space((unsigned char)p[7]) || p[7] == '/' || p[7] == '>')) { esc = 2; p += 7; continue; }
-        if (esc == 2 && p + 8 < e && p[1] == '/' && wstrnieq(p + 2, "script", 6) && (is_space((unsigned char)p[8]) || p[8] == '/' || p[8] == '>')) { esc = 1; p += 8; continue; }
-        if (esc == 2) { p++; continue; }
-      }
-      if (*p == '&') {
-        wbuf_put(&t->text, s, (int)(p - s));
-        p = charref(p + 1, e, &t->text, 0);
-        s = p;
-        continue;
-      }
-      if (p + 2 + nl < e && p[1] == '/' && wstrnieq(p + 2, name, nl) &&
-          (is_space((unsigned char)p[2 + nl]) || p[2 + nl] == '/' || p[2 + nl] == '>')) break;
-      p++;
+  if (z->state == TS_PLAINTEXT) { t->type = TK_TEXT; put_fix(&t->text, p, e); z->p = e; return; }
+  if (z->state != TS_DATA) { read_raw(z); return; }
+  /* the bytes that end a run of plain text: U+0000, '&' and '<' */
+  static const unsigned char stop[256] = { [0] = 1, ['&'] = 1, ['<'] = 1 };
+  const char *s = p;
+  for (;;) {
+    while (p < e && !stop[(unsigned char)*p]) p++;
+    if (p >= e) break;
+    if (*p == '&') {
+      wbuf_put(&t->text, s, (int)(p - s));
+      p = charref(p + 1, e, &t->text, 0);
+      s = p;
+      continue;
     }
-    wbuf_put(&t->text, s, (int)(p - s));
-    if (t->text.len) { t->type = TK_TEXT; z->p = p; return; }
-    if (p >= e) { t->type = TK_EOF; z->p = e; return; }
-    z->state = TS_DATA;
-    z->p = p + 2;
-    read_tag(z, 1);
-    return;
-  }
-  if (*p != '<') {
-    t->type = TK_TEXT;
-    const char *s = p;
-    while (p < e && *p != '<') {
-      if (*p == '&') {
-        wbuf_put(&t->text, s, (int)(p - s));
-        p = charref(p + 1, e, &t->text, 0);
-        s = p;
-      } else p++;
+    if (!*p) { t->has_nul = 1; p++; continue; }
+    /* '<': markup only before a letter, '/', '!' or '?' */
+    int c = p + 1 < e ? (unsigned char)p[1] : 0;
+    if (c == '/') {
+      if (p + 2 >= e) { p = e; break; }                       /* "</" at the end is text */
+      if (p[2] == '>') { wbuf_put(&t->text, s, (int)(p - s)); p += 3; s = p; continue; }   /* "</>" is dropped */
+      break;
     }
-    wbuf_put(&t->text, s, (int)(p - s));
-    z->p = p;
-    return;
+    if (c == '!' && z->foreign && e - p >= 9 && !memcmp(p + 2, "[CDATA[", 7)) {   /* a CDATA section: text up to "]]>" */
+      wbuf_put(&t->text, s, (int)(p - s));
+      s = p + 9;
+      for (p = s; p < e && !(*p == ']' && e - p >= 3 && p[1] == ']' && p[2] == '>'); p++) if (!*p) t->has_nul = 1;
+      wbuf_put(&t->text, s, (int)(p - s));
+      if (p < e) p += 3;
+      s = p;
+      continue;
+    }
+    if (is_alpha(c) || c == '!' || c == '?') break;
+    p++;
   }
-  /* '<' */
+  if (p > s) wbuf_put(&t->text, s, (int)(p - s));
+  if (t->text.len) { t->type = TK_TEXT; z->p = p; return; }
+  if (p >= e) { t->type = TK_EOF; z->p = e; return; }
   const char *q = p + 1;
-  if (q < e && is_alpha((unsigned char)*q)) { z->p = q; read_tag(z, 0); return; }
-  if (q < e && *q == '/') {
+  if (is_alpha((unsigned char)*q)) { z->p = q; read_tag(z, 0); return; }
+  if (*q == '/') {
     q++;
-    if (q < e && is_alpha((unsigned char)*q)) { z->p = q; read_tag(z, 1); return; }
-    if (q >= e) { t->type = TK_TEXT; wbuf_puts(&t->text, "</"); z->p = e; return; }
-    if (q < e && *q == '>') { z->p = q + 1; next_token(z); return; }   /* "</>" is ignored */
-    /* bogus comment up to '>' */
-    const char *s = q;
-    while (q < e && *q != '>') q++;
-    t->type = TK_COMMENT; wbuf_put(&t->text, s, (int)(q - s));
-    z->p = q < e ? q + 1 : e;
+    if (is_alpha((unsigned char)*q)) { z->p = q; read_tag(z, 1); return; }
+    read_bogus(z, q);
     return;
   }
-  if (q < e && *q == '!') {
-    q++;
-    if (q + 1 < e && q[0] == '-' && q[1] == '-') { read_comment(z, q + 2); return; }
-    if (q + 7 <= e && wstrnieq(q, "doctype", 7)) { read_doctype(z, q + 7); return; }
-    if (q + 7 <= e && !memcmp(q, "[CDATA[", 7)) {
-      if (z->foreign) {   /* real CDATA: text up to "]]>" */
-        const char *s = q + 7, *f = s;
-        while (f + 2 < e && !(f[0] == ']' && f[1] == ']' && f[2] == '>')) f++;
-        if (f + 2 >= e) f = e;
-        t->type = TK_TEXT; wbuf_put(&t->text, s, (int)(f - s));
-        z->p = f < e ? f + 3 : e;
-        if (!t->text.len) { next_token(z); }
-        return;
-      }
-      /* outside foreign content: a bogus comment up to '>' */
-    }
-    const char *s = q;
-    while (q < e && *q != '>') q++;
-    t->type = TK_COMMENT; wbuf_put(&t->text, s, (int)(q - s));
-    z->p = q < e ? q + 1 : e;
-    return;
-  }
-  if (q < e && *q == '?') {
-    const char *s = q;
-    while (q < e && *q != '>') q++;
-    t->type = TK_COMMENT; wbuf_put(&t->text, s, (int)(q - s));
-    z->p = q < e ? q + 1 : e;
-    return;
-  }
-  t->type = TK_TEXT; wbuf_putc(&t->text, '<');
-  z->p = p + 1;
+  if (*q == '?') { read_pi(z, q + 1); return; }
+  q++;   /* after "<!" */
+  if (e - q >= 2 && q[0] == '-' && q[1] == '-') { read_comment(z, q + 2); return; }
+  if (e - q >= 7 && wstrnieq(q, "doctype", 7)) { read_doctype(z, q + 7); return; }
+  read_bogus(z, q);
 }
 
 /* ------------------------------------------------------------- tree builder */
 enum { IM_INITIAL, IM_BEFORE_HTML, IM_BEFORE_HEAD, IM_IN_HEAD, IM_AFTER_HEAD, IM_IN_BODY, IM_TEXT,
        IM_IN_TABLE, IM_IN_TABLE_TEXT, IM_IN_CAPTION, IM_IN_COLGROUP, IM_IN_TBODY, IM_IN_ROW, IM_IN_CELL,
-       IM_IN_SELECT, IM_IN_SELECT_IN_TABLE, IM_AFTER_BODY, IM_IN_FRAMESET, IM_AFTER_FRAMESET,
-       IM_AFTER_AFTER_BODY, IM_AFTER_AFTER_FRAMESET };
+       IM_IN_TEMPLATE, IM_AFTER_BODY, IM_IN_FRAMESET, IM_AFTER_FRAMESET,
+       IM_AFTER_AFTER_BODY, IM_AFTER_AFTER_FRAMESET, IM_IN_HEAD_NOSCRIPT };
 
 #define MARKER ((wnode *)1)
+enum { SC_DEFAULT, SC_LIST, SC_BUTTON, SC_TABLE,   /* the four kinds of scope */
+       SB_SPECIAL,                                 /* a special element */
+       SB_ITEM,                                    /* a special element other than address, div and p */
+       SB_HTML,                                    /* an element in the HTML namespace */
+       SB_COUNT };
+typedef struct { int *v, n, c; } ivec;             /* a growing list of ints */
 typedef struct {
   wdoc *doc;
   tokenizer z;
   int mode, orig_mode;
   wnode **stack; int ns, cs;
   wnode **orphans; int norphans, corphans; /* subtrees taken out of the tree (<frameset> drops the body), freed at the end */
-  int open[A__COUNT];                     /* open HTML elements per tag: "in scope" for a tag with none open is a quick no */
+  /* An index of the stack, so that no question about it needs a walk (see index_add) */
+  unsigned char *kbits; int *keys;        /* per stack entry: the kinds of boundary it is (bits); its name key (~key: SVG or MathML) */
+  ivec bars[SB_COUNT];                    /* per kind of boundary: the stack indices of those entries, lowest first */
+  ivec *names, *fnames; int nnames;       /* per name atom: the stack indices of open HTML elements, of SVG and MathML ones */
   wnode **afe; int nafe, cafe;            /* active formatting elements (MARKER = a scope marker) */
+  unsigned *afe_key; int nmark;           /* per entry: its class (see afe_push); the number of markers in the list */
+  int mark1;                              /* the index of the first entry after the last marker (0: no marker) */
+  unsigned *ck; int *cc, ccap, cused;     /* a hash table: class -> how many entries have it */
+  wnode **lk; int *lc, lcap, lused;       /* a hash table: element -> 1 while it is in the list (see afe_has) */
+  size_t node_limit;                      /* dom_live may not pass this (see PARSE_MAX_NODES) */
   wnode *head, *form;
   int frameset_ok, foster, stopped;
   wbuf table_text; int table_text_nonspace;
   wnode *context;                         /* fragment parsing */
   int ignore_lf;                          /* a newline right after <pre>, <listing>, <textarea> is dropped */
+  int *tmodes; int ntm, ctm;              /* the stack of template insertion modes */
+  /* <selectedcontent> (see option_popped). Nothing below is touched until one is inserted. */
+  int a_selc;                             /* the atom of "selectedcontent" */
+  int selc_seen, selc_scans;
+  wnode *sc_select, *sc_node, *sc_first, *sc_last;   /* a select, its first <selectedcontent>, its first option that can be chosen, its last option with "selected" */
 } parser;
 
 static wnode *cur(parser *P) { return P->ns ? P->stack[P->ns - 1] : NULL; }
 static int cur_is(parser *P, int tag) { wnode *c = cur(P); return c && c->ns == NS_HTML && c->tag == tag; }
-/* Every change to the stack goes through these, which keep P->open right.
- * Without the counts, each block start tag walked the whole stack looking
- * for an open <p>, so deep nesting parsed in quadratic time. */
-static void count_open(parser *P, wnode *n, int d) {
-  if (d > 0) n->state |= ST_OPEN; else n->state &= (unsigned char)~ST_OPEN;
-  if (n->type == N_ELEM && n->ns == NS_HTML && n->tag >= 0 && n->tag < A__COUNT) P->open[n->tag] += d;
+/* The stack of open elements is asked the same questions all the time: is a
+ * <p> in button scope, where is the nearest <table>, would this end tag
+ * reach its element before a special one. Walking the stack for each answer
+ * made deep pages quadratic ("<p><object>" and 100,000 nested <div> took 98
+ * s). So the parser keeps lists of stack indices, lowest first: one per kind
+ * of boundary (the entries that are such a boundary) and one per element name
+ * (the open elements with that name). Each question then reads the end of a
+ * list or two, and a push or a pop adds or drops the last item of a few.
+ *
+ * A change in the middle of the stack (an element taken out) rebuilds the
+ * lists from that point up. The adoption agency moves entries only among a
+ * few neighbours, and for that case index_range rewrites just their items. */
+static void iv_grow(ivec *a) { a->c = a->c ? a->c * 2 : 8; a->v = realloc(a->v, sizeof *a->v * (size_t)a->c); if (!a->v) abort(); }
+static inline void iv_push(ivec *a, int x) {
+  if (a->n == a->c) iv_grow(a);
+  a->v[a->n++] = x;
+}
+static int iv_top(const ivec *a) { return a->n ? a->v[a->n - 1] : -1; }
+static int iv_lower(const ivec *a, int x) {   /* the first item >= x */
+  int lo = 0, hi = a->n;
+  while (lo < hi) { int m = (lo + hi) / 2; if (a->v[m] < x) lo = m + 1; else hi = m; }
+  return lo;
+}
+static unsigned stop_bits(const wnode *n);
+static unsigned html_bits(int tag);
+static ivec *key_list(parser *P, int key) { return key >= 0 ? &P->names[key] : &P->fnames[~key]; }
+/* Entry i joins the lists; it must be above every entry already in them. */
+static void index_add(parser *P, int i) {
+  const wnode *n = P->stack[i];
+  unsigned bits = n->ns == NS_HTML ? html_bits(n->tag) : stop_bits(n);
+  int key = n->tag;
+  if (n->ns != NS_HTML) { const char *s = web_atom_str(n->tag); key = atom_lower(s, (int)strlen(s)); }   /* end tags come lowercased */
+  if (key >= P->nnames) {
+    int c = P->nnames ? P->nnames : 512;
+    while (c <= key) c *= 2;
+    P->names = realloc(P->names, sizeof *P->names * (size_t)c);
+    P->fnames = realloc(P->fnames, sizeof *P->fnames * (size_t)c);
+    if (!P->names || !P->fnames) abort();
+    memset(P->names + P->nnames, 0, sizeof *P->names * (size_t)(c - P->nnames));
+    memset(P->fnames + P->nnames, 0, sizeof *P->fnames * (size_t)(c - P->nnames));
+    P->nnames = c;
+  }
+  P->kbits[i] = (unsigned char)bits;
+  P->keys[i] = n->ns == NS_HTML ? key : ~key;
+  for (; bits; bits &= bits - 1) iv_push(&P->bars[__builtin_ctz(bits)], i);
+  iv_push(key_list(P, P->keys[i]), i);
+}
+/* Entry i leaves the lists; it must be the highest entry in them. */
+static void index_drop(parser *P, int i) {
+  for (unsigned bits = P->kbits[i]; bits; bits &= bits - 1) P->bars[__builtin_ctz(bits)].n--;
+  key_list(P, P->keys[i])->n--;
+}
+/* Entries lo..hi changed places among themselves, nothing above hi moved, and
+ * each name and kind of boundary is there as often as before. So every list
+ * keeps its length; its items within lo..hi are written again, in order. */
+static void index_range(parser *P, int lo, int hi) {
+  for (int k = 0; k < SB_COUNT; k++) {
+    ivec *a = &P->bars[k];
+    int s = iv_lower(a, lo);
+    for (int j = lo; j <= hi; j++) if (P->kbits[j] >> k & 1) a->v[s++] = j;
+  }
+  for (int j = lo; j <= hi; j++) {
+    int key = P->keys[j], seen = 0;
+    for (int q = lo; q < j && !seen; q++) seen = P->keys[q] == key;
+    if (seen) continue;   /* written with the first entry of that name */
+    ivec *a = key_list(P, key);
+    int s = iv_lower(a, lo);
+    for (int q = j; q <= hi; q++) if (P->keys[q] == key) a->v[s++] = q;
+  }
+}
+static void grow_stack(parser *P) {
+  if (P->ns < P->cs) return;
+  P->cs = P->cs ? P->cs * 2 : 64;
+  P->stack = realloc(P->stack, sizeof *P->stack * (size_t)P->cs);
+  P->kbits = realloc(P->kbits, sizeof *P->kbits * (size_t)P->cs);
+  P->keys = realloc(P->keys, sizeof *P->keys * (size_t)P->cs);
+  if (!P->stack || !P->kbits || !P->keys) abort();
 }
 static void push(parser *P, wnode *n) {
-  if (P->ns == P->cs) { P->cs = P->cs ? P->cs * 2 : 64; P->stack = realloc(P->stack, sizeof *P->stack * (size_t)P->cs); }
-  P->stack[P->ns++] = n;
-  count_open(P, n, 1);
+  grow_stack(P);
+  P->stack[P->ns] = n;
+  n->state |= ST_OPEN;
+  index_add(P, P->ns);
+  P->ns++;
 }
-static wnode *pop(parser *P) {
+static int html_is(const wnode *n, int tag) { return n && n->type == N_ELEM && n->ns == NS_HTML && n->tag == tag; }
+static void option_popped(parser *P, wnode *o);
+static inline wnode *pop(parser *P) {
   if (!P->ns) return NULL;
   wnode *n = P->stack[--P->ns];
-  count_open(P, n, -1);
+  n->state &= (unsigned char)~ST_OPEN;
+  index_drop(P, P->ns);
+  if (P->selc_seen && html_is(n, A_option)) option_popped(P, n);
   return n;
 }
-static int none_open(const parser *P, int tag) { return tag >= 0 && tag < A__COUNT && !P->open[tag]; }
-static int html_is(const wnode *n, int tag) { return n && n->type == N_ELEM && n->ns == NS_HTML && n->tag == tag; }
+/* The highest stack index of an open HTML element with this name, or -1. */
+static int open_index(parser *P, int tag) {
+  return tag >= 0 && tag < P->nnames ? iv_top(&P->names[tag]) : -1;
+}
+static int none_open(parser *P, int tag) { return open_index(P, tag) < 0; }
 
 static int is_special(const wnode *n) {
   if (n->ns == NS_SVG) return n->tag == A_foreignObject || n->tag == A_desc || n->tag == A_title;
@@ -492,54 +747,79 @@ static int is_special(const wnode *n) {
   }
   return 0;
 }
-static int is_heading(int t) { return t == A_h1 || t == A_h2 || t == A_h3 || t == A_h4 || t == A_h5 || t == A_h6; }
+static int is_heading(int t) { return t >= A_h1 && t <= A_h6; }
+typedef char headings_are_consecutive[A_h6 - A_h1 == 5 ? 1 : -1];
 
-/* "has an element in scope" and its variants */
-enum { SC_DEFAULT, SC_LIST, SC_BUTTON, SC_TABLE, SC_SELECT };
-static int scope_stop(const wnode *n, int kind) {
-  if (kind == SC_SELECT) return !(html_is(n, A_optgroup) || html_is(n, A_option));
+/* The boundaries n is, as bits (1 << kind). */
+static unsigned stop_bits(const wnode *n) {
+  const unsigned scopes = 1u << SC_DEFAULT | 1u << SC_LIST | 1u << SC_BUTTON;
+  unsigned b = 0;
   if (n->ns == NS_HTML) {
+    b |= 1u << SB_HTML;
     switch (n->tag) {
-    case A_html: case A_table: case A_template_: return 1;
-    case A_applet: case A_caption: case A_td: case A_th: case A_marquee: case A_object: return kind != SC_TABLE;
-    case A_ol: case A_ul: return kind == SC_LIST;
-    case A_button: return kind == SC_BUTTON;
+    case A_html: case A_table: case A_template_: b |= scopes | 1u << SC_TABLE; break;
+    case A_applet: case A_caption: case A_td: case A_th: case A_marquee: case A_object: case A_select: b |= scopes; break;
+    case A_ol: case A_ul: b |= 1u << SC_LIST; break;
+    case A_button: b |= 1u << SC_BUTTON; break;
     }
-    return 0;
   }
-  if (kind == SC_TABLE) return 0;
-  if (n->ns == NS_MATHML) return n->tag == A_mi || n->tag == A_mo || n->tag == A_mn || n->tag == A_ms || n->tag == A_mtext || n->tag == A_annotation_xml;
-  return n->tag == A_foreignObject || n->tag == A_desc || n->tag == A_title;
+  if (is_special(n)) {
+    if (n->ns != NS_HTML) b |= scopes;   /* the SVG and MathML ones are the same elements that bound a scope */
+    b |= 1u << SB_SPECIAL;
+    if (n->ns != NS_HTML || (n->tag != A_address && n->tag != A_div && n->tag != A_p)) b |= 1u << SB_ITEM;
+  }
+  return b;
 }
-static int in_scope(parser *P, int tag, int kind) {
-  if (none_open(P, tag)) return 0;
-  for (int i = P->ns - 1; i >= 0; i--) {
-    wnode *n = P->stack[i];
-    if (html_is(n, tag)) return 1;
-    if (scope_stop(n, kind)) return 0;
+/* stop_bits for an HTML element with a built-in name, worked out once:
+ * every push asks, and deep pages push hundreds of thousands of times. */
+static unsigned html_bits(int tag) {
+  static unsigned char bits[A__COUNT];
+  static int ready;
+  if (!ready) {
+    wnode x = {0};
+    x.type = N_ELEM; x.ns = NS_HTML;
+    for (int t = 0; t < A__COUNT; t++) { x.tag = t; bits[t] = (unsigned char)stop_bits(&x); }
+    ready = 1;
   }
-  return 0;
+  return tag >= 0 && tag < A__COUNT ? bits[tag] : 1u << SB_HTML;
+}
+typedef char stop_bits_fit_a_byte[SB_COUNT <= 8 ? 1 : -1];
+/* The highest boundary of this kind on the stack (an index, or -1). */
+static int top_bar(parser *P, int kind) { return iv_top(&P->bars[kind]); }
+
+/* "has an element in scope" and its variants: the element is above every boundary, or is the boundary */
+static int in_scope(parser *P, int tag, int kind) {
+  int i = open_index(P, tag);
+  return i >= 0 && i >= top_bar(P, kind);
+}
+static int heading_index(parser *P) {
+  int best = -1;
+  for (int t = A_h1; t <= A_h6; t++) { int i = open_index(P, t); if (i > best) best = i; }
+  return best;
 }
 static int heading_in_scope(parser *P) {
-  for (int i = P->ns - 1; i >= 0; i--) {
-    wnode *n = P->stack[i];
-    if (n->ns == NS_HTML && is_heading(n->tag)) return 1;
-    if (scope_stop(n, SC_DEFAULT)) return 0;
-  }
-  return 0;
+  int i = heading_index(P);
+  return i >= 0 && i >= top_bar(P, SC_DEFAULT);
 }
 static int node_in_scope(parser *P, wnode *x) {
-  for (int i = P->ns - 1; i >= 0; i--) {
-    if (P->stack[i] == x) return 1;
-    if (scope_stop(P->stack[i], SC_DEFAULT)) return 0;
-  }
+  int b = top_bar(P, SC_DEFAULT);
+  for (int i = P->ns - 1; i >= 0 && i >= b; i--) if (P->stack[i] == x) return 1;
   return 0;
 }
 static int on_stack(parser *P, wnode *x) { (void)P; return (x->state & ST_OPEN) != 0; }   /* O(1): a formatting element can sit deep in the stack */
-static void remove_from_stack(parser *P, wnode *x) {
-  for (int i = 0; i < P->ns; i++) if (P->stack[i] == x) { memmove(P->stack + i, P->stack + i + 1, sizeof *P->stack * (size_t)(P->ns - i - 1)); P->ns--; count_open(P, x, -1); return; }
+/* Takes entry i out of the stack: the entries above it move down one, and
+ * their items in the index are made again. */
+static void remove_at(parser *P, int i) {
+  for (int j = P->ns - 1; j >= i; j--) index_drop(P, j);
+  P->stack[i]->state &= (unsigned char)~ST_OPEN;
+  memmove(P->stack + i, P->stack + i + 1, sizeof *P->stack * (size_t)(P->ns - i - 1));
+  P->ns--;
+  for (int j = i; j < P->ns; j++) index_add(P, j);
 }
-static int open_index(parser *P, int tag) { if (none_open(P, tag)) return -1; for (int i = P->ns - 1; i >= 0; i--) if (html_is(P->stack[i], tag)) return i; return -1; }
+static void remove_from_stack(parser *P, wnode *x) {
+  if (!on_stack(P, x)) return;
+  for (int i = P->ns - 1; i >= 0; i--) if (P->stack[i] == x) { remove_at(P, i); return; }
+}
 static void pop_until(parser *P, int tag) { int i = open_index(P, tag); if (i >= 0) while (P->ns > i) pop(P); }
 static void pop_until_heading(parser *P) { while (P->ns) { wnode *n = pop(P); if (n->ns == NS_HTML && is_heading(n->tag)) return; } }
 
@@ -568,10 +848,39 @@ static void implied_end_all(parser *P) {
 }
 static void close_p(parser *P) { implied_end(P, A_p); pop_until(P, A_p); }
 
-/* Where a node goes: normally the current node; with foster parenting on and
- * the current node a table part, before the table. */
-static void insertion_place(parser *P, wnode **parent, wnode **before) {
-  wnode *target = cur(P);
+/* Limits. The standard lets a parser have them ("implementation-specific
+ * limits on otherwise unconstrained inputs"), and browsers do.
+ *
+ * PARSE_DEPTH is Blink's: an element whose parent would be deeper than the
+ * 512th open element goes into that one instead, as a sibling of the ones
+ * before it. Gecko does the same (nodeFromStackWithBlinkCompat). The stack of
+ * open elements still grows; only the tree stays at most 513 deep. Text and
+ * comments go into the current node, as in Gecko.
+ *
+ * AFE_MAX bounds the list of active formatting elements after its last
+ * marker. Noah's Ark (the standard's own limit) keeps at most three equal
+ * entries, but entries that differ (<b id=1>, <b id=2>...) were not bounded,
+ * and every <p> made a copy of each one: "<p>" and 3,000 "<b id=N>x</p><p>"
+ * built 4.5 million elements. Chrome and Firefox copy them all too, but
+ * past the 512th open element their copies only pile up as siblings. Here a
+ * push past the limit drops the oldest entry after the marker, so one copy
+ * run makes at most AFE_MAX elements; up to that many entries the tree is
+ * theirs.
+ *
+ * PARSE_MAX_NODES bounds the nodes one parse may make. When the document
+ * reaches it, the parse ends there, as if the input ended: the page is cut,
+ * not the browser. */
+#define PARSE_DEPTH 512
+#define AFE_MAX 512
+#define PARSE_MAX_NODES ((size_t)1 << 20)
+static int over_budget(const parser *P) { return dom_live > P->node_limit; }
+/* stack[i] as a parent: past the PARSE_DEPTH'th open element, that one */
+static wnode *cap_node(parser *P, int i) { return i < 0 ? NULL : P->stack[i < PARSE_DEPTH - 1 ? i : PARSE_DEPTH - 1]; }
+/* Where a node goes: normally the target (the current node when NULL); with
+ * foster parenting on and the target a table part, before the table. When
+ * not fostered, an element goes into `capped` (see PARSE_DEPTH) if given. */
+static void insertion_place(parser *P, wnode *target, wnode *capped, wnode **parent, wnode **before) {
+  if (!target) target = cur(P);
   *before = NULL;
   if (P->foster && target && target->ns == NS_HTML &&
       (target->tag == A_table || target->tag == A_tbody || target->tag == A_tfoot || target->tag == A_thead || target->tag == A_tr)) {
@@ -587,16 +896,17 @@ static void insertion_place(parser *P, wnode **parent, wnode **before) {
     *parent = P->stack[0];
     return;
   }
-  *parent = target;
+  *parent = capped ? capped : target;
 }
 static void insert_text(parser *P, const char *s, int n) {
   if (n <= 0) return;
   wnode *parent, *before;
-  insertion_place(P, &parent, &before);
+  insertion_place(P, NULL, NULL, &parent, &before);
   if (!parent || parent->type == N_DOC) return;
   wnode *prev = before ? before->prev : parent->last;
   if (prev && prev->type == N_TEXT) {
     prev->data = realloc(prev->data, (size_t)prev->len + (size_t)n + 1);
+    if (!prev->data) abort();
     memcpy(prev->data + prev->len, s, (size_t)n);
     prev->len += n;
     prev->data[prev->len] = 0;
@@ -604,12 +914,20 @@ static void insert_text(parser *P, const char *s, int n) {
   }
   dom_insert_before(parent, dom_text(P->doc, s, n), before);
 }
-static void insert_comment(parser *P, const char *s, int n, wnode *where) {
+/* A comment or a processing instruction. The tree has no node type for the
+ * second: it is a comment node whose data is "target data" and whose caret
+ * field holds the length of the target (dom.c prints it as <?target data?>). */
+static int is_cmt(const token *t) { return t->type == TK_COMMENT || t->type == TK_PI; }
+static void insert_comment(parser *P, const token *t, wnode *where) {
   wnode *c = dom_new(P->doc, N_COMMENT);
-  c->data = wstrndup(s, n); c->len = n;
+  if (t->type == TK_PI) {
+    wbuf b = {0};
+    wbuf_put(&b, t->name, t->namelen); wbuf_putc(&b, ' '); wbuf_put(&b, t->text.p, t->text.len);
+    c->len = b.len; c->data = wbuf_take(&b); c->caret = t->namelen;
+  } else { c->data = wstrndup(t->text.p ? t->text.p : "", t->text.len); c->len = t->text.len; }
   if (where) { dom_append(where, c); return; }
   wnode *parent, *before;
-  insertion_place(P, &parent, &before);
+  insertion_place(P, NULL, NULL, &parent, &before);
   dom_insert_before(parent, c, before);
 }
 
@@ -640,6 +958,8 @@ static int svg_attr_fix(int name) {
   for (unsigned i = 0; i < sizeof names / sizeof *names; i++) if (wstrieq(s, names[i])) return atom(names[i], (int)strlen(names[i]));
   return name;
 }
+static void selc_inserted(parser *P, wnode *e);
+static void orphan(parser *P, wnode *n);
 static wnode *create_element(parser *P, token *t, int ns) {
   int tag = t->tag;
   if (ns == NS_SVG) tag = svg_tag_fix(tag);
@@ -655,10 +975,10 @@ static wnode *create_element(parser *P, token *t, int ns) {
 static wnode *insert_element(parser *P, token *t, int ns) {
   wnode *e = create_element(P, t, ns);
   wnode *parent, *before;
-  insertion_place(P, &parent, &before);
+  insertion_place(P, NULL, cap_node(P, P->ns - 1), &parent, &before);
   dom_insert_before(parent, e, before);
   push(P, e);
-  if (ns == NS_HTML && t->tag == A_form && !P->form) P->form = e;
+  if (ns == NS_HTML && t->tag == P->a_selc) selc_inserted(P, e);
   return e;
 }
 static wnode *insert_html(parser *P, int tag) {
@@ -667,33 +987,160 @@ static wnode *insert_html(parser *P, int tag) {
   return insert_element(P, &t, NS_HTML);
 }
 
-/* the list of active formatting elements */
+/* The list of active formatting elements.
+ *
+ * Noah's Ark keeps at most three equal elements (same name, same attributes)
+ * after the last marker, so each push looked at every entry back to the
+ * marker: 100,000 <b> tags with distinct attributes took 10 s. Now each entry
+ * has a class: a hash of its name, attributes and the number of markers
+ * before it. A table counts the entries of each class. A push looks back only
+ * when its class already has three entries, and then compares the classes
+ * first. Classes can collide; that costs a look, never a wrong answer, as
+ * the real comparison decides. */
+static unsigned afe_class(const parser *P, const wnode *e) {
+  unsigned h = (unsigned)e->tag * 2654435761u ^ (unsigned)e->ns * 40503u ^ (unsigned)e->nattrs * 97u;
+  for (int k = 0; k < e->nattrs; k++) {   /* the order of the attributes does not count: a sum */
+    unsigned a = (unsigned)e->attrs[k].name * 2246822519u + 1;
+    for (const unsigned char *v = (const unsigned char *)(e->attrs[k].value ? e->attrs[k].value : ""); *v; v++) a = (a ^ *v) * 16777619u;
+    h += a ^ a >> 15;
+  }
+  h = (h ^ (unsigned)P->nmark * 3266489917u) * 668265263u;
+  return h ? h : 1;   /* 0 marks a free slot in the table */
+}
+static int *class_count(parser *P, unsigned key) {
+  if (2 * (P->cused + 1) > P->ccap) {   /* grow; classes nobody has any more are dropped */
+    unsigned *ok = P->ck; int *oc = P->cc, on = P->ccap, live = 0;
+    for (int i = 0; i < on; i++) live += ok[i] && oc[i];
+    P->ccap = 64;
+    while (P->ccap < 4 * (live + 1)) P->ccap *= 2;
+    P->ck = calloc((size_t)P->ccap, sizeof *P->ck); P->cc = calloc((size_t)P->ccap, sizeof *P->cc);
+    if (!P->ck || !P->cc) abort();
+    P->cused = 0;
+    for (int i = 0; i < on; i++) if (ok[i] && oc[i]) { *class_count(P, ok[i]) = oc[i]; }
+    free(ok); free(oc);
+  }
+  unsigned m = (unsigned)P->ccap - 1, i = key & m;
+  while (P->ck[i] && P->ck[i] != key) i = (i + 1) & m;
+  if (!P->ck[i]) { P->ck[i] = key; P->cused++; }
+  return &P->cc[i];
+}
+/* Is e in the list? Asked with e not in it, a walk of the whole list (all its
+ * markers too) cost a lot with many <object> or <td> open. A second table
+ * keeps the elements that are in the list. Grown like the one above: entries
+ * at 0 are dropped then. */
+static unsigned ptr_hash(const wnode *e) {
+  unsigned long long x = (unsigned long long)(size_t)e;
+  x ^= x >> 33; x *= 0xff51afd7ed558ccdull; x ^= x >> 33;
+  return (unsigned)x;
+}
+static int *afe_slot(parser *P, wnode *e) {
+  if (2 * (P->lused + 1) > P->lcap) {
+    wnode **ok = P->lk; int *oc = P->lc, on = P->lcap, live = 0;
+    for (int i = 0; i < on; i++) live += ok[i] && oc[i];
+    P->lcap = 64;
+    while (P->lcap < 4 * (live + 1)) P->lcap *= 2;
+    P->lk = calloc((size_t)P->lcap, sizeof *P->lk); P->lc = calloc((size_t)P->lcap, sizeof *P->lc);
+    if (!P->lk || !P->lc) abort();
+    P->lused = 0;
+    for (int i = 0; i < on; i++) if (ok[i] && oc[i]) { *afe_slot(P, ok[i]) = oc[i]; }
+    free(ok); free(oc);
+  }
+  unsigned m = (unsigned)P->lcap - 1, i = ptr_hash(e) & m;
+  while (P->lk[i] && P->lk[i] != e) i = (i + 1) & m;
+  if (!P->lk[i]) { P->lk[i] = e; P->lused++; }
+  return &P->lc[i];
+}
+static int afe_has(const parser *P, const wnode *e) {
+  if (!P->lcap) return 0;
+  unsigned m = (unsigned)P->lcap - 1, i = ptr_hash(e) & m;
+  while (P->lk[i]) { if (P->lk[i] == e) return P->lc[i] > 0; i = (i + 1) & m; }
+  return 0;
+}
+static void afe_in(parser *P, wnode *e) { if (e != MARKER) (*afe_slot(P, e))++; }
+static void afe_out(parser *P, wnode *e) { if (e != MARKER) { int *c = afe_slot(P, e); if (*c > 0) (*c)--; } }
+static void afe_room(parser *P) {
+  if (P->nafe < P->cafe) return;
+  P->cafe = P->cafe ? P->cafe * 2 : 32;
+  P->afe = realloc(P->afe, sizeof *P->afe * (size_t)P->cafe);
+  P->afe_key = realloc(P->afe_key, sizeof *P->afe_key * (size_t)P->cafe);
+  if (!P->afe || !P->afe_key) abort();
+}
+static void afe_cut(parser *P, int i) {   /* takes entry i out of the list */
+  if (P->afe[i] == MARKER) {
+    P->nmark--;
+    if (i == P->mark1 - 1) {   /* the last marker: the one before it is the last now (a stretch is at most AFE_MAX long) */
+      int j = i - 1;
+      while (j >= 0 && P->afe[j] != MARKER) j--;
+      P->mark1 = j + 1;
+    } else if (i < P->mark1) P->mark1--;
+  } else {
+    (*class_count(P, P->afe_key[i]))--; afe_out(P, P->afe[i]);
+    if (i < P->mark1) P->mark1--;
+  }
+  memmove(P->afe + i, P->afe + i + 1, sizeof *P->afe * (size_t)(P->nafe - i - 1));
+  memmove(P->afe_key + i, P->afe_key + i + 1, sizeof *P->afe_key * (size_t)(P->nafe - i - 1));
+  P->nafe--;
+}
+static void afe_put(parser *P, int i, wnode *e, unsigned key) {   /* puts e in at i */
+  afe_room(P);
+  if (i < P->mark1) P->mark1++;
+  memmove(P->afe + i + 1, P->afe + i, sizeof *P->afe * (size_t)(P->nafe - i));
+  memmove(P->afe_key + i + 1, P->afe_key + i, sizeof *P->afe_key * (size_t)(P->nafe - i));
+  P->afe[i] = e; P->afe_key[i] = key; P->nafe++;
+  (*class_count(P, key))++;
+  afe_in(P, e);
+}
 static void afe_push(parser *P, wnode *e) {
   /* Noah's Ark: at most three equal elements after the last marker */
-  int same = 0, first = -1;
-  for (int i = P->nafe - 1; i >= 0 && P->afe[i] != MARKER; i--) {
-    wnode *x = P->afe[i];
-    if (x->tag != e->tag || x->ns != e->ns || x->nattrs != e->nattrs) continue;
-    int eq = 1;
-    for (int k = 0; k < e->nattrs && eq; k++) {
-      const char *v = dom_attr(x, e->attrs[k].name);
-      if (!v || strcmp(v, e->attrs[k].value)) eq = 0;
+  unsigned key = afe_class(P, e);
+  int *count = class_count(P, key), have = *count;
+  if (have < 3) (*count)++;   /* else one of this class leaves and e comes in: the count stays */
+  else {
+    int same = 0, first = -1;
+    for (int i = P->nafe - 1; i >= 0 && P->afe[i] != MARKER && have; i--) {
+      if (P->afe_key[i] != key) continue;
+      have--;   /* every entry of this class is seen once: the look stops at the last one */
+      wnode *x = P->afe[i];
+      if (x->tag != e->tag || x->ns != e->ns || x->nattrs != e->nattrs) continue;
+      int eq = 1;
+      for (int k = 0; k < e->nattrs && eq; k++) {
+        const char *v = dom_attr(x, e->attrs[k].name);
+        if (!v || strcmp(v, e->attrs[k].value)) eq = 0;
+      }
+      if (eq) { same++; first = i; }
     }
-    if (eq) { same++; first = i; }
+    if (same >= 3) {
+      afe_out(P, P->afe[first]);
+      if (first < P->mark1) P->mark1--;
+      memmove(P->afe + first, P->afe + first + 1, sizeof *P->afe * (size_t)(P->nafe - first - 1));
+      memmove(P->afe_key + first, P->afe_key + first + 1, sizeof *P->afe_key * (size_t)(P->nafe - first - 1));
+      P->nafe--;
+    } else (*count)++;   /* none left after all (the three were only alike in class) */
   }
-  if (same >= 3) { memmove(P->afe + first, P->afe + first + 1, sizeof *P->afe * (size_t)(P->nafe - first - 1)); P->nafe--; }
-  if (P->nafe == P->cafe) { P->cafe = P->cafe ? P->cafe * 2 : 32; P->afe = realloc(P->afe, sizeof *P->afe * (size_t)P->cafe); }
-  P->afe[P->nafe++] = e;
+  /* AFE_MAX: a full stretch after the last marker loses its oldest entry.
+   * A stretch only grows here, so none is ever longer. */
+  if (P->nafe - P->mark1 >= AFE_MAX) afe_cut(P, P->mark1);
+  afe_room(P);
+  P->afe[P->nafe] = e; P->afe_key[P->nafe] = key; P->nafe++;
+  afe_in(P, e);
 }
 static void afe_marker(parser *P) {
-  if (P->nafe == P->cafe) { P->cafe = P->cafe ? P->cafe * 2 : 32; P->afe = realloc(P->afe, sizeof *P->afe * (size_t)P->cafe); }
-  P->afe[P->nafe++] = MARKER;
+  afe_room(P);
+  P->afe[P->nafe] = MARKER; P->afe_key[P->nafe] = 0; P->nafe++;
+  P->nmark++;
+  P->mark1 = P->nafe;
 }
-static void afe_clear_to_marker(parser *P) { while (P->nafe) if (P->afe[--P->nafe] == MARKER) return; }
-static int afe_index(parser *P, wnode *e) { for (int i = P->nafe - 1; i >= 0; i--) if (P->afe[i] == e) return i; return -1; }
+static void afe_clear_to_marker(parser *P) {
+  while (P->nafe) { int m = P->afe[P->nafe - 1] == MARKER; afe_cut(P, P->nafe - 1); if (m) return; }
+}
+static int afe_index(parser *P, wnode *e) {
+  if (!afe_has(P, e)) return -1;
+  for (int i = P->nafe - 1; i >= 0; i--) if (P->afe[i] == e) return i;
+  return -1;
+}
 static void afe_remove(parser *P, wnode *e) {
   int i = afe_index(P, e);
-  if (i >= 0) { memmove(P->afe + i, P->afe + i + 1, sizeof *P->afe * (size_t)(P->nafe - i - 1)); P->nafe--; }
+  if (i >= 0) afe_cut(P, i);
 }
 static wnode *clone_element(parser *P, wnode *e) {
   wnode *c = dom_element(P->doc, e->tag, e->ns);
@@ -705,13 +1152,15 @@ static void reconstruct_afe(parser *P) {
   int i = P->nafe - 1;
   if (P->afe[i] == MARKER || on_stack(P, P->afe[i])) return;
   while (i > 0 && P->afe[i - 1] != MARKER && !on_stack(P, P->afe[i - 1])) i--;
-  for (; i < P->nafe; i++) {
+  for (; i < P->nafe && !over_budget(P); i++) {
     wnode *c = clone_element(P, P->afe[i]);
     wnode *parent, *before;
-    insertion_place(P, &parent, &before);
+    insertion_place(P, NULL, cap_node(P, P->ns - 1), &parent, &before);
     dom_insert_before(parent, c, before);
     push(P, c);
+    afe_out(P, P->afe[i]);
     P->afe[i] = c;
+    afe_in(P, c);
   }
 }
 
@@ -719,6 +1168,14 @@ static void reconstruct_afe(parser *P) {
  * formatting elements). Returns 0 when the caller should treat the token as
  * "any other end tag". */
 static void any_other_end(parser *P, int tag);
+static int is_formatting(const wnode *n) {
+  if (n->ns != NS_HTML) return 0;
+  switch (n->tag) {
+  case A_a: case A_b: case A_big: case A_code: case A_em: case A_font: case A_i: case A_nobr: case A_s:
+  case A_small: case A_strike: case A_strong: case A_tt: case A_u: return 1;
+  }
+  return 0;
+}
 static int adoption(parser *P, int tag) {
   wnode *c = cur(P);
   if (html_is(c, tag) && afe_index(P, c) < 0) { pop(P); return 1; }
@@ -727,9 +1184,13 @@ static int adoption(parser *P, int tag) {
     for (int i = P->nafe - 1; i >= 0 && P->afe[i] != MARKER; i--) if (P->afe[i]->tag == tag && P->afe[i]->ns == NS_HTML) { fe = P->afe[i]; break; }
     if (!fe) return 0;
     if (!on_stack(P, fe)) { afe_remove(P, fe); return 1; }
-    if (!node_in_scope(P, fe)) return 1;
-    int fi = 0;
-    while (P->stack[fi] != fe) fi++;
+    int fi = 0;   /* its place: among the open elements with its name, from the highest down */
+    { const ivec *a = &P->names[tag];
+      int k = a->n - 1;
+      while (k >= 0 && P->stack[a->v[k]] != fe) k--;   /* fe is open, so it is in that list */
+      if (k < 0) return 1;
+      fi = a->v[k]; }
+    if (fi < top_bar(P, SC_DEFAULT)) return 1;   /* not in scope */
     wnode *furthest = NULL; int fbi = -1;
     for (int i = fi + 1; i < P->ns; i++) if (is_special(P->stack[i])) { furthest = P->stack[i]; fbi = i; break; }
     if (!furthest) {
@@ -740,117 +1201,160 @@ static int adoption(parser *P, int tag) {
     wnode *common = P->stack[fi - 1];
     int bookmark = afe_index(P, fe);
     wnode *node = furthest, *last = furthest;
-    int ni = fbi;
+    int ni = fbi, gone = 0;
     for (int inner = 1;; inner++) {
       ni--;
       node = P->stack[ni];
       if (node == fe) break;
-      int ai = afe_index(P, node);
+      int ai = is_formatting(node) ? afe_index(P, node) : -1;   /* only those are ever in the list */
       if (inner > 3 && ai >= 0) { afe_remove(P, node); if (ai < bookmark) bookmark--; ai = -1; }
-      if (ai < 0) { remove_from_stack(P, node); continue; }
+      if (ai < 0) {   /* off the stack: the hole is closed below, together with the others */
+        node->state &= (unsigned char)~ST_OPEN; P->stack[ni] = NULL; gone++;
+        continue;
+      }
+      /* a copy takes the node's place; same name, same kinds of boundary, so the index stands */
       wnode *nc = clone_element(P, node);
+      nc->state |= furthest->state & ST_CONNECTED;   /* see ne below */
+      afe_out(P, node);
       P->afe[ai] = nc;
-      count_open(P, node, -1); P->stack[ni] = nc; count_open(P, nc, 1);
+      afe_in(P, nc);
+      node->state &= (unsigned char)~ST_OPEN; P->stack[ni] = nc; nc->state |= ST_OPEN;
       node = nc;
       if (last == furthest) bookmark = ai + 1;
-      dom_append(node, last);
+      dom_append(cap_node(P, ni), last);   /* nc itself, unless deeper than PARSE_DEPTH */
       last = node;
     }
-    /* insert last into common, with foster parenting if common is a table part */
-    if (common->ns == NS_HTML && (common->tag == A_table || common->tag == A_tbody || common->tag == A_tfoot || common->tag == A_thead || common->tag == A_tr)) {
-      int save = P->foster; P->foster = 1;
-      /* insertion_place reads the current node; place it as if common were current */
-      int ci = 0; while (ci < P->ns && P->stack[ci] != common) ci++;
-      int keep = P->ns; P->ns = ci + 1;
-      wnode *parent, *before;
-      insertion_place(P, &parent, &before);
-      P->ns = keep;
-      dom_insert_before(parent, last, before);
-      P->foster = save;
-    } else dom_append(common, last);
+    /* last goes where a node would go with common as the target (foster parenting applies) */
+    { wnode *parent, *before;
+      insertion_place(P, common, cap_node(P, fi - 1), &parent, &before);
+      dom_insert_before(parent, last, before); }
     wnode *ne = clone_element(P, fe);
+    /* The copies go into the tree furthest is in before this step ends. Marked
+     * as in that tree (or not) from the start, they take furthest's subtree
+     * without a walk over all of it to clear and set that mark again: with
+     * deep content, those walks made each round cost the whole depth. */
+    ne->state |= furthest->state & ST_CONNECTED;
     while (furthest->first) dom_append(ne, furthest->first);
     dom_append(furthest, ne);
     int fai = afe_index(P, fe);
-    afe_remove(P, fe);
+    unsigned fkey = P->afe_key[fai];   /* ne is of fe's class, in the same stretch after the last marker */
+    afe_cut(P, fai);
     if (fai < bookmark) bookmark--;
     if (bookmark > P->nafe) bookmark = P->nafe;
-    if (P->nafe == P->cafe) { P->cafe *= 2; P->afe = realloc(P->afe, sizeof *P->afe * (size_t)P->cafe); }
-    memmove(P->afe + bookmark + 1, P->afe + bookmark, sizeof *P->afe * (size_t)(P->nafe - bookmark));
-    P->afe[bookmark] = ne; P->nafe++;
-    remove_from_stack(P, fe);
-    for (int i = 0; i < P->ns; i++) if (P->stack[i] == furthest) {
-      if (P->ns == P->cs) { P->cs *= 2; P->stack = realloc(P->stack, sizeof *P->stack * (size_t)P->cs); }
-      memmove(P->stack + i + 2, P->stack + i + 1, sizeof *P->stack * (size_t)(P->ns - i - 1));
-      P->stack[i + 1] = ne; P->ns++; count_open(P, ne, 1);
-      break;
+    afe_put(P, bookmark, ne, fkey);
+    /* The stack: fe leaves, ne goes in right above furthest, the holes close.
+     * Without holes, entries fi + 1 .. fbi move down one and ne takes fbi:
+     * nothing above fbi moves, and ne has fe's name and kinds of boundary,
+     * so only the index items within fi..fbi change (a few entries: at most
+     * three copies sit between fe and furthest). */
+    fe->state &= (unsigned char)~ST_OPEN; ne->state |= ST_OPEN;
+    if (!gone) {
+      unsigned char fb = P->kbits[fi]; int fk = P->keys[fi];
+      memmove(P->stack + fi, P->stack + fi + 1, sizeof *P->stack * (size_t)(fbi - fi));
+      memmove(P->kbits + fi, P->kbits + fi + 1, sizeof *P->kbits * (size_t)(fbi - fi));
+      memmove(P->keys + fi, P->keys + fi + 1, sizeof *P->keys * (size_t)(fbi - fi));
+      P->stack[fbi] = ne; P->kbits[fbi] = fb; P->keys[fbi] = fk;
+      index_range(P, fi, fbi);
+    } else {
+      for (int j = P->ns - 1; j >= fi; j--) index_drop(P, j);
+      int w = fi;
+      for (int j = fi; j < P->ns; j++) {
+        wnode *x = P->stack[j];
+        if (!x || x == fe) continue;
+        P->stack[w++] = x;
+        if (x == furthest) P->stack[w++] = ne;
+      }
+      P->ns = w;
+      for (int j = fi; j < P->ns; j++) index_add(P, j);
     }
   }
   return 1;
 }
 static void any_other_end(parser *P, int tag) {
-  for (int i = P->ns - 1; i >= 0; i--) {
-    wnode *n = P->stack[i];
-    if (html_is(n, tag)) {
-      implied_end(P, tag);
-      while (P->ns > i) pop(P);
-      return;
-    }
-    if (is_special(n)) return;
-  }
+  /* the nearest element with this name, unless a special element is above it */
+  int i = open_index(P, tag);
+  if (i < 0 || i < top_bar(P, SB_SPECIAL)) return;
+  implied_end(P, tag);
+  while (P->ns > i) pop(P);
 }
 
+static int mode_of(parser *P, int tag, int last) {
+  switch (tag) {
+  case A_td: case A_th: if (!last) return IM_IN_CELL; break;
+  case A_tr: return IM_IN_ROW;
+  case A_tbody: case A_thead: case A_tfoot: return IM_IN_TBODY;
+  case A_caption: return IM_IN_CAPTION;
+  case A_colgroup: return IM_IN_COLGROUP;
+  case A_table: return IM_IN_TABLE;
+  case A_template_: return P->ntm ? P->tmodes[P->ntm - 1] : IM_IN_BODY;
+  case A_head: if (!last) return IM_IN_HEAD; break;
+  case A_body: return IM_IN_BODY;
+  case A_frameset: return IM_IN_FRAMESET;
+  case A_html: return P->head ? IM_AFTER_HEAD : IM_BEFORE_HEAD;
+  }
+  return IM_IN_BODY;
+}
+/* "Reset the insertion mode appropriately": the highest element on the stack
+ * that decides. The bottom entry stands for the context element in a fragment. */
 static void reset_mode(parser *P) {
-  for (int i = P->ns - 1; i >= 0; i--) {
-    wnode *n = P->stack[i];
-    int last = i == 0;
-    if (last && P->context) n = P->context;
-    if (n->ns != NS_HTML) { if (last) { P->mode = IM_IN_BODY; return; } continue; }
-    switch (n->tag) {
-    case A_select:
-      for (int k = i - 1; k > 0; k--) {
-        if (html_is(P->stack[k], A_template_)) break;
-        if (html_is(P->stack[k], A_table)) { P->mode = IM_IN_SELECT_IN_TABLE; return; }
-      }
-      P->mode = IM_IN_SELECT; return;
-    case A_td: case A_th: if (!last) { P->mode = IM_IN_CELL; return; } break;
-    case A_tr: P->mode = IM_IN_ROW; return;
-    case A_tbody: case A_thead: case A_tfoot: P->mode = IM_IN_TBODY; return;
-    case A_caption: P->mode = IM_IN_CAPTION; return;
-    case A_colgroup: P->mode = IM_IN_COLGROUP; return;
-    case A_table: P->mode = IM_IN_TABLE; return;
-    case A_template_: P->mode = IM_IN_BODY; return;
-    case A_head: if (!last) { P->mode = IM_IN_HEAD; return; } break;
-    case A_body: P->mode = IM_IN_BODY; return;
-    case A_frameset: P->mode = IM_IN_FRAMESET; return;
-    case A_html: P->mode = P->head ? IM_AFTER_HEAD : IM_BEFORE_HEAD; return;
-    }
-    if (last) { P->mode = IM_IN_BODY; return; }
-  }
-  P->mode = IM_IN_BODY;
+  static const int tags[] = { A_td, A_th, A_tr, A_tbody, A_thead, A_tfoot, A_caption, A_colgroup, A_table, A_template_,
+                              A_head, A_body, A_frameset, A_html };
+  int best = 0, bt = 0;
+  for (unsigned k = 0; k < sizeof tags / sizeof *tags; k++) { int i = open_index(P, tags[k]); if (i > best) { best = i; bt = tags[k]; } }
+  if (best > 0) { P->mode = mode_of(P, bt, 0); return; }
+  const wnode *n = P->context ? P->context : P->ns ? P->stack[0] : NULL;
+  P->mode = n && n->ns == NS_HTML ? mode_of(P, n->tag, 1) : IM_IN_BODY;
 }
 
+/* Public identifiers that mean quirks mode: the standard's list (13.2.6.4.1). */
 static int quirks_public(const char *id) {
+  static const char *whole[] = { "-//w3o//dtd w3 html strict 3.0//en//", "-/w3c/dtd html 4.0 transitional/en", "html" };
   static const char *pre[] = { "+//silmaril//dtd html pro v0r11 19970101//", "-//as//dtd html 3.0 aswedit + extensions//",
-    "-//advasoft ltd//dtd html 3.0 aswedit + extensions//", "-//ietf//dtd html 2.0", "-//ietf//dtd html 3",
-    "-//ietf//dtd html level", "-//ietf//dtd html strict", "-//ietf//dtd html//", "-//metrius//dtd metrius presentational//",
-    "-//microsoft//dtd internet explorer", "-//netscape comm. corp.//dtd", "-//o'reilly and associates//dtd html",
-    "-//softquad", "-//spyglass//dtd html 2.0 extended//", "-//sq//dtd html 2.0 hotmetal + extensions//",
-    "-//sun microsystems corp.//dtd hotjava", "-//w3c//dtd html 3", "-//w3c//dtd html 4.0 frameset//",
-    "-//w3c//dtd html 4.0 transitional//", "-//w3c//dtd w3 html//", "-//w3o//dtd w3 html", "-//webtechs//dtd mozilla html" };
+    "-//advasoft ltd//dtd html 3.0 aswedit + extensions//", "-//ietf//dtd html 2.0 level 1//", "-//ietf//dtd html 2.0 level 2//",
+    "-//ietf//dtd html 2.0 strict level 1//", "-//ietf//dtd html 2.0 strict level 2//", "-//ietf//dtd html 2.0 strict//",
+    "-//ietf//dtd html 2.0//", "-//ietf//dtd html 2.1e//", "-//ietf//dtd html 3.0//", "-//ietf//dtd html 3.2 final//",
+    "-//ietf//dtd html 3.2//", "-//ietf//dtd html 3//", "-//ietf//dtd html level 0//", "-//ietf//dtd html level 1//",
+    "-//ietf//dtd html level 2//", "-//ietf//dtd html level 3//", "-//ietf//dtd html strict level 0//",
+    "-//ietf//dtd html strict level 1//", "-//ietf//dtd html strict level 2//", "-//ietf//dtd html strict level 3//",
+    "-//ietf//dtd html strict//", "-//ietf//dtd html//", "-//metrius//dtd metrius presentational//",
+    "-//microsoft//dtd internet explorer 2.0 html strict//", "-//microsoft//dtd internet explorer 2.0 html//",
+    "-//microsoft//dtd internet explorer 2.0 tables//", "-//microsoft//dtd internet explorer 3.0 html strict//",
+    "-//microsoft//dtd internet explorer 3.0 html//", "-//microsoft//dtd internet explorer 3.0 tables//",
+    "-//netscape comm. corp.//dtd html//", "-//netscape comm. corp.//dtd strict html//",
+    "-//o'reilly and associates//dtd html 2.0//", "-//o'reilly and associates//dtd html extended 1.0//",
+    "-//o'reilly and associates//dtd html extended relaxed 1.0//", "-//sq//dtd html 2.0 hotmetal + extensions//",
+    "-//softquad software//dtd hotmetal pro 6.0::19990601::extensions to html 4.0//",
+    "-//softquad//dtd hotmetal pro 4.0::19971010::extensions to html 4.0//", "-//spyglass//dtd html 2.0 extended//",
+    "-//sun microsystems corp.//dtd hotjava html//", "-//sun microsystems corp.//dtd hotjava strict html//",
+    "-//w3c//dtd html 3 1995-03-24//", "-//w3c//dtd html 3.2 draft//", "-//w3c//dtd html 3.2 final//",
+    "-//w3c//dtd html 3.2//", "-//w3c//dtd html 3.2s draft//", "-//w3c//dtd html 4.0 frameset//",
+    "-//w3c//dtd html 4.0 transitional//", "-//w3c//dtd html experimental 19960712//",
+    "-//w3c//dtd html experimental 970421//", "-//w3c//dtd w3 html//", "-//w3o//dtd w3 html 3.0//",
+    "-//webtechs//dtd mozilla html 2.0//", "-//webtechs//dtd mozilla html//" };
+  for (unsigned i = 0; i < sizeof whole / sizeof *whole; i++) if (wstrieq(id, whole[i])) return 1;
   for (unsigned i = 0; i < sizeof pre / sizeof *pre; i++) if (wstrnieq(id, pre[i], (int)strlen(pre[i]))) return 1;
   return 0;
 }
 
 static void process(parser *P, token *t);
 static void process_rules(parser *P, int mode, token *t);
-/* "Process the token using the rules for" another mode: the current mode stays. */
-static void process_in(parser *P, int mode, token *t) { process_rules(P, mode, t); }
 
 /* Split off leading whitespace of a text token: returns its length. */
 static int lead_ws(const token *t) { int i = 0; while (i < t->text.len && is_space((unsigned char)t->text.p[i])) i++; return i; }
 
-static void switch_tokenizer(parser *P, int state, int tag) { P->z.state = state; P->z.last_start = tag; }
+static void switch_tokenizer(parser *P, int state, int tag) {
+  P->z.state = state;
+  P->z.last_name = web_atom_str(tag); P->z.last_len = (int)strlen(P->z.last_name);
+}
+static void strip_nul(token *t) {
+  int k = 0;
+  for (int i = 0; i < t->text.len; i++) if (t->text.p[i]) t->text.p[k++] = t->text.p[i];
+  t->text.len = k; t->text.p[k] = 0; t->has_nul = 0;
+}
+static void tm_push(parser *P, int mode) {
+  if (P->ntm == P->ctm) { P->ctm = P->ctm ? P->ctm * 2 : 8; P->tmodes = realloc(P->tmodes, sizeof *P->tmodes * (size_t)P->ctm); if (!P->tmodes) abort(); }
+  P->tmodes[P->ntm++] = mode;
+}
 
 static void generic_raw(parser *P, token *t, int state) {
   insert_element(P, t, NS_HTML);
@@ -866,16 +1370,21 @@ static int in_head_start(parser *P, token *t) {
     if (t->tag == A_base && !P->doc->base) { const char *h = NULL; for (int i = 0; i < t->nattrs; i++) if (t->attrs[i].name == A_href) h = t->attrs[i].value; if (h) P->doc->base = url_resolve(P->doc->url ? P->doc->url : "", h); }
     return 1;
   case A_title: generic_raw(P, t, TS_RCDATA); return 1;
-  case A_noscript: case A_noframes: case A_style: generic_raw(P, t, TS_RAWTEXT); return 1;
+  case A_noscript:
+    if (P->doc->noscript) { insert_element(P, t, NS_HTML); P->mode = IM_IN_HEAD_NOSCRIPT; return 1; }   /* scripting off */
+    generic_raw(P, t, TS_RAWTEXT); return 1;
+  case A_noframes: case A_style: generic_raw(P, t, TS_RAWTEXT); return 1;
   case A_script: generic_raw(P, t, TS_SCRIPT); return 1;
-  case A_template_: insert_element(P, t, NS_HTML); afe_marker(P); P->frameset_ok = 0; P->mode = IM_IN_BODY; return 1;
+  case A_template_: insert_element(P, t, NS_HTML); afe_marker(P); P->frameset_ok = 0; P->mode = IM_IN_TEMPLATE; tm_push(P, IM_IN_TEMPLATE); return 1;
   }
   return 0;
 }
 
 static void end_template(parser *P) {
-  if (open_index(P, A_template_) < 0) return;
-  implied_end_all(P); pop_until(P, A_template_); afe_clear_to_marker(P); reset_mode(P);
+  if (none_open(P, A_template_)) return;
+  implied_end_all(P); pop_until(P, A_template_); afe_clear_to_marker(P);
+  if (P->ntm) P->ntm--;
+  reset_mode(P);
 }
 static void close_cell(parser *P) {
   implied_end(P, 0);
@@ -912,45 +1421,47 @@ static int foreign_breakout(token *t) {
 static void in_body(parser *P, token *t);
 
 static void in_table_anything_else(parser *P, token *t) {
+  int save = P->foster;
   P->foster = 1;
   in_body(P, t);
-  P->foster = 0;
+  P->foster = save;
 }
 
 static void in_body(parser *P, token *t) {
   if (t->type == TK_TEXT) {
+    if (t->has_nul) strip_nul(t);   /* U+0000 is ignored here */
     const char *s = t->text.p; int n = t->text.len;
-    if (P->ignore_lf) { P->ignore_lf = 0; if (n && s[0] == '\n') { s++; n--; } }
     if (!n) return;
     reconstruct_afe(P);
     insert_text(P, s, n);
     for (int i = 0; i < n; i++) if (!is_space((unsigned char)s[i])) { P->frameset_ok = 0; break; }
     return;
   }
-  P->ignore_lf = 0;
-  if (t->type == TK_COMMENT) { insert_comment(P, t->text.p, t->text.len, NULL); return; }
+  if (is_cmt(t)) { insert_comment(P, t, NULL); return; }
   if (t->type == TK_DOCTYPE) return;
-  if (t->type == TK_EOF) { P->stopped = 1; return; }
+  if (t->type == TK_EOF) {
+    if (P->ntm) process_rules(P, IM_IN_TEMPLATE, t); else P->stopped = 1;
+    return;
+  }
   int tag = t->tag;
   if (t->type == TK_START) {
     switch (tag) {
     case A_html:
+      if (!none_open(P, A_template_)) return;
       for (int i = 0; i < t->nattrs; i++) if (!dom_attr(P->stack[0], t->attrs[i].name)) dom_set_attr(P->stack[0], t->attrs[i].name, t->attrs[i].value, -1);
       return;
     case A_base: case A_basefont: case A_bgsound: case A_link: case A_meta: case A_noframes: case A_script:
     case A_style: case A_template_: case A_title:
       in_head_start(P, t); return;
     case A_body:
-      if (P->ns < 2 || !html_is(P->stack[1], A_body)) return;
+      if (P->ns < 2 || !html_is(P->stack[1], A_body) || !none_open(P, A_template_)) return;
       P->frameset_ok = 0;
       for (int i = 0; i < t->nattrs; i++) if (!dom_attr(P->stack[1], t->attrs[i].name)) dom_set_attr(P->stack[1], t->attrs[i].name, t->attrs[i].value, -1);
       return;
     case A_frameset:
       if (!P->frameset_ok || P->ns < 2 || !html_is(P->stack[1], A_body)) return;
-      dom_remove(P->stack[1]);
       /* the list of active formatting elements may still point into it: free it when the parse ends */
-      if (P->norphans == P->corphans) { P->corphans = P->corphans ? P->corphans * 2 : 4; P->orphans = realloc(P->orphans, sizeof *P->orphans * (size_t)P->corphans); if (!P->orphans) abort(); }
-      P->orphans[P->norphans++] = P->stack[1];
+      orphan(P, P->stack[1]);
       while (P->ns > 1) pop(P);
       insert_element(P, t, NS_HTML);
       P->mode = IM_IN_FRAMESET;
@@ -973,21 +1484,23 @@ static void in_body(parser *P, token *t) {
       P->ignore_lf = 1;
       P->frameset_ok = 0;
       return;
-    case A_form:
-      if (P->form) return;
+    case A_form: {
+      int tpl = P->ntm > 0;   /* parsing template contents: the form pointer is left alone */
+      if (P->form && !tpl) return;
       if (in_scope(P, A_p, SC_BUTTON)) close_p(P);
-      insert_element(P, t, NS_HTML);
+      wnode *f = insert_element(P, t, NS_HTML);
+      if (!tpl) P->form = f;
       return;
+    }
     case A_li: case A_dd: case A_dt:
       P->frameset_ok = 0;
-      for (int i = P->ns - 1; i >= 0; i--) {
-        wnode *n = P->stack[i];
-        if (tag == A_li ? html_is(n, A_li) : (html_is(n, A_dd) || html_is(n, A_dt))) {
-          implied_end(P, n->tag);
-          pop_until(P, n->tag);
-          break;
+      {   /* an open li (or dd, dt) ends, unless a special element other than address, div and p is above it */
+        int i = open_index(P, tag == A_li ? A_li : A_dd);
+        if (tag != A_li) { int k = open_index(P, A_dt); if (k > i) i = k; }
+        if (i >= 0 && i >= top_bar(P, SB_ITEM)) {
+          implied_end(P, P->stack[i]->tag);
+          while (P->ns > i) pop(P);
         }
-        if (is_special(n) && !html_is(n, A_address) && !html_is(n, A_div) && !html_is(n, A_p)) break;
       }
       if (in_scope(P, A_p, SC_BUTTON)) close_p(P);
       insert_element(P, t, NS_HTML);
@@ -1009,7 +1522,7 @@ static void in_body(parser *P, token *t) {
           wnode *old = P->afe[i];
           adoption(P, A_a);
           afe_remove(P, old);
-          remove_from_stack(P, old);
+          remove_from_stack(P, old);   /* a quick no when the agency took it off already */
           break;
         }
       reconstruct_afe(P);
@@ -1022,7 +1535,7 @@ static void in_body(parser *P, token *t) {
       return;
     case A_nobr:
       reconstruct_afe(P);
-      if (in_scope(P, A_nobr, SC_DEFAULT)) { adoption(P, A_nobr); reconstruct_afe(P); }
+      if (in_scope(P, A_nobr, SC_DEFAULT)) { if (!adoption(P, A_nobr)) any_other_end(P, A_nobr); reconstruct_afe(P); }
       afe_push(P, insert_element(P, t, NS_HTML));
       return;
     case A_applet: case A_marquee: case A_object:
@@ -1038,6 +1551,10 @@ static void in_body(parser *P, token *t) {
       P->mode = IM_IN_TABLE;
       return;
     case A_area: case A_br: case A_embed: case A_img: case A_keygen: case A_wbr: case A_input: {
+      if (tag == A_input) {   /* an <input> ends an open <select> */
+        if (html_is(P->context, A_select)) return;
+        if (in_scope(P, A_select, SC_DEFAULT)) pop_until(P, A_select);
+      }
       reconstruct_afe(P);
       insert_element(P, t, NS_HTML); pop(P);
       int hidden = 0;
@@ -1050,6 +1567,7 @@ static void in_body(parser *P, token *t) {
       return;
     case A_hr:
       if (in_scope(P, A_p, SC_BUTTON)) close_p(P);
+      if (in_scope(P, A_select, SC_DEFAULT)) implied_end(P, 0);
       insert_element(P, t, NS_HTML); pop(P);
       P->frameset_ok = 0;
       return;
@@ -1070,15 +1588,22 @@ static void in_body(parser *P, token *t) {
       generic_raw(P, t, TS_RAWTEXT);
       return;
     case A_iframe: P->frameset_ok = 0; generic_raw(P, t, TS_RAWTEXT); return;
-    case A_noembed: case A_noscript: generic_raw(P, t, TS_RAWTEXT); return;
+    case A_noscript:
+      if (P->doc->noscript) { reconstruct_afe(P); insert_element(P, t, NS_HTML); return; }   /* scripting off: an ordinary element */
+      generic_raw(P, t, TS_RAWTEXT); return;
+    case A_noembed: generic_raw(P, t, TS_RAWTEXT); return;
     case A_select:
+      /* A select has no insertion mode of its own (the standard dropped "in select"):
+       * its content is parsed like any other, and a second <select> ends the first. */
+      if (html_is(P->context, A_select)) return;
+      if (in_scope(P, A_select, SC_DEFAULT)) { pop_until(P, A_select); return; }
       reconstruct_afe(P);
       insert_element(P, t, NS_HTML);
       P->frameset_ok = 0;
-      P->mode = (P->mode == IM_IN_TABLE || P->mode == IM_IN_CAPTION || P->mode == IM_IN_TBODY || P->mode == IM_IN_ROW || P->mode == IM_IN_CELL) ? IM_IN_SELECT_IN_TABLE : IM_IN_SELECT;
       return;
     case A_optgroup: case A_option:
-      if (cur_is(P, A_option)) pop(P);
+      if (in_scope(P, A_select, SC_DEFAULT)) implied_end(P, tag == A_option ? A_optgroup : 0);
+      else if (cur_is(P, A_option)) pop(P);
       reconstruct_afe(P);
       insert_element(P, t, NS_HTML);
       return;
@@ -1114,12 +1639,17 @@ static void in_body(parser *P, token *t) {
   case A_address: case A_article: case A_aside: case A_blockquote: case A_button: case A_center:
   case A_details: case A_dialog: case A_dir: case A_div: case A_dl: case A_fieldset: case A_figcaption:
   case A_figure: case A_footer: case A_header: case A_hgroup: case A_listing: case A_main: case A_menu:
-  case A_nav: case A_ol: case A_pre: case A_search: case A_section: case A_summary: case A_ul:
+  case A_nav: case A_ol: case A_pre: case A_search: case A_section: case A_select: case A_summary: case A_ul:
     if (!in_scope(P, tag, SC_DEFAULT)) return;
     implied_end(P, 0);
     pop_until(P, tag);
     return;
   case A_form: {
+    if (P->ntm) {   /* parsing template contents */
+      if (!in_scope(P, A_form, SC_DEFAULT)) return;
+      implied_end(P, 0); pop_until(P, A_form);
+      return;
+    }
     wnode *node = P->form;
     P->form = NULL;
     if (!node || !node_in_scope(P, node)) return;
@@ -1159,6 +1689,88 @@ static void in_body(parser *P, token *t) {
   any_other_end(P, tag);
 }
 
+/* ---------------------------------------------------------- selectedcontent */
+/* A <selectedcontent> inside a <select> holds a copy of the chosen option's
+ * content. The parser makes the copy when an option is popped off the stack
+ * (also at the end of input) and when a <selectedcontent> is inserted. The
+ * chosen option is the last one with a "selected" attribute, or else the
+ * first one that is not disabled. A select with "multiple" shows nothing. */
+static void orphan(parser *P, wnode *n) {
+  dom_remove(n);
+  if (P->norphans == P->corphans) { P->corphans = P->corphans ? P->corphans * 2 : 4; P->orphans = realloc(P->orphans, sizeof *P->orphans * (size_t)P->corphans); if (!P->orphans) abort(); }
+  P->orphans[P->norphans++] = n;
+}
+/* The select an option or a <selectedcontent> belongs to. The climb stops
+ * after WEB_MAX_DEPTH levels, so that it stays cheap on a hostile page. */
+static wnode *select_of(const wnode *n, int option) {
+  int groups = 0, depth = 0;
+  for (wnode *a = n->parent; a && depth < WEB_MAX_DEPTH; a = a->parent, depth++) {
+    if (a->type != N_ELEM || a->ns != NS_HTML) continue;
+    if (a->tag == A_select) return a;
+    if (!option) continue;
+    if (a->tag == A_datalist || a->tag == A_hr || a->tag == A_option) return NULL;
+    if (a->tag == A_optgroup && groups++) return NULL;
+  }
+  return NULL;
+}
+static void sc_note(parser *P, wnode *o) {
+  if (dom_attr(o, A_selected)) P->sc_last = o;
+  else if (!P->sc_first && !dom_attr(o, A_disabled) && !(html_is(o->parent, A_optgroup) && dom_attr(o->parent, A_disabled))) P->sc_first = o;
+}
+/* Makes P->sc_* describe sel. A page gets 64 walks over a select; after that
+ * (selects nested in each other, taking turns) the copies stop. */
+static int sc_state(parser *P, wnode *sel) {
+  if (P->sc_select == sel) return 1;
+  if (P->selc_scans >= 64) return 0;
+  P->selc_scans++;
+  P->sc_select = sel; P->sc_node = P->sc_first = P->sc_last = NULL;
+  for (wnode *x = dom_next(sel, sel); x; x = dom_next(x, sel)) {
+    if (x->type != N_ELEM || x->ns != NS_HTML) continue;
+    if (x->tag == P->a_selc) { if (!P->sc_node) P->sc_node = x; }
+    else if (x->tag == A_option) sc_note(P, x);
+  }
+  return 1;
+}
+static wnode *clone_node(parser *P, const wnode *n) {
+  if (n->type == N_ELEM) return clone_element(P, (wnode *)n);
+  if (n->type == N_TEXT) return dom_text(P->doc, n->data, n->len);
+  wnode *c = dom_new(P->doc, n->type);
+  c->data = wstrndup(n->data ? n->data : "", n->len); c->len = n->len; c->caret = n->caret;
+  return c;
+}
+static void sc_fill(parser *P) {
+  wnode *dst = P->sc_node, *src = P->sc_last ? P->sc_last : P->sc_first;
+  if (!dst || !src || dom_attr(P->sc_select, A_multiple)) return;
+  /* copy the option's subtree into a holder first (the option may contain dst); no recursion */
+  wnode *hold = dom_element(P->doc, A_div, NS_HTML), *to = hold;
+  for (const wnode *x = src->first; x && !over_budget(P); ) {
+    wnode *c = clone_node(P, x);
+    dom_append(to, c);
+    if (x->first) { x = x->first; to = c; continue; }
+    while (x != src && !x->next) { x = x->parent; if (x != src) to = to->parent; }
+    if (x == src) break;
+    x = x->next;
+  }
+  /* what dst held may be on the stack of open elements: it is set aside and freed when the parse ends */
+  while (dst->first) orphan(P, dst->first);
+  while (hold->first) dom_append(dst, hold->first);
+  dom_free(hold);
+}
+static void option_popped(parser *P, wnode *o) {
+  wnode *sel = select_of(o, 1);
+  if (!sel || !sc_state(P, sel)) return;
+  sc_note(P, o);
+  if ((P->sc_last ? P->sc_last : P->sc_first) == o) sc_fill(P);
+}
+static void selc_inserted(parser *P, wnode *e) {
+  P->selc_seen = 1;
+  wnode *sel = select_of(e, 0);
+  if (!sel || !sc_state(P, sel)) return;
+  if (!P->sc_node) P->sc_node = e;
+  if (P->sc_node == e) sc_fill(P);
+}
+
+/* --------------------------------------------------------------- dispatcher */
 static void process_mode(parser *P, token *t);
 static int integration_point(const wnode *n) {
   if (n->ns == NS_HTML) return 1;
@@ -1167,8 +1779,44 @@ static int integration_point(const wnode *n) {
   const char *enc = n->tag == A_annotation_xml ? dom_attr(n, A_encoding) : NULL;
   return enc && (wstrieq(enc, "text/html") || wstrieq(enc, "application/xhtml+xml"));
 }
+/* The rules for foreign content (13.2.6.5). c is the adjusted current node. */
+static void foreign(parser *P, token *t, const wnode *c) {
+  if (t->type == TK_TEXT) {
+    for (int i = 0; i < t->text.len; i++) if (t->text.p[i] && !is_space((unsigned char)t->text.p[i])) { P->frameset_ok = 0; break; }
+    if (t->has_nul) {   /* U+0000 becomes U+FFFD here */
+      wbuf b = {0};
+      put_fix(&b, t->text.p, t->text.p + t->text.len);
+      insert_text(P, b.p, b.len);
+      wbuf_free(&b);
+    } else insert_text(P, t->text.p, t->text.len);
+    return;
+  }
+  if (is_cmt(t)) { insert_comment(P, t, NULL); return; }
+  if (t->type == TK_DOCTYPE) return;
+  if (t->type == TK_START) {
+    if (foreign_breakout(t)) {
+      while (P->ns > 1 && !integration_point(cur(P))) pop(P);
+      process_mode(P, t);
+      return;
+    }
+    insert_element(P, t, c->ns);
+    if (t->self_closing) pop(P);
+    return;
+  }
+  /* an end tag */
+  if (t->tag == A_br || t->tag == A_p) {
+    while (P->ns > 1 && !integration_point(cur(P))) pop(P);
+    process_mode(P, t);
+    return;
+  }
+  if (P->ns == 1) return;   /* a fragment whose context is the foreign element */
+  /* the nearest SVG or MathML element with this name (case does not count), if no HTML element is above it */
+  int hb = top_bar(P, SB_HTML);
+  int i = t->tag < P->nnames ? iv_top(&P->fnames[t->tag]) : -1;
+  if (i > hb) { while (P->ns > i) pop(P); return; }
+  process_mode(P, t);
+}
 static void process(parser *P, token *t) {
-  /* foreign content: SVG and MathML */
   wnode *c = cur(P);
   if (P->context && P->ns == 1) c = P->context;   /* the adjusted current node of a fragment */
   if (c && c->ns != NS_HTML && t->type != TK_EOF) {
@@ -1177,51 +1825,45 @@ static void process(parser *P, token *t) {
                       (wstrieq(dom_attr(c, A_encoding), "text/html") || wstrieq(dom_attr(c, A_encoding), "application/xhtml+xml")));
     int text_point = c->ns == NS_MATHML && (c->tag == A_mi || c->tag == A_mo || c->tag == A_mn || c->tag == A_ms || c->tag == A_mtext);
     int html_rules = 0;
-    if (text_point && t->type == TK_START && !wstrieq(t->name ? t->name : "", "mglyph") && !wstrieq(t->name ? t->name : "", "malignmark")) html_rules = 1;
+    if (text_point && t->type == TK_START && strcmp(t->name, "mglyph") && strcmp(t->name, "malignmark")) html_rules = 1;
     if (text_point && t->type == TK_TEXT) html_rules = 1;
     if (c->ns == NS_MATHML && c->tag == A_annotation_xml && t->type == TK_START && t->tag == A_svg) html_rules = 1;
     if (html_point && (t->type == TK_START || t->type == TK_TEXT)) html_rules = 1;
-    if (!html_rules) {
-      if (t->type == TK_TEXT) { insert_text(P, t->text.p, t->text.len); for (int i = 0; i < t->text.len; i++) if (!is_space((unsigned char)t->text.p[i])) P->frameset_ok = 0; return; }
-      if (t->type == TK_COMMENT) { insert_comment(P, t->text.p, t->text.len, NULL); return; }
-      if (t->type == TK_DOCTYPE) return;
-      if (t->type == TK_START) {
-        if (foreign_breakout(t)) {
-          while (P->ns > 1 && !integration_point(cur(P))) pop(P);
-          process_mode(P, t);
-          return;
-        }
-        int ns = c->ns;
-        if (P->context && P->ns == 1) ns = P->context->ns;
-        insert_element(P, t, ns);
-        if (t->self_closing) pop(P);
-        return;
-      }
-      if (t->type == TK_END) {
-        if (t->tag == A_br || t->tag == A_p) { while (P->ns > 1 && !integration_point(cur(P))) pop(P); process_mode(P, t); return; }
-        for (int i = P->ns - 1; i > 0; i--) {
-          wnode *n = P->stack[i];
-          if (n->ns == NS_HTML) break;
-          if (wstrieq(web_atom_str(n->tag), web_atom_str(t->tag))) { while (P->ns > i) pop(P); return; }
-        }
-        /* fall through to the HTML rules */
-      }
-    }
+    if (!html_rules) { foreign(P, t, c); return; }
   }
   process_mode(P, t);
 }
-static void process_mode(parser *P, token *t) { process_rules(P, P->mode, t); }
+static void process_mode(parser *P, token *t) {
+  if (P->mode == IM_IN_BODY) in_body(P, t); else process_rules(P, P->mode, t);
+}
+
+/* Drops the leading white space of a text token. */
+static void drop_lead(token *t, int w) { memmove(t->text.p, t->text.p + w, (size_t)(t->text.len - w) + 1); t->text.len -= w; }
+static int is_table_part(int tag, int with_cells) {
+  switch (tag) {
+  case A_caption: case A_col: case A_colgroup: case A_tbody: case A_tfoot: case A_thead: case A_tr: return 1;
+  case A_td: case A_th: return with_cells;
+  }
+  return 0;
+}
+
 static void process_rules(parser *P, int mode, token *t) {
+  int start = t->type == TK_START, end = t->type == TK_END, tag = t->tag;
   switch (mode) {
   case IM_INITIAL:
-    if (t->type == TK_TEXT) { int w = lead_ws(t); if (w == t->text.len) return; }
-    if (t->type == TK_COMMENT) { insert_comment(P, t->text.p, t->text.len, P->doc->root); return; }
+    if (t->type == TK_TEXT) {
+      int w = lead_ws(t);
+      if (w == t->text.len) return;
+      drop_lead(t, w);
+    }
+    if (is_cmt(t)) { insert_comment(P, t, P->doc->root); return; }
     if (t->type == TK_DOCTYPE) {
       wnode *d = dom_new(P->doc, N_DOCTYPE);
       wbuf b = {0};
       wbuf_put(&b, t->name, t->namelen);
       if (t->has_public || t->has_system) {
-        wbuf_printf(&b, " \"%s\" \"%s\"", t->public_id ? t->public_id : "", t->system_id ? t->system_id : "");
+        wbuf_puts(&b, " \""); wbuf_puts(&b, t->public_id ? t->public_id : "");
+        wbuf_puts(&b, "\" \""); wbuf_puts(&b, t->system_id ? t->system_id : ""); wbuf_putc(&b, '"');
       }
       d->len = b.len; d->data = wbuf_take(&b);
       dom_append(P->doc->root, d);
@@ -1239,19 +1881,19 @@ static void process_rules(parser *P, int mode, token *t) {
     return;
   case IM_BEFORE_HTML:
     if (t->type == TK_DOCTYPE) return;
-    if (t->type == TK_COMMENT) { insert_comment(P, t->text.p, t->text.len, P->doc->root); return; }
+    if (is_cmt(t)) { insert_comment(P, t, P->doc->root); return; }
     if (t->type == TK_TEXT) {
       int w = lead_ws(t);
       if (w == t->text.len) return;
-      memmove(t->text.p, t->text.p + w, (size_t)(t->text.len - w)); t->text.len -= w;
+      drop_lead(t, w);
     }
-    if (t->type == TK_START && t->tag == A_html) {
+    if (start && tag == A_html) {
       wnode *h = create_element(P, t, NS_HTML);
       dom_append(P->doc->root, h); push(P, h);
       P->mode = IM_BEFORE_HEAD;
       return;
     }
-    if (t->type == TK_END && t->tag != A_head && t->tag != A_body && t->tag != A_html && t->tag != A_br) return;
+    if (end && tag != A_head && tag != A_body && tag != A_html && tag != A_br) return;
     { wnode *h = dom_element(P->doc, A_html, NS_HTML); dom_append(P->doc->root, h); push(P, h); }
     P->mode = IM_BEFORE_HEAD;
     process(P, t);
@@ -1260,13 +1902,13 @@ static void process_rules(parser *P, int mode, token *t) {
     if (t->type == TK_TEXT) {
       int w = lead_ws(t);
       if (w == t->text.len) return;
-      memmove(t->text.p, t->text.p + w, (size_t)(t->text.len - w)); t->text.len -= w;
+      drop_lead(t, w);
     }
-    if (t->type == TK_COMMENT) { insert_comment(P, t->text.p, t->text.len, NULL); return; }
+    if (is_cmt(t)) { insert_comment(P, t, NULL); return; }
     if (t->type == TK_DOCTYPE) return;
-    if (t->type == TK_START && t->tag == A_html) { in_body(P, t); return; }
-    if (t->type == TK_START && t->tag == A_head) { P->head = insert_element(P, t, NS_HTML); P->mode = IM_IN_HEAD; return; }
-    if (t->type == TK_END && t->tag != A_head && t->tag != A_body && t->tag != A_html && t->tag != A_br) return;
+    if (start && tag == A_html) { in_body(P, t); return; }
+    if (start && tag == A_head) { P->head = insert_element(P, t, NS_HTML); P->mode = IM_IN_HEAD; return; }
+    if (end && tag != A_head && tag != A_body && tag != A_html && tag != A_br) return;
     P->head = insert_html(P, A_head);
     P->mode = IM_IN_HEAD;
     process(P, t);
@@ -1276,20 +1918,37 @@ static void process_rules(parser *P, int mode, token *t) {
       int w = lead_ws(t);
       insert_text(P, t->text.p, w);
       if (w == t->text.len) return;
-      memmove(t->text.p, t->text.p + w, (size_t)(t->text.len - w)); t->text.len -= w;
-    } else if (t->type == TK_COMMENT) { insert_comment(P, t->text.p, t->text.len, NULL); return; }
+      drop_lead(t, w);
+    } else if (is_cmt(t)) { insert_comment(P, t, NULL); return; }
     else if (t->type == TK_DOCTYPE) return;
-    else if (t->type == TK_START) {
-      if (t->tag == A_html) { in_body(P, t); return; }
+    else if (start) {
+      if (tag == A_html) { in_body(P, t); return; }
       if (in_head_start(P, t)) return;
-      if (t->tag == A_head) return;
-    } else if (t->type == TK_END) {
-      if (t->tag == A_head) { pop(P); P->mode = IM_AFTER_HEAD; return; }
-      if (t->tag == A_template_) { end_template(P); return; }
-      if (t->tag != A_body && t->tag != A_html && t->tag != A_br) return;
+      if (tag == A_head) return;
+    } else if (end) {
+      if (tag == A_head) { pop(P); P->mode = IM_AFTER_HEAD; return; }
+      if (tag == A_template_) { end_template(P); return; }
+      if (tag != A_body && tag != A_html && tag != A_br) return;
     }
     pop(P);
     P->mode = IM_AFTER_HEAD;
+    process(P, t);
+    return;
+  case IM_IN_HEAD_NOSCRIPT:   /* only with scripting off */
+    if (t->type == TK_DOCTYPE) return;
+    if (start && tag == A_html) { in_body(P, t); return; }
+    if (end && tag == A_noscript) { pop(P); P->mode = IM_IN_HEAD; return; }
+    if (t->type == TK_TEXT) {
+      int w = lead_ws(t);
+      insert_text(P, t->text.p, w);
+      if (w == t->text.len) return;
+      drop_lead(t, w);
+    } else if (is_cmt(t)) { insert_comment(P, t, NULL); return; }
+    else if (start && (tag == A_basefont || tag == A_bgsound || tag == A_link || tag == A_meta || tag == A_noframes || tag == A_style)) { process_rules(P, IM_IN_HEAD, t); return; }
+    else if (start && (tag == A_head || tag == A_noscript)) return;
+    else if (end && tag != A_br) return;
+    pop(P);   /* anything else: the noscript ends here */
+    P->mode = IM_IN_HEAD;
     process(P, t);
     return;
   case IM_AFTER_HEAD:
@@ -1297,14 +1956,14 @@ static void process_rules(parser *P, int mode, token *t) {
       int w = lead_ws(t);
       insert_text(P, t->text.p, w);
       if (w == t->text.len) return;
-      memmove(t->text.p, t->text.p + w, (size_t)(t->text.len - w)); t->text.len -= w;
-    } else if (t->type == TK_COMMENT) { insert_comment(P, t->text.p, t->text.len, NULL); return; }
+      drop_lead(t, w);
+    } else if (is_cmt(t)) { insert_comment(P, t, NULL); return; }
     else if (t->type == TK_DOCTYPE) return;
-    else if (t->type == TK_START) {
-      if (t->tag == A_html) { in_body(P, t); return; }
-      if (t->tag == A_body) { insert_element(P, t, NS_HTML); P->frameset_ok = 0; P->mode = IM_IN_BODY; return; }
-      if (t->tag == A_frameset) { insert_element(P, t, NS_HTML); P->mode = IM_IN_FRAMESET; return; }
-      switch (t->tag) {
+    else if (start) {
+      if (tag == A_html) { in_body(P, t); return; }
+      if (tag == A_body) { insert_element(P, t, NS_HTML); P->frameset_ok = 0; P->mode = IM_IN_BODY; return; }
+      if (tag == A_frameset) { insert_element(P, t, NS_HTML); P->mode = IM_IN_FRAMESET; return; }
+      switch (tag) {
       case A_base: case A_basefont: case A_bgsound: case A_link: case A_meta: case A_noframes: case A_script:
       case A_style: case A_template_: case A_title:
         if (P->head) push(P, P->head);
@@ -1313,25 +1972,22 @@ static void process_rules(parser *P, int mode, token *t) {
         return;
       case A_head: return;
       }
-    } else if (t->type == TK_END) {
-      if (t->tag == A_template_) { end_template(P); return; }
-      if (t->tag != A_body && t->tag != A_html && t->tag != A_br) return;
+    } else if (end) {
+      if (tag == A_template_) { end_template(P); return; }
+      if (tag != A_body && tag != A_html && tag != A_br) return;
     }
+    /* a body nobody wrote: nothing so far was body content, so frameset-ok is
+     * "ok" again (a <template> in the head turned it off) */
     insert_html(P, A_body);
+    P->frameset_ok = 1;
     P->mode = IM_IN_BODY;
     process(P, t);
     return;
   case IM_IN_BODY: in_body(P, t); return;
   case IM_TEXT:
-    if (t->type == TK_TEXT) {
-      const char *s = t->text.p; int n = t->text.len;
-      if (P->ignore_lf) { P->ignore_lf = 0; if (n && s[0] == '\n') { s++; n--; } }
-      insert_text(P, s, n);
-      return;
-    }
-    P->ignore_lf = 0;
+    if (t->type == TK_TEXT) { insert_text(P, t->text.p, t->text.len); return; }
     if (t->type == TK_EOF) { pop(P); P->mode = P->orig_mode; process(P, t); return; }
-    if (t->type == TK_END) { pop(P); P->mode = P->orig_mode; }
+    if (end) { pop(P); P->mode = P->orig_mode; }
     return;
   case IM_IN_TABLE:
     if (t->type == TK_TEXT && cur(P) && cur(P)->ns == NS_HTML &&
@@ -1342,10 +1998,10 @@ static void process_rules(parser *P, int mode, token *t) {
       process(P, t);
       return;
     }
-    if (t->type == TK_COMMENT) { insert_comment(P, t->text.p, t->text.len, NULL); return; }
+    if (is_cmt(t)) { insert_comment(P, t, NULL); return; }
     if (t->type == TK_DOCTYPE) return;
-    if (t->type == TK_START) {
-      switch (t->tag) {
+    if (start) {
+      switch (tag) {
       case A_caption: clear_to_table_context(P, 0); afe_marker(P); insert_element(P, t, NS_HTML); P->mode = IM_IN_CAPTION; return;
       case A_colgroup: clear_to_table_context(P, 0); insert_element(P, t, NS_HTML); P->mode = IM_IN_COLGROUP; return;
       case A_col: clear_to_table_context(P, 0); insert_html(P, A_colgroup); P->mode = IM_IN_COLGROUP; process(P, t); return;
@@ -1363,12 +2019,13 @@ static void process_rules(parser *P, int mode, token *t) {
         break;
       }
       case A_form:
-        if (P->form) return;
-        P->form = insert_element(P, t, NS_HTML); pop(P);
+        if (P->form && !P->ntm) return;
+        { wnode *f = insert_element(P, t, NS_HTML); if (!P->ntm) P->form = f; }
+        pop(P);
         return;
       }
-    } else if (t->type == TK_END) {
-      switch (t->tag) {
+    } else if (end) {
+      switch (tag) {
       case A_table:
         if (!in_scope(P, A_table, SC_TABLE)) return;
         pop_until(P, A_table); reset_mode(P);
@@ -1382,6 +2039,7 @@ static void process_rules(parser *P, int mode, token *t) {
     return;
   case IM_IN_TABLE_TEXT:
     if (t->type == TK_TEXT) {
+      if (t->has_nul) strip_nul(t);
       wbuf_put(&P->table_text, t->text.p, t->text.len);
       for (int i = 0; i < t->text.len; i++) if (!is_space((unsigned char)t->text.p[i])) P->table_text_nonspace = 1;
       return;
@@ -1391,7 +2049,7 @@ static void process_rules(parser *P, int mode, token *t) {
         token tt = {0};
         tt.type = TK_TEXT;
         wbuf_put(&tt.text, P->table_text.p, P->table_text.len);
-        P->foster = 1; in_body(P, &tt); P->foster = 0;
+        in_table_anything_else(P, &tt);
         wbuf_free(&tt.text);
       } else insert_text(P, P->table_text.p, P->table_text.len);
       P->table_text.len = 0;
@@ -1400,16 +2058,14 @@ static void process_rules(parser *P, int mode, token *t) {
     process(P, t);
     return;
   case IM_IN_CAPTION:
-    if ((t->type == TK_END && t->tag == A_caption) ||
-        (t->type == TK_START && (t->tag == A_caption || t->tag == A_col || t->tag == A_colgroup || t->tag == A_tbody || t->tag == A_td || t->tag == A_tfoot || t->tag == A_th || t->tag == A_thead || t->tag == A_tr)) ||
-        (t->type == TK_END && t->tag == A_table)) {
+    if ((end && tag == A_caption) || (start && is_table_part(tag, 1)) || (end && tag == A_table)) {
       if (!in_scope(P, A_caption, SC_TABLE)) return;
       implied_end(P, 0); pop_until(P, A_caption); afe_clear_to_marker(P);
       P->mode = IM_IN_TABLE;
-      if (!(t->type == TK_END && t->tag == A_caption)) process(P, t);
+      if (!(end && tag == A_caption)) process(P, t);
       return;
     }
-    if (t->type == TK_END && (t->tag == A_body || t->tag == A_col || t->tag == A_colgroup || t->tag == A_html || t->tag == A_tbody || t->tag == A_td || t->tag == A_tfoot || t->tag == A_th || t->tag == A_thead || t->tag == A_tr)) return;
+    if (end && (tag == A_body || tag == A_html || (is_table_part(tag, 1) && tag != A_caption))) return;
     in_body(P, t);
     return;
   case IM_IN_COLGROUP:
@@ -1417,173 +2073,190 @@ static void process_rules(parser *P, int mode, token *t) {
       int w = lead_ws(t);
       insert_text(P, t->text.p, w);
       if (w == t->text.len) return;
-      memmove(t->text.p, t->text.p + w, (size_t)(t->text.len - w)); t->text.len -= w;
-    } else if (t->type == TK_COMMENT) { insert_comment(P, t->text.p, t->text.len, NULL); return; }
+      drop_lead(t, w);
+    } else if (is_cmt(t)) { insert_comment(P, t, NULL); return; }
     else if (t->type == TK_DOCTYPE) return;
-    else if (t->type == TK_START && t->tag == A_html) { in_body(P, t); return; }
-    else if (t->type == TK_START && t->tag == A_col) { insert_element(P, t, NS_HTML); pop(P); return; }
-    else if (t->type == TK_END && t->tag == A_colgroup) { if (cur_is(P, A_colgroup)) { pop(P); P->mode = IM_IN_TABLE; } return; }
-    else if (t->type == TK_END && t->tag == A_col) return;
+    else if (start && tag == A_html) { in_body(P, t); return; }
+    else if (start && tag == A_col) { insert_element(P, t, NS_HTML); pop(P); return; }
+    else if (end && tag == A_colgroup) { if (cur_is(P, A_colgroup)) { pop(P); P->mode = IM_IN_TABLE; } return; }
+    else if (end && tag == A_col) return;
+    else if (start && tag == A_template_) { in_head_start(P, t); return; }
+    else if (end && tag == A_template_) { end_template(P); return; }
     else if (t->type == TK_EOF) { in_body(P, t); return; }
     if (!cur_is(P, A_colgroup)) return;
     pop(P); P->mode = IM_IN_TABLE; process(P, t);
     return;
   case IM_IN_TBODY:
-    if (t->type == TK_START && t->tag == A_tr) { clear_to_table_context(P, 1); insert_element(P, t, NS_HTML); P->mode = IM_IN_ROW; return; }
-    if (t->type == TK_START && (t->tag == A_th || t->tag == A_td)) { clear_to_table_context(P, 1); insert_html(P, A_tr); P->mode = IM_IN_ROW; process(P, t); return; }
-    if (t->type == TK_END && (t->tag == A_tbody || t->tag == A_tfoot || t->tag == A_thead)) {
-      if (!in_scope(P, t->tag, SC_TABLE)) return;
+    if (start && tag == A_tr) { clear_to_table_context(P, 1); insert_element(P, t, NS_HTML); P->mode = IM_IN_ROW; return; }
+    if (start && (tag == A_th || tag == A_td)) { clear_to_table_context(P, 1); insert_html(P, A_tr); P->mode = IM_IN_ROW; process(P, t); return; }
+    if (end && (tag == A_tbody || tag == A_tfoot || tag == A_thead)) {
+      if (!in_scope(P, tag, SC_TABLE)) return;
       clear_to_table_context(P, 1); pop(P); P->mode = IM_IN_TABLE;
       return;
     }
-    if ((t->type == TK_START && (t->tag == A_caption || t->tag == A_col || t->tag == A_colgroup || t->tag == A_tbody || t->tag == A_tfoot || t->tag == A_thead)) ||
-        (t->type == TK_END && t->tag == A_table)) {
+    if ((start && is_table_part(tag, 0) && tag != A_tr) || (end && tag == A_table)) {
       if (!in_scope(P, A_tbody, SC_TABLE) && !in_scope(P, A_thead, SC_TABLE) && !in_scope(P, A_tfoot, SC_TABLE)) return;
       clear_to_table_context(P, 1); pop(P); P->mode = IM_IN_TABLE; process(P, t);
       return;
     }
-    if (t->type == TK_END && (t->tag == A_body || t->tag == A_caption || t->tag == A_col || t->tag == A_colgroup || t->tag == A_html || t->tag == A_td || t->tag == A_th || t->tag == A_tr)) return;
-    process_in(P, IM_IN_TABLE, t);
+    if (end && (tag == A_body || tag == A_caption || tag == A_col || tag == A_colgroup || tag == A_html || tag == A_td || tag == A_th || tag == A_tr)) return;
+    process_rules(P, IM_IN_TABLE, t);
     return;
   case IM_IN_ROW:
-    if (t->type == TK_START && (t->tag == A_th || t->tag == A_td)) {
+    if (start && (tag == A_th || tag == A_td)) {
       clear_to_table_context(P, 2); insert_element(P, t, NS_HTML); P->mode = IM_IN_CELL; afe_marker(P);
       return;
     }
-    if (t->type == TK_END && t->tag == A_tr) {
+    if (end && tag == A_tr) {
       if (!in_scope(P, A_tr, SC_TABLE)) return;
       clear_to_table_context(P, 2); pop(P); P->mode = IM_IN_TBODY;
       return;
     }
-    if ((t->type == TK_START && (t->tag == A_caption || t->tag == A_col || t->tag == A_colgroup || t->tag == A_tbody || t->tag == A_tfoot || t->tag == A_thead || t->tag == A_tr)) ||
-        (t->type == TK_END && t->tag == A_table)) {
+    if ((start && is_table_part(tag, 0)) || (end && tag == A_table)) {
       if (!in_scope(P, A_tr, SC_TABLE)) return;
       clear_to_table_context(P, 2); pop(P); P->mode = IM_IN_TBODY; process(P, t);
       return;
     }
-    if (t->type == TK_END && (t->tag == A_tbody || t->tag == A_tfoot || t->tag == A_thead)) {
-      if (!in_scope(P, t->tag, SC_TABLE) || !in_scope(P, A_tr, SC_TABLE)) return;
+    if (end && (tag == A_tbody || tag == A_tfoot || tag == A_thead)) {
+      if (!in_scope(P, tag, SC_TABLE) || !in_scope(P, A_tr, SC_TABLE)) return;
       clear_to_table_context(P, 2); pop(P); P->mode = IM_IN_TBODY; process(P, t);
       return;
     }
-    if (t->type == TK_END && (t->tag == A_body || t->tag == A_caption || t->tag == A_col || t->tag == A_colgroup || t->tag == A_html || t->tag == A_td || t->tag == A_th)) return;
-    process_in(P, IM_IN_TABLE, t);
+    if (end && (tag == A_body || tag == A_caption || tag == A_col || tag == A_colgroup || tag == A_html || tag == A_td || tag == A_th)) return;
+    process_rules(P, IM_IN_TABLE, t);
     return;
   case IM_IN_CELL:
-    if (t->type == TK_END && (t->tag == A_td || t->tag == A_th)) {
-      if (!in_scope(P, t->tag, SC_TABLE)) return;
-      implied_end(P, 0); pop_until(P, t->tag); afe_clear_to_marker(P); P->mode = IM_IN_ROW;
+    if (end && (tag == A_td || tag == A_th)) {
+      if (!in_scope(P, tag, SC_TABLE)) return;
+      implied_end(P, 0); pop_until(P, tag); afe_clear_to_marker(P); P->mode = IM_IN_ROW;
       return;
     }
-    if (t->type == TK_START && (t->tag == A_caption || t->tag == A_col || t->tag == A_colgroup || t->tag == A_tbody || t->tag == A_td || t->tag == A_tfoot || t->tag == A_th || t->tag == A_thead || t->tag == A_tr)) {
+    if (start && is_table_part(tag, 1)) {
       if (!in_scope(P, A_td, SC_TABLE) && !in_scope(P, A_th, SC_TABLE)) return;
       close_cell(P); process(P, t);
       return;
     }
-    if (t->type == TK_END && (t->tag == A_body || t->tag == A_caption || t->tag == A_col || t->tag == A_colgroup || t->tag == A_html)) return;
-    if (t->type == TK_END && (t->tag == A_table || t->tag == A_tbody || t->tag == A_tfoot || t->tag == A_thead || t->tag == A_tr)) {
-      if (!in_scope(P, t->tag, SC_TABLE)) return;
+    if (end && (tag == A_body || tag == A_caption || tag == A_col || tag == A_colgroup || tag == A_html)) return;
+    if (end && (tag == A_table || tag == A_tbody || tag == A_tfoot || tag == A_thead || tag == A_tr)) {
+      if (!in_scope(P, tag, SC_TABLE)) return;
       close_cell(P); process(P, t);
       return;
     }
     in_body(P, t);
     return;
-  case IM_IN_SELECT: case IM_IN_SELECT_IN_TABLE:
-    if (mode == IM_IN_SELECT_IN_TABLE) {
-      int table_tag = t->tag == A_caption || t->tag == A_table || t->tag == A_tbody || t->tag == A_tfoot || t->tag == A_thead || t->tag == A_tr || t->tag == A_td || t->tag == A_th;
-      if (t->type == TK_START && table_tag) { pop_until(P, A_select); reset_mode(P); process(P, t); return; }
-      if (t->type == TK_END && table_tag) { if (!in_scope(P, t->tag, SC_TABLE)) return; pop_until(P, A_select); reset_mode(P); process(P, t); return; }
-    }
-    if (t->type == TK_TEXT) { insert_text(P, t->text.p, t->text.len); return; }
-    if (t->type == TK_COMMENT) { insert_comment(P, t->text.p, t->text.len, NULL); return; }
-    if (t->type == TK_DOCTYPE) return;
-    if (t->type == TK_EOF) { in_body(P, t); return; }
-    if (t->type == TK_START) {
-      switch (t->tag) {
-      case A_html: in_body(P, t); return;
-      case A_option: if (cur_is(P, A_option)) pop(P); insert_element(P, t, NS_HTML); return;
-      case A_optgroup: if (cur_is(P, A_option)) pop(P); if (cur_is(P, A_optgroup)) pop(P); insert_element(P, t, NS_HTML); return;
-      case A_hr: if (cur_is(P, A_option)) pop(P); if (cur_is(P, A_optgroup)) pop(P); insert_element(P, t, NS_HTML); pop(P); return;
-      case A_select: if (!in_scope(P, A_select, SC_SELECT)) return; pop_until(P, A_select); reset_mode(P); return;
-      case A_input: case A_keygen: case A_textarea:
-        if (!in_scope(P, A_select, SC_SELECT)) return;
-        pop_until(P, A_select); reset_mode(P); process(P, t);
-        return;
-      case A_script: case A_template_: in_head_start(P, t); return;
+  case IM_IN_TEMPLATE:
+    if (t->type == TK_TEXT || is_cmt(t) || t->type == TK_DOCTYPE) { in_body(P, t); return; }
+    if (start) {
+      int m = IM_IN_BODY;
+      switch (tag) {
+      case A_base: case A_basefont: case A_bgsound: case A_link: case A_meta: case A_noframes: case A_script:
+      case A_style: case A_template_: case A_title:
+        in_head_start(P, t); return;
+      case A_caption: case A_colgroup: case A_tbody: case A_tfoot: case A_thead: m = IM_IN_TABLE; break;
+      case A_col: m = IM_IN_COLGROUP; break;
+      case A_tr: m = IM_IN_TBODY; break;
+      case A_td: case A_th: m = IM_IN_ROW; break;
       }
+      /* the first tag in a template says how the rest of it is parsed */
+      if (P->ntm) P->tmodes[P->ntm - 1] = m;
+      P->mode = m;
+      process(P, t);
       return;
     }
-    if (t->type == TK_END) {
-      switch (t->tag) {
-      case A_optgroup:
-        if (cur_is(P, A_option) && P->ns > 1 && html_is(P->stack[P->ns - 2], A_optgroup)) pop(P);
-        if (cur_is(P, A_optgroup)) pop(P);
-        return;
-      case A_option: if (cur_is(P, A_option)) pop(P); return;
-      case A_select: if (!in_scope(P, A_select, SC_SELECT)) return; pop_until(P, A_select); reset_mode(P); return;
-      case A_template_: end_template(P); return;
-      }
+    if (end) { if (tag == A_template_) end_template(P); return; }
+    /* the end of input: every open template ends (a loop: templates nest to any depth) */
+    if (none_open(P, A_template_)) { P->stopped = 1; return; }
+    while (!none_open(P, A_template_)) {
+      pop_until(P, A_template_); afe_clear_to_marker(P);
+      if (P->ntm) P->ntm--;
     }
+    reset_mode(P);
+    process(P, t);
     return;
   case IM_AFTER_BODY:
     if (t->type == TK_TEXT && lead_ws(t) == t->text.len) { in_body(P, t); return; }
-    if (t->type == TK_COMMENT) { insert_comment(P, t->text.p, t->text.len, P->stack[0]); return; }
+    if (is_cmt(t)) { insert_comment(P, t, P->stack[0]); return; }
     if (t->type == TK_DOCTYPE) return;
-    if (t->type == TK_START && t->tag == A_html) { in_body(P, t); return; }
-    if (t->type == TK_END && t->tag == A_html) { P->mode = IM_AFTER_AFTER_BODY; return; }
+    if (start && tag == A_html) { in_body(P, t); return; }
+    if (end && tag == A_html) { if (!P->context) P->mode = IM_AFTER_AFTER_BODY; return; }
     if (t->type == TK_EOF) { P->stopped = 1; return; }
     P->mode = IM_IN_BODY; process(P, t);
     return;
-  case IM_IN_FRAMESET:
-    if (t->type == TK_TEXT) {
+  case IM_IN_FRAMESET: case IM_AFTER_FRAMESET:
+    if (t->type == TK_TEXT) {   /* only the white space counts */
       wbuf ws = {0};
       for (int i = 0; i < t->text.len; i++) if (is_space((unsigned char)t->text.p[i])) wbuf_putc(&ws, t->text.p[i]);
       insert_text(P, ws.p, ws.len); wbuf_free(&ws);
       return;
     }
-    if (t->type == TK_COMMENT) { insert_comment(P, t->text.p, t->text.len, NULL); return; }
-    if (t->type == TK_START) {
-      if (t->tag == A_html) { in_body(P, t); return; }
-      if (t->tag == A_frameset) { insert_element(P, t, NS_HTML); return; }
-      if (t->tag == A_frame) { insert_element(P, t, NS_HTML); pop(P); return; }
-      if (t->tag == A_noframes) { in_head_start(P, t); return; }
-    }
-    if (t->type == TK_END && t->tag == A_frameset) {
-      if (P->ns > 1) pop(P);
-      if (!cur_is(P, A_frameset)) P->mode = IM_AFTER_FRAMESET;
+    if (is_cmt(t)) { insert_comment(P, t, NULL); return; }
+    if (t->type == TK_EOF) { P->stopped = 1; return; }
+    if (start && tag == A_html) { in_body(P, t); return; }
+    if (start && tag == A_noframes) { in_head_start(P, t); return; }
+    if (mode == IM_AFTER_FRAMESET) {
+      if (end && tag == A_html) P->mode = IM_AFTER_AFTER_FRAMESET;
       return;
     }
-    if (t->type == TK_EOF) P->stopped = 1;
-    return;
-  case IM_AFTER_FRAMESET:
-    if (t->type == TK_TEXT) { process_in(P, IM_IN_FRAMESET, t); return; }
-    if (t->type == TK_COMMENT) { insert_comment(P, t->text.p, t->text.len, NULL); return; }
-    if (t->type == TK_START && t->tag == A_html) { in_body(P, t); return; }
-    if (t->type == TK_START && t->tag == A_noframes) { in_head_start(P, t); return; }
-    if (t->type == TK_END && t->tag == A_html) { P->mode = IM_AFTER_AFTER_FRAMESET; return; }
-    if (t->type == TK_EOF) P->stopped = 1;
+    if (start && tag == A_frameset) { insert_element(P, t, NS_HTML); return; }
+    if (start && tag == A_frame) { insert_element(P, t, NS_HTML); pop(P); return; }
+    if (end && tag == A_frameset) {
+      if (P->ns <= 1) return;   /* the root of a fragment stays */
+      pop(P);
+      if (!P->context && !cur_is(P, A_frameset)) P->mode = IM_AFTER_FRAMESET;
+    }
     return;
   case IM_AFTER_AFTER_BODY: case IM_AFTER_AFTER_FRAMESET:
-    if (t->type == TK_COMMENT) { insert_comment(P, t->text.p, t->text.len, P->doc->root); return; }
-    if (t->type == TK_DOCTYPE || (t->type == TK_TEXT && lead_ws(t) == t->text.len) || (t->type == TK_START && t->tag == A_html)) { in_body(P, t); return; }
+    if (is_cmt(t)) { insert_comment(P, t, P->doc->root); return; }
+    if (t->type == TK_DOCTYPE || (start && tag == A_html)) { in_body(P, t); return; }
     if (t->type == TK_EOF) { P->stopped = 1; return; }
-    if (P->mode == IM_AFTER_AFTER_FRAMESET) { if (t->type == TK_START && t->tag == A_noframes) in_head_start(P, t); return; }
+    if (mode == IM_AFTER_AFTER_FRAMESET) {
+      if (t->type == TK_TEXT) {   /* the white space goes in, the rest is ignored */
+        int k = 0;
+        for (int i = 0; i < t->text.len; i++) if (is_space((unsigned char)t->text.p[i])) t->text.p[k++] = t->text.p[i];
+        t->text.len = k; t->text.p[k] = 0; t->has_nul = 0;
+        if (k) in_body(P, t);
+      } else if (start && tag == A_noframes) in_head_start(P, t);
+      return;
+    }
+    if (t->type == TK_TEXT && lead_ws(t) == t->text.len) { in_body(P, t); return; }
     P->mode = IM_IN_BODY; process(P, t);
     return;
   }
 }
 
+/* The parse ends early, leaving the tree it has, when the program asks it to
+ * stop (web_poll_stop: the window is closing, Escape during a load) or when
+ * the document reaches PARSE_MAX_NODES. */
 static void run(parser *P) {
+  P->node_limit = dom_live + PARSE_MAX_NODES;
   while (!P->stopped) {
+    if (web_poll_stop() || over_budget(P)) break;   /* web_poll_stop: a long document, the rest of UC.OS gets its turn */
     wnode *c = cur(P);
     if (P->context && P->ns == 1) c = P->context;
     P->z.foreign = c && c->ns != NS_HTML;
     next_token(&P->z);
     token *t = &P->z.t;
-    if (t->type == TK_START && dom_is_void(t->tag)) t->self_closing = 0;
+    if (P->ignore_lf) {   /* a newline right after <pre>, <listing>, <textarea> */
+      P->ignore_lf = 0;
+      if (t->type == TK_TEXT && t->text.p[0] == '\n') {
+        memmove(t->text.p, t->text.p + 1, (size_t)t->text.len); t->text.len--;
+        if (!t->text.len) continue;
+      }
+    }
     process(P, t);
     if (t->type == TK_EOF) break;
   }
+  if (P->selc_seen) while (P->ns) pop(P);   /* the parse stops: an option still open counts as ended */
+}
+static int cmp_ptr(const void *a, const void *b) {
+  const wnode *x = *(wnode *const *)a, *y = *(wnode *const *)b;
+  return x < y ? -1 : x > y;
+}
+static void parser_init(parser *P, wdoc *d, const char *s, int n) {
+  P->doc = d;
+  P->z.s = P->z.p = s; P->z.e = s + n;
+  P->z.xml = d->xml;
+  P->a_selc = atom("selectedcontent", 15);
 }
 static void parser_free(parser *P) {
   for (int i = 0; i < P->ns; i++) P->stack[i]->state &= (unsigned char)~ST_OPEN;
@@ -1591,21 +2264,32 @@ static void parser_free(parser *P) {
   free(P->z.t.attrs);
   wbuf_free(&P->z.t.text);
   free(P->stack);
-  free(P->afe);
+  free(P->kbits); free(P->keys);
+  for (int k = 0; k < SB_COUNT; k++) free(P->bars[k].v);
+  for (int i = 0; i < P->nnames; i++) { free(P->names[i].v); free(P->fnames[i].v); }
+  free(P->names); free(P->fnames);
+  free(P->afe); free(P->afe_key); free(P->ck); free(P->cc); free(P->lk); free(P->lc);
+  free(P->tmodes);
   wbuf_free(&P->table_text);
-  for (int i = 0; i < P->norphans; i++) dom_free(P->orphans[i]);
+  /* what was taken out of the tree and not put back since (a node may be listed twice) */
+  if (P->norphans > 1) qsort(P->orphans, (size_t)P->norphans, sizeof *P->orphans, cmp_ptr);
+  for (int i = 0; i < P->norphans; i++)
+    if ((!i || P->orphans[i] != P->orphans[i - 1]) && !P->orphans[i]->parent) dom_free(P->orphans[i]);
   free(P->orphans);
 }
 
-wdoc *html_parse(const char *bytes, int len, const char *url, const char *charset) {
+wdoc *html_parse(const char *bytes, int len, const char *url, const char *charset) { return html_parse_with(bytes, len, url, charset, 0); }
+wdoc *html_parse_with(const char *bytes, int len, const char *url, const char *charset, int flags) {
   int n;
-  char *s = html_decode(bytes, len, charset, &n);
+  char *s = decode(bytes, len, charset, &n, 0);
   wdoc *d = calloc(1, sizeof *d);
+  if (!d) abort();
+  d->noscript = (flags & HTML_NOSCRIPT) != 0;
+  d->xml = (flags & HTML_XML) != 0;
   d->url = url ? wstrndup(url, (int)strlen(url)) : NULL;
   d->root = dom_new(d, N_DOC);
   parser P = {0};
-  P.doc = d;
-  P.z.s = P.z.p = s; P.z.e = s + n;
+  parser_init(&P, d, s, n);
   P.frameset_ok = 1;
   run(&P);
   /* the document always has html, head and body */
@@ -1637,18 +2321,34 @@ wdoc *html_parse(const char *bytes, int len, const char *url, const char *charse
 void html_parse_fragment(wnode *parent, const char *s, int len) {
   wdoc *d = parent->doc;
   wnode *root = dom_element(d, A_html, NS_HTML);
+  /* the input stream: CR LF and a lone CR are LF */
+  char *copy = NULL;
+  if (len > 0 && memchr(s, '\r', (size_t)len)) {
+    copy = malloc((size_t)len);
+    if (!copy) abort();
+    int k = 0;
+    for (int i = 0; i < len; i++) {
+      if (s[i] != '\r') { copy[k++] = s[i]; continue; }
+      copy[k++] = '\n';
+      if (i + 1 < len && s[i + 1] == '\n') i++;
+    }
+    s = copy; len = k;
+  }
   parser P = {0};
-  P.doc = d;
-  P.z.s = P.z.p = s; P.z.e = s + len;
+  parser_init(&P, d, s, len);
   P.frameset_ok = 0;
   P.context = parent;
   push(&P, root);
+  /* No start tag came out of this tokenizer, so no end tag ends the raw text
+   * of the context element: "</title>" in a title's innerHTML is text. */
   if (parent->ns == NS_HTML) {
     switch (parent->tag) {
-    case A_title: case A_textarea: P.z.state = TS_RCDATA; P.z.last_start = parent->tag; break;
-    case A_style: case A_xmp: case A_iframe: case A_noembed: case A_noframes: case A_noscript: P.z.state = TS_RAWTEXT; P.z.last_start = parent->tag; break;
-    case A_script: P.z.state = TS_SCRIPT; P.z.last_start = parent->tag; break;
+    case A_title: case A_textarea: P.z.state = TS_RCDATA; break;
+    case A_noscript: if (!d->noscript) P.z.state = TS_RAWTEXT; break;   /* scripting off: markup */
+    case A_style: case A_xmp: case A_iframe: case A_noembed: case A_noframes: P.z.state = TS_RAWTEXT; break;
+    case A_script: P.z.state = TS_SCRIPT; break;
     case A_plaintext: P.z.state = TS_PLAINTEXT; break;
+    case A_template_: tm_push(&P, IM_IN_TEMPLATE); break;
     }
   }
   for (wnode *f = parent; f; f = f->parent) if (html_is(f, A_form)) { P.form = f; break; }
@@ -1657,4 +2357,5 @@ void html_parse_fragment(wnode *parent, const char *s, int len) {
   while (root->first) dom_append(parent, root->first);
   parser_free(&P);   /* first: it clears marks on the stack, which holds root */
   dom_free(root);
+  free(copy);
 }

@@ -17,10 +17,27 @@
 #define SMALL_MAX 512
 #define CHUNK (64 * 1024)
 
-static void oom(void) {
+void jm_oom(void) {
   static const char m[] = "libjs: out of memory\n";
   fwrite(m, 1, sizeof m - 1, stderr);
   abort();
+}
+#define oom jm_oom
+
+void *jm_xmalloc(size_t n) {
+  void *p = malloc(n ? n : 1);
+  if (!p) oom();
+  return p;
+}
+void *jm_xcalloc(size_t n, size_t size) {
+  void *p = calloc(n ? n : 1, size ? size : 1);
+  if (!p) oom();
+  return p;
+}
+void *jm_xrealloc(void *p, size_t n) {
+  void *q = realloc(p, n ? n : 1);
+  if (!q) oom();
+  return q;
 }
 
 void *jm_alloc(js_rt *rt, size_t n) {
@@ -33,16 +50,16 @@ void *jm_alloc(js_rt *rt, size_t n) {
     size_t c = n >> 3;
     void *p = rt->freel[c];
     if (p) { rt->freel[c] = *(void **)p; return p; }
-    if (rt->bump + n > rt->bump_end) {
+    /* compared as integers: before the first chunk both pointers are NULL,
+     * and NULL + n is undefined behaviour */
+    size_t rest = (uintptr_t)rt->bump_end - (uintptr_t)rt->bump;
+    if (n > rest) {
       /* give the rest of the old chunk to a free list so it is not lost */
-      size_t rest = rt->bump_end - rt->bump;
       if (rest >= 8 && rt->bump) { *(void **)rt->bump = rt->freel[rest >> 3]; rt->freel[rest >> 3] = rt->bump; }
-      char *ch = malloc(CHUNK);
-      if (!ch) oom();
+      char *ch = jm_xmalloc(CHUNK);
       if (rt->nchunks == rt->chunkcap) {
         rt->chunkcap = rt->chunkcap ? rt->chunkcap * 2 : 64;
-        rt->chunks = realloc(rt->chunks, rt->chunkcap * sizeof(void *));
-        if (!rt->chunks) oom();
+        rt->chunks = jm_xrealloc(rt->chunks, rt->chunkcap * sizeof(void *));
       }
       rt->chunks[rt->nchunks++] = ch;
       rt->bump = ch; rt->bump_end = ch + CHUNK;
@@ -65,6 +82,12 @@ void jm_free(js_rt *rt, void *p, size_t n) {
   if (n <= SMALL_MAX) { *(void **)p = rt->freel[n >> 3]; rt->freel[n >> 3] = p; return; }
 #endif
   free(p);
+}
+
+void jm_adopt(js_rt *rt, size_t n) {
+  n = (n + 7) & ~(size_t)7;
+  rt->heap_bytes += n;
+  rt->since_gc += n;
 }
 
 void *jm_realloc(js_rt *rt, void *p, size_t old, size_t n) {
@@ -97,8 +120,7 @@ void *gc_new(js_rt *rt, size_t n, int type) {
 void tmp_push(js_rt *rt, jsval v) {
   if (rt->ntmp == rt->tmpcap) {
     rt->tmpcap = rt->tmpcap ? rt->tmpcap * 2 : 256;
-    rt->tmp = realloc(rt->tmp, rt->tmpcap * sizeof(jsval));
-    if (!rt->tmp) oom();
+    rt->tmp = jm_xrealloc(rt->tmp, rt->tmpcap * sizeof(jsval));
   }
   rt->tmp[rt->ntmp++] = v;
 }
@@ -108,8 +130,7 @@ void gc_mark(js_rt *rt, gch *h) {
   h->mark = 1;
   if (rt->ngray == rt->graycap) {
     rt->graycap = rt->graycap ? rt->graycap * 2 : 1024;
-    rt->gray = realloc(rt->gray, rt->graycap * sizeof(gch *));
-    if (!rt->gray) oom();
+    rt->gray = jm_xrealloc(rt->gray, rt->graycap * sizeof(gch *));
   }
   rt->gray[rt->ngray++] = h;
 }
@@ -132,7 +153,7 @@ static void scan(js_rt *rt, gch *h) {
   case GT_SHAPE: {
     shape *s = (shape *)h;
     if (s->proto) gc_mark(rt, &s->proto->h);
-    for (uint32_t i = 0; i < s->n; i++) gc_mark(rt, s->props[i].key);
+    for (uint32_t i = 0; i < s->n; i++) if (s->props[i].key) gc_mark(rt, s->props[i].key);
     break;
   }
   case GT_ACC: gc_markv(rt, ((jacc *)h)->get); gc_markv(rt, ((jacc *)h)->set); break;
@@ -175,7 +196,10 @@ static void scan(js_rt *rt, gch *h) {
       if (o->u.fn.env) gc_mark(rt, &o->u.fn.env->h);
       gc_markv(rt, o->u.fn.home); gc_markv(rt, o->u.fn.thisv); gc_markv(rt, o->u.fn.newtarget);
       break;
-    case JC_BOUND: gc_markv(rt, o->u.bound.target); gc_markv(rt, o->u.bound.thisv); mark_vals(rt, o->u.bound.args, o->u.bound.nargs); break;
+    case JC_BOUND:   /* the bargs further up belong to the target chain, marked through target */
+      gc_markv(rt, o->u.bound.target); gc_markv(rt, o->u.bound.callee); gc_markv(rt, o->u.bound.thisv);
+      if (o->u.bound.ba) mark_vals(rt, o->u.bound.ba->v, o->u.bound.ba->n);
+      break;
     case JC_BOOLEAN: case JC_NUMBER: case JC_STRING: case JC_SYMBOL: case JC_DATE: case JC_ERROR:
       gc_markv(rt, o->u.prim.v); break;
     case JC_REGEXP: gc_markv(rt, o->u.re.src); gc_markv(rt, o->u.re.flags); break;
@@ -246,7 +270,7 @@ static void finalize(js_rt *rt, gch *h) {
     jm_free(rt, o->slots, o->slotcap * sizeof(jsval));
     switch (o->cls) {
     case JC_ARRAY: case JC_ARGUMENTS: jm_free(rt, o->u.arr.v, o->u.arr.cap * sizeof(jsval)); break;
-    case JC_BOUND: jm_free(rt, o->u.bound.args, o->u.bound.nargs * sizeof(jsval)); break;
+    case JC_BOUND: if (o->u.bound.ba) jm_free(rt, o->u.bound.ba, sizeof(bargs) + o->u.bound.ba->n * sizeof(jsval)); break;
     case JC_REGEXP: if (o->u.re.prog) re_free(o->u.re.prog); break;
     case JC_MAP: case JC_SET: case JC_WEAKMAP: case JC_WEAKSET: if (o->u.map) map_free(rt, o->u.map); break;
     case JC_PROMISE: { preact *r = o->u.pr.reacts; while (r) { preact *n = r->next; jm_free(rt, r, sizeof *r); r = n; } break; }
@@ -291,6 +315,10 @@ static void mark_roots(js_rt *rt) {
   gc_markv(rt, rt->new_target);
   for (uint32_t i = 0; i < rt->nroots; i++) gc_markv(rt, *rt->roots[i].slot);
   mark_vals(rt, rt->tmp, rt->ntmp);
+  for (argroot *ar = rt->argroots; ar; ar = ar->prev) {
+    gc_markv(rt, ar->thisv); gc_markv(rt, ar->extra);
+    mark_vals(rt, ar->argv, ar->argc > 0 ? (uint32_t)ar->argc : 0);
+  }
   for (uint32_t i = rt->jhead; i != rt->jtail; i = (i + 1) & (rt->jcap - 1)) {
     job *j = &rt->jobs[i];
     gc_markv(rt, j->a); gc_markv(rt, j->b); gc_markv(rt, j->c); gc_markv(rt, j->d);
@@ -328,7 +356,7 @@ void gc_collect(js_rt *rt) {
     rt->gc_threshold = room < 1024 * 1024 ? 1024 * 1024 : room;
   }
 #ifdef JS_GC_STRESS
-  rt->gc_threshold = 16 * 1024; /* debug builds: collect very often to expose missing roots */
+  rt->gc_threshold = JS_GC_STRESS_BYTES;
 #endif
 }
 
@@ -366,8 +394,7 @@ static void rh_delete(js_rt *rt, uint32_t i) {
 }
 static void rh_rebuild(js_rt *rt, uint32_t cap) {
   free(rt->rhash);
-  rt->rhash = calloc(cap, sizeof *rt->rhash);
-  if (!rt->rhash) oom();
+  rt->rhash = jm_xcalloc(cap, sizeof *rt->rhash);
   rt->rhcap = cap;
   for (uint32_t i = 0; i < rt->nroots; i++) rh_insert(rt, rt->roots[i].slot, i);
 }
@@ -375,8 +402,7 @@ static void rh_rebuild(js_rt *rt, uint32_t cap) {
 void js_root(js_rt *rt, jsval *slot) {
   if (rt->nroots == rt->rootcap) {
     rt->rootcap = rt->rootcap ? rt->rootcap * 2 : 64;
-    rt->roots = realloc(rt->roots, rt->rootcap * sizeof(root));
-    if (!rt->roots) oom();
+    rt->roots = jm_xrealloc(rt->roots, rt->rootcap * sizeof(root));
   }
   if ((rt->nroots + 1) * 2 > rt->rhcap) rh_rebuild(rt, rt->rhcap ? rt->rhcap * 2 : 128);
   rt->roots[rt->nroots].slot = slot;

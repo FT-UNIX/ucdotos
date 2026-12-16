@@ -7,7 +7,7 @@
 
 #define JSON_DEPTH 512
 
-typedef struct { js_rt *rt; const uint16_t *s; uint32_t n, i; int depth; int err; } jp;
+typedef struct { js_rt *rt; const uint16_t *s; uint32_t n, i; int depth; int err; uint32_t polled; } jp;
 
 static int jerr(jp *p, const char *m) {
   if (!p->err) {
@@ -28,7 +28,11 @@ static jstr *jstring(jp *p) {
   p->i++; /* " */
   uint32_t start = p->i;
   /* fast path: no escapes */
-  while (p->i < p->n && p->s[p->i] != '"' && p->s[p->i] != '\\' && p->s[p->i] >= 0x20) p->i++;
+  while (p->i < p->n && p->s[p->i] != '"' && p->s[p->i] != '\\' && p->s[p->i] >= 0x20) {
+    if (POLL_CHARS(p->rt, p->i - start)) { p->err = 1; return NULL; }
+    p->i++;
+  }
+  p->polled = p->i;
   if (p->i < p->n && p->s[p->i] == '"') { jstr *r = str_u16(p->rt, p->s + start, p->i - start); p->i++; return r; }
   sb b; sb_init(&b);
   sb_u16(&b, p->s + start, p->i - start);
@@ -37,6 +41,7 @@ static jstr *jstring(jp *p) {
     uint16_t c = p->s[p->i];
     if (c == '"') { p->i++; break; }
     if (c < 0x20) { sb_free(&b); jerr(p, "Bad control character in string literal"); return NULL; }
+    if (POLL_CHARS(p->rt, p->i - start)) { sb_free(&b); p->err = 1; return NULL; }
     if (c != '\\') { sb_unit(&b, c); p->i++; continue; }
     if (++p->i >= p->n) { sb_free(&b); jerr(p, "Bad escaped character"); return NULL; }
     c = p->s[p->i++];
@@ -63,8 +68,37 @@ static jstr *jstring(jp *p) {
   return sb_done(p->rt, &b);
 }
 
+/* A number. Not inlined: jvalue recurses once per nesting level and must
+ * not carry this buffer in every frame. */
+static __attribute__((noinline)) int jnumber(jp *p, jsval *out) {
+  char buf[400]; uint32_t k = 0, st = p->i;
+  if (p->s[p->i] == '-') buf[k++] = p->s[p->i++];
+  if (p->i >= p->n || p->s[p->i] < '0' || p->s[p->i] > '9') return jerr(p, "No number after minus sign");
+  if (p->s[p->i] == '0') { buf[k++] = '0'; p->i++; }
+  else while (p->i < p->n && p->s[p->i] >= '0' && p->s[p->i] <= '9') { if (k < 380) buf[k++] = p->s[p->i]; p->i++; }
+  if (p->i < p->n && p->s[p->i] == '.') {
+    buf[k++] = '.'; p->i++;
+    if (p->i >= p->n || p->s[p->i] < '0' || p->s[p->i] > '9') return jerr(p, "Unterminated fractional number");
+    while (p->i < p->n && p->s[p->i] >= '0' && p->s[p->i] <= '9') { if (k < 380) buf[k++] = p->s[p->i]; p->i++; }
+  }
+  if (p->i < p->n && (p->s[p->i] | 32) == 'e') {
+    buf[k++] = 'e'; p->i++;
+    if (p->i < p->n && (p->s[p->i] == '+' || p->s[p->i] == '-')) buf[k++] = p->s[p->i++];
+    if (p->i >= p->n || p->s[p->i] < '0' || p->s[p->i] > '9') return jerr(p, "Exponent part is missing a number");
+    while (p->i < p->n && p->s[p->i] >= '0' && p->s[p->i] <= '9') { if (k < 395) buf[k++] = p->s[p->i]; p->i++; }
+  }
+  buf[k] = 0;
+  (void)st;
+  *out = V_NUM(js_strtod(buf, NULL));
+  return 0;
+}
+
 static int jvalue(jp *p, jsval *out) {
   js_rt *rt = p->rt;
+  /* one poll per value, weighted by the text read since the last one */
+  uint32_t adv = p->i - p->polled;
+  p->polled = p->i;
+  if (native_poll_n(rt, 2 + adv / 16) < 0) { p->err = 1; return -1; }
   jws(p);
   if (p->i >= p->n) return jerr(p, "Unexpected end");
   uint16_t c = p->s[p->i];
@@ -104,7 +138,7 @@ static int jvalue(jp *p, jsval *out) {
     for (;;) {
       jsval v;
       if (jvalue(p, &v) < 0) return -1;
-      arr_push(rt, a, v);
+      if (arr_push(rt, a, v) < 0) { p->err = 1; return -1; }
       jws(p);
       if (p->i < p->n && p->s[p->i] == ',') { p->i++; continue; }
       if (p->i < p->n && p->s[p->i] == ']') { p->i++; break; }
@@ -114,28 +148,7 @@ static int jvalue(jp *p, jsval *out) {
     return 0;
   }
   if (c == '"') { jstr *s = jstring(p); if (!s) return -1; *out = V_STR(s); return 0; }
-  if (c == '-' || (c >= '0' && c <= '9')) {
-    char buf[400]; uint32_t k = 0, st = p->i;
-    if (p->s[p->i] == '-') buf[k++] = p->s[p->i++];
-    if (p->i >= p->n || p->s[p->i] < '0' || p->s[p->i] > '9') return jerr(p, "No number after minus sign");
-    if (p->s[p->i] == '0') { buf[k++] = '0'; p->i++; }
-    else while (p->i < p->n && p->s[p->i] >= '0' && p->s[p->i] <= '9') { if (k < 380) buf[k++] = p->s[p->i]; p->i++; }
-    if (p->i < p->n && p->s[p->i] == '.') {
-      buf[k++] = '.'; p->i++;
-      if (p->i >= p->n || p->s[p->i] < '0' || p->s[p->i] > '9') return jerr(p, "Unterminated fractional number");
-      while (p->i < p->n && p->s[p->i] >= '0' && p->s[p->i] <= '9') { if (k < 380) buf[k++] = p->s[p->i]; p->i++; }
-    }
-    if (p->i < p->n && (p->s[p->i] | 32) == 'e') {
-      buf[k++] = 'e'; p->i++;
-      if (p->i < p->n && (p->s[p->i] == '+' || p->s[p->i] == '-')) buf[k++] = p->s[p->i++];
-      if (p->i >= p->n || p->s[p->i] < '0' || p->s[p->i] > '9') return jerr(p, "Exponent part is missing a number");
-      while (p->i < p->n && p->s[p->i] >= '0' && p->s[p->i] <= '9') { if (k < 395) buf[k++] = p->s[p->i]; p->i++; }
-    }
-    buf[k] = 0;
-    (void)st;
-    *out = V_NUM(js_strtod(buf, NULL));
-    return 0;
-  }
+  if (c == '-' || (c >= '0' && c <= '9')) return jnumber(p, out);
   static const struct { const char *w; jsval v; } lits[] = { { "true", V_TRUE }, { "false", V_FALSE }, { "null", V_NULL } };
   for (int k = 0; k < 3; k++) {
     size_t l = strlen(lits[k].w);
@@ -160,7 +173,7 @@ static int revive(js_rt *rt, jsval holder, jsval key, jsval reviver, jsval *out,
       uint32_t n = O(v)->u.arr.len;
       for (uint32_t i = 0; i < n; i++) {
         jsval nv;
-        if (revive(rt, v, V_NUM(i), reviver, &nv, depth + 1) < 0) { TMP_RESET(rt, m); return -1; }
+        if (native_poll_n(rt, POLL_CALL) < 0 || revive(rt, v, V_NUM(i), reviver, &nv, depth + 1) < 0) { TMP_RESET(rt, m); return -1; }
         if (nv == V_UNDEF) { int r; del_elem(rt, v, V_NUM(i), &r); }
         else def_elem(rt, O(v), V_NUM(i), nv, P_DEFAULT);
       }
@@ -169,7 +182,7 @@ static int revive(js_rt *rt, jsval holder, jsval key, jsval reviver, jsval *out,
       tmp_push(rt, V_OBJ(keys));
       for (uint32_t i = 0; i < keys->u.arr.len; i++) {
         jsval nv, k = keys->u.arr.v[i];
-        if (revive(rt, v, k, reviver, &nv, depth + 1) < 0) { TMP_RESET(rt, m); return -1; }
+        if (native_poll_n(rt, POLL_CALL) < 0 || revive(rt, v, k, reviver, &nv, depth + 1) < 0) { TMP_RESET(rt, m); return -1; }
         if (nv == V_UNDEF) { int r; del_elem(rt, v, k, &r); }
         else def_elem(rt, O(v), k, nv, P_DEFAULT);
       }
@@ -186,7 +199,7 @@ NATIVE(json_parse) {
   if (!s) return -1;
   s = str_flat(rt, s);
   tmp_push(rt, V_STR(s));
-  jp p = { rt, s->p, s->len, 0, 0, 0 };
+  jp p = { rt, s->p, s->len, 0, 0, 0, 0 };
   jsval v;
   int e = jvalue(&p, &v);
   if (!e) { jws(&p); if (p.i < p.n) e = jerr(&p, "Unexpected non-whitespace character after JSON"); }
@@ -213,11 +226,12 @@ typedef struct {
   jobj *stack[JSON_DEPTH]; int depth;
 } js_t;
 
-static void quote(js_rt *rt, sb *b, jstr *s) {
+static int quote(js_rt *rt, sb *b, jstr *s) {
   s = str_flat(rt, s);
   sb_unit(b, '"');
   for (uint32_t i = 0; i < s->len; i++) {
     uint16_t c = s->p[i];
+    if (POLL_CHARS(rt, i)) return -1;
     switch (c) {
     case '"': sb_ascii(b, "\\\""); break;
     case '\\': sb_ascii(b, "\\\\"); break;
@@ -236,6 +250,7 @@ static void quote(js_rt *rt, sb *b, jstr *s) {
     }
   }
   sb_unit(b, '"');
+  return 0;
 }
 
 static void newline(js_t *j) {
@@ -270,10 +285,13 @@ static int ser(js_t *j, jsval holder, jsval key, jsval v, int *wrote) {
     else if (o->cls == JC_BOOLEAN) v = o->u.prim.v;
   }
   *wrote = 1;
+  /* one poll per value, and no more work once the text is past the longest string */
+  if (j->out.oom) { TMP_RESET(rt, m); return THROW_RANGE("Invalid string length"); }
+  if (native_poll_n(rt, 2) < 0) { TMP_RESET(rt, m); return -1; }
   if (v == V_NULL) { sb_ascii(&j->out, "null"); TMP_RESET(rt, m); return 0; }
   if (v == V_TRUE) { sb_ascii(&j->out, "true"); TMP_RESET(rt, m); return 0; }
   if (v == V_FALSE) { sb_ascii(&j->out, "false"); TMP_RESET(rt, m); return 0; }
-  if (V_ISSTR(v)) { quote(rt, &j->out, S(v)); TMP_RESET(rt, m); return 0; }
+  if (V_ISSTR(v)) { int e = quote(rt, &j->out, S(v)); TMP_RESET(rt, m); return e; }
   if (V_ISNUM(v)) {
     double d = v_num(v);
     if (isfinite(d)) sb_str(rt, &j->out, num_to_str(rt, d)); else sb_ascii(&j->out, "null");
@@ -314,7 +332,7 @@ static int ser(js_t *j, jsval holder, jsval key, jsval v, int *wrote) {
       size_t mark = j->out.n;
       if (any) sb_unit(&j->out, ',');
       newline(j);
-      quote(rt, &j->out, S(k));
+      if (quote(rt, &j->out, S(k)) < 0) goto fail;
       sb_unit(&j->out, ':');
       if (j->gap) sb_unit(&j->out, ' ');
       int w = 0;
@@ -333,7 +351,7 @@ fail:
 }
 
 int json_stringify_val(js_rt *rt, jsval v, jstr **out) {
-  js_t *j = calloc(1, sizeof(js_t));
+  js_t *j = jm_xcalloc(1, sizeof(js_t));
   j->rt = rt; j->replacer = V_UNDEF;
   sb_init(&j->out);
   jobj *root = obj_new(rt);
@@ -345,11 +363,11 @@ int json_stringify_val(js_rt *rt, jsval v, jstr **out) {
   if (e < 0 || !w) { sb_free(&j->out); free(j); *out = NULL; return e; }
   *out = sb_done(rt, &j->out);
   free(j);
-  return 0;
+  return *out ? 0 : -1;
 }
 
 NATIVE(json_stringify) {
-  js_t *j = calloc(1, sizeof(js_t));
+  js_t *j = jm_xcalloc(1, sizeof(js_t));
   j->rt = rt; j->replacer = V_UNDEF;
   sb_init(&j->out);
   uint32_t m = TMP_MARK(rt);

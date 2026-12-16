@@ -26,7 +26,7 @@ js_rt *js_new(void) {
   rt->sp = rt->stack;
   rt->gc_threshold = 8u * 1024 * 1024;
 #ifdef JS_GC_STRESS
-  rt->gc_threshold = 16 * 1024;
+  rt->gc_threshold = JS_GC_STRESS_BYTES;
 #endif
   rt->exc = V_UNDEF;
   rt->new_target = V_UNDEF;
@@ -68,6 +68,7 @@ js_rt *js_new(void) {
     rt->args_shape = t->sh;
   }
   rt->s_priv = sym_new(rt, str_cstr(rt, "internal"));
+  rt->s_priv->h.flags |= SYF_PRIVATE;
   init_object(rt);
   init_function(rt);
   init_symbol_objects(rt);
@@ -151,7 +152,9 @@ const char *js_exception_message(js_rt *rt) {
     jsval nm = V_UNDEF, msg = V_UNDEF;
     get_prop(rt, e, rt->a_name, &nm);
     rt->has_exc = 0;
+    tmp_push(rt, nm);   /* a getter for the message may run script code */
     get_prop(rt, e, rt->a_message, &msg);
+    tmp_pop(rt, 1);
     rt->has_exc = 0;
     jstr *ns = V_ISSTR(nm) ? S(nm) : NULL;
     if (ns) sb_str(rt, &b, ns); else sb_ascii(&b, "Error");
@@ -162,7 +165,7 @@ const char *js_exception_message(js_rt *rt) {
     rt->has_exc = 0;
     if (s) sb_str(rt, &b, s); else sb_ascii(&b, "exception");
   }
-  jstr *s = sb_done(rt, &b);
+  jstr *s = sb_take(rt, &b);
   rt->exc_text = str_to_utf8(rt, s, NULL);
   rt->has_exc = saved;
   rt->exc = e;
@@ -292,4 +295,8 @@ int js_construct(js_rt *rt, jsval fn, int argc, const jsval *argv, jsval *ret) {
   int e = vm_construct(rt, fn, argc, argv, fn, &r);
   if (ret) *ret = r;
   return e;
+}
+char *js_exception_file(js_rt *rt) {
+  if (!rt->has_exc || !rt->exc_file) return NULL;
+  return js_to_utf8(rt, V_STR(rt->exc_file), NULL);
 }

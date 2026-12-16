@@ -96,7 +96,14 @@ static int setup_frame(js_rt *rt, jobj *fn, jsval *argv, int argc, jsval thisv, 
   f->sp = base + fb->nlocals;
   f->env = fn->u.fn.env;
   if (fb->flags & FB_ARROW) { thisv = fn->u.fn.thisv; nt = fn->u.fn.newtarget; }
-  else if (!(fb->flags & FB_STRICT) && V_ISNULLISH(thisv)) thisv = V_OBJ(rt->global);
+  else if (!(fb->flags & FB_STRICT) && !V_ISOBJ(thisv)) {
+    /* sloppy code: without a this it is the global object, and a primitive this is wrapped */
+    if (V_ISNULLISH(thisv)) thisv = V_OBJ(rt->global);
+    else if (V_ISNUM(thisv) || V_ISSTR(thisv) || V_ISBOOL(thisv) || V_ISSYM(thisv)) {
+      jobj *box = to_object(rt, thisv);
+      if (box) thisv = V_OBJ(box);
+    }
+  }
   f->thisv = thisv;
   f->newtarget = nt;
   f->argv = argv; f->argc = argc;
@@ -110,8 +117,7 @@ static int setup_frame(js_rt *rt, jobj *fn, jsval *argv, int argc, jsval thisv, 
 static COLD void push_handler(js_rt *rt, const uint8_t *pc, jsval *sp, env *e, int kind) {
   if (rt->nhs == rt->hscap) {
     rt->hscap = rt->hscap ? rt->hscap * 2 : 64;
-    rt->hs = realloc(rt->hs, rt->hscap * sizeof(handler));
-    if (!rt->hs) { fputs("libjs: out of memory\n", stderr); abort(); }
+    rt->hs = jm_xrealloc(rt->hs, rt->hscap * sizeof(handler));
   }
   handler *h = &rt->hs[rt->nhs++];
   h->pc = pc; h->sp = sp; h->env = e; h->kind = kind; h->frame = rt->nframes - 1;
@@ -129,6 +135,7 @@ static COLD void save_gen(js_rt *rt, frame *f, const uint8_t *pc, jsval *sp) {
   if (n) memcpy(g->vals, f->base, n * sizeof(jsval));
   g->nlocals = n;
   g->pc = pc - f->fb->code;
+  g->strictx = f->flags & FR_STRICTX;
   g->env = f->env;
   g->thisv = f->thisv;
   g->newtarget = f->newtarget;
@@ -174,7 +181,7 @@ static COLD int getfield_slow(js_rt *rt, jsval o, jatom key, ic *c, jsval *out) 
   return get_prop(rt, o, key, out);
 }
 
-static COLD int setfield_slow(js_rt *rt, jsval o, jatom key, jsval v, ic *c) {
+static COLD int setfield_slow(js_rt *rt, jsval o, jatom key, jsval v, ic *c, int strict) {
   if (V_ISOBJ(o)) {
     jobj *ob = O(o);
     if (!(ob->sh->h.flags & SH_DICT) && !is_special_cls(ob)) {
@@ -204,7 +211,7 @@ static COLD int setfield_slow(js_rt *rt, jsval o, jatom key, jsval v, ic *c) {
     }
   }
 generic:
-  return set_prop(rt, o, key, v);
+  return set_prop_ex(rt, o, key, v, o, strict);
 }
 
 static COLD int throw_not_defined(js_rt *rt, jatom key) {
@@ -261,12 +268,16 @@ static COLD int global_set(js_rt *rt, jatom key, jsval v, ic *c, int strict) {
     if (strict) return throw_not_defined(rt, key);
     return obj_add(rt, g, key, v, P_DEFAULT);
   }
-  return set_prop(rt, V_OBJ(g), key, v);
+  return set_prop_ex(rt, V_OBJ(g), key, v, V_OBJ(g), strict);
 }
 
 static COLD int add_slow(js_rt *rt, jsval a, jsval b, jsval *out) {
   jsval pa, pb;
-  if (to_primitive(rt, a, 0, &pa) < 0 || to_primitive(rt, b, 0, &pb) < 0) return -1;
+  if (to_primitive(rt, a, 0, &pa) < 0) return -1;
+  tmp_push(rt, pa);   /* the second conversion may run script code; pa may be a new string */
+  int e = to_primitive(rt, b, 0, &pb);
+  tmp_pop(rt, 1);
+  if (e < 0) return -1;
   if (V_ISSTR(pa) || V_ISSTR(pb)) {
     jstr *sa = to_string(rt, pa);
     if (!sa) return -1;
@@ -335,6 +346,7 @@ static int gen_call(js_rt *rt, jobj *fo, jsval thisv, int argc, const jsval *arg
 static int async_call(js_rt *rt, jobj *fo, jsval thisv, int argc, const jsval *argv, jsval *ret);
 
 int native_poll_slow(js_rt *rt) {
+  rt->pollc = POLL_EVERY;
   int stop = rt->interrupt ? rt->interrupt(rt->interrupt_ctx) : 0;
   if (!stop) return 0;
   if (stop > 1) rt->terminating = 1;
@@ -355,18 +367,79 @@ static int vm_exec(js_rt *rt, int throw_first, jsval *result) {
   return st;
 }
 
-/* arguments of a bound function call: bound arguments then the given ones */
+/* A bound function may be bound again, any number of times. Bind
+ * flattens the chain (b_object.c): callee and thisv are what runs, and the
+ * bargs list holds the arguments. bound_fill writes them so that they end
+ * at end, the innermost function's first; it takes one step per part that
+ * has arguments, so never more steps than values it copies. */
+static void bound_fill(const bargs *ba, jsval *end) {
+  for (const bargs *p = ba->n ? ba : ba->next; p; p = p->next) {
+    end -= p->n;
+    memcpy(end, p->v, p->n * sizeof(jsval));
+  }
+}
+/* arguments of a bound function call: the chain's bound arguments, then the given ones */
 static jsval *bound_args(js_rt *rt, jobj *b, int argc, const jsval *argv, int *n) {
-  int nb = b->u.bound.nargs;
-  jsval *a = malloc((nb + argc + 1) * sizeof(jsval));
-  if (!a) { fputs("libjs: out of memory\n", stderr); abort(); }
-  memcpy(a, b->u.bound.args, nb * sizeof(jsval));
-  if (argc) memcpy(a + nb, argv, argc * sizeof(jsval));
-  *n = nb + argc;
+  uint32_t total = b->u.bound.ba->total;
+  if ((size_t)total + argc > MAX_CALL_ARGS) { stack_overflow(rt); return NULL; }
+  jsval *a = jm_xmalloc(((size_t)total + argc + 1) * sizeof(jsval));
+  bound_fill(b->u.bound.ba, a + total);
+  if (argc) memcpy(a + total, argv, argc * sizeof(jsval));
+  *n = (int)total + argc;
   return a;
 }
+/* new.target after a bound function: [[Construct]] of each bound function
+ * in the chain turns new.target into its target when new.target is that
+ * bound function itself, so in the end it is the callee when new.target is
+ * b or any bound function further up b's chain, and unchanged otherwise.
+ * Only the second case needs a walk; it polls. */
+static int bound_new_target(js_rt *rt, jobj *b, jsval *nt) {
+  if (*nt == V_OBJ(b)) { *nt = b->u.bound.callee; return 0; }
+  if (!V_ISOBJ(*nt) || O(*nt)->cls != JC_BOUND) return 0;
+  jobj *x = O(*nt);
+  if (x->u.bound.callee != b->u.bound.callee) return 0;
+  uint32_t want = x->u.bound.ba->depth;
+  for (jobj *p = b; p->cls == JC_BOUND && p->u.bound.ba->depth > want; ) {
+    if (native_poll(rt) < 0) return -1;
+    p = O(p->u.bound.target);
+    if (p == x) { *nt = b->u.bound.callee; return 0; }
+  }
+  return 0;
+}
 
+static int vm_call2(js_rt *rt, jsval fnv, jsval thisv, int argc, const jsval *argv, jsval *ret);
+static int vm_construct2(js_rt *rt, jsval fnv, int argc, const jsval *argv, jsval nt, jsval *ret);
+
+/* A call from C. The function, the receiver and the arguments are roots
+ * until it returns: the caller's array may be the only thing holding them,
+ * and the callee (or a getter run while the call is set up) can collect. */
 int vm_call(js_rt *rt, jsval fnv, jsval thisv, int argc, const jsval *argv, jsval *ret) {
+  argroot ar = { argv, argc, thisv, fnv, rt->argroots };
+  rt->argroots = &ar;
+  rt->script_calls++;
+  /* a native loop that calls script functions (a callback, an iterator's
+   * next) collects here, as a script loop does at its back edge: the garbage
+   * of a million calls must not pile up until the native returns */
+  if (V_ISOBJ(fnv) && O(fnv)->cls == JC_FUNCTION) gc_maybe(rt);
+  int r = vm_call2(rt, fnv, thisv, argc, argv, ret);
+  rt->argroots = ar.prev;
+  return r;
+}
+
+int vm_construct(js_rt *rt, jsval fnv, int argc, const jsval *argv, jsval nt, jsval *ret) {
+  argroot ar = { argv, argc, nt, fnv, rt->argroots };
+  rt->argroots = &ar;
+  rt->script_calls++;
+  /* a native loop that calls script functions (a callback, an iterator's
+   * next) collects here, as a script loop does at its back edge: the garbage
+   * of a million calls must not pile up until the native returns */
+  if (V_ISOBJ(fnv) && O(fnv)->cls == JC_FUNCTION) gc_maybe(rt);
+  int r = vm_construct2(rt, fnv, argc, argv, nt, ret);
+  rt->argroots = ar.prev;
+  return r;
+}
+
+static int vm_call2(js_rt *rt, jsval fnv, jsval thisv, int argc, const jsval *argv, jsval *ret) {
   *ret = V_UNDEF;
   if (!V_ISOBJ(fnv)) return THROW_TYPE("%s is not a function", typeof_str(fnv));
   jobj *fo = O(fnv);
@@ -377,13 +450,17 @@ int vm_call(js_rt *rt, jsval fnv, jsval thisv, int argc, const jsval *argv, jsva
     rt->native_depth++;
     int r = fo->u.nat.f(rt, thisv, argc, argv, ret, fo->u.nat.data);
     rt->native_depth--;
+    if (UNLIKELY(argc >= 256)) native_work(rt, (size_t)argc >> 4);
     return r;
   }
   case JC_BOUND: {
     int n;
     jsval *a = bound_args(rt, fo, argc, argv, &n);
-    /* the bound arguments are reachable from the bound function, the others from the caller */
-    int r = vm_call(rt, fo->u.bound.target, fo->u.bound.thisv, n, a, ret);
+    if (!a) return -1;
+    /* The merged list is rooted by the call that receives it. */
+    rt->native_depth++;
+    int r = vm_call(rt, fo->u.bound.callee, fo->u.bound.thisv, n, a, ret);
+    rt->native_depth--;
     free(a);
     return r;
   }
@@ -399,7 +476,7 @@ int vm_call(js_rt *rt, jsval fnv, jsval thisv, int argc, const jsval *argv, jsva
     }
     jsval *saved = rt->sp;
     jsval *base = rt->sp;
-    if (base + argc + fb->nlocals + fb->maxstack > rt->stack_end) return stack_overflow(rt);
+    if ((size_t)(rt->stack_end - base) < (size_t)argc + fb->nlocals + fb->maxstack) return stack_overflow(rt);
     if (argc) memcpy(base, argv, argc * sizeof(jsval));
     rt->sp = base + argc;
     if (setup_frame(rt, fo, base, argc, thisv, V_UNDEF, NULL, FR_ENTRY) < 0) { rt->sp = saved; return -1; }
@@ -414,7 +491,7 @@ int vm_call(js_rt *rt, jsval fnv, jsval thisv, int argc, const jsval *argv, jsva
   }
 }
 
-int vm_construct(js_rt *rt, jsval fnv, int argc, const jsval *argv, jsval nt, jsval *ret) {
+static int vm_construct2(js_rt *rt, jsval fnv, int argc, const jsval *argv, jsval nt, jsval *ret) {
   *ret = V_UNDEF;
   if (!obj_is_ctor(fnv)) return THROW_TYPE("%s is not a constructor", obj_is_callable(fnv) ? "function" : typeof_str(fnv));
   if (rt->native_depth >= MAX_NATIVE_DEPTH) return stack_overflow(rt);
@@ -441,10 +518,13 @@ int vm_construct(js_rt *rt, jsval fnv, int argc, const jsval *argv, jsval nt, js
     return r;
   }
   case JC_BOUND: {
+    if (bound_new_target(rt, fo, &nt) < 0) return -1;
     int n;
     jsval *a = bound_args(rt, fo, argc, argv, &n);
-    if (nt == fnv) nt = fo->u.bound.target;
-    int r = vm_construct(rt, fo->u.bound.target, n, a, nt, ret);
+    if (!a) return -1;
+    rt->native_depth++;
+    int r = vm_construct(rt, fo->u.bound.callee, n, a, nt, ret);
+    rt->native_depth--;
     free(a);
     return r;
   }
@@ -458,7 +538,7 @@ int vm_construct(js_rt *rt, jsval fnv, int argc, const jsval *argv, jsval nt, js
     }
     jsval *saved = rt->sp;
     jsval *base = rt->sp;
-    if (base + argc + 1 + fb->nlocals + fb->maxstack > rt->stack_end) return stack_overflow(rt);
+    if ((size_t)(rt->stack_end - base) < (size_t)argc + 1 + fb->nlocals + fb->maxstack) return stack_overflow(rt);
     base[0] = thisv; /* keep the new object rooted */
     base++;
     if (argc) memcpy(base, argv, argc * sizeof(jsval));
@@ -476,7 +556,12 @@ int vm_construct(js_rt *rt, jsval fnv, int argc, const jsval *argv, jsval nt, js
 
 int call_method(js_rt *rt, jsval obj, jatom name, int argc, const jsval *argv, jsval *ret) {
   jsval f;
-  if (get_prop(rt, obj, name, &f) < 0) return -1;
+  /* A getter may delete the property and collect: the name is an atom that
+   * only the shape may have kept alive, and it is read again below. */
+  tmp_push(rt, atom_val(name));
+  int e = get_prop(rt, obj, name, &f);
+  tmp_pop(rt, 1);
+  if (e < 0) return -1;
   if (!obj_is_callable(f)) {
     char *k = ATOM_ISSYM(name) ? NULL : str_to_utf8(rt, ATOM_STR(name), NULL);
     int r = THROW_TYPE("%s is not a function", k ? k : "method");
@@ -558,9 +643,15 @@ int iter_close(js_rt *rt, jsval it) {
   jsval m;
   int pend = rt->has_exc; jsval pe = rt->exc;
   rt->has_exc = 0;
+  if (pend) tmp_push(rt, pe);   /* return() may throw and catch: rt->exc does not keep pe alive */
   int e = get_prop(rt, it, rt->a_return_, &m);
-  if (!e && obj_is_callable(m)) { jsval r; e = vm_call(rt, m, it, 0, NULL, &r); }
-  if (pend) { rt->has_exc = 1; rt->exc = pe; return 0; }
+  jsval r = V_OBJ(O(it));
+  if (!e && !V_ISNULLISH(m)) {
+    if (!obj_is_callable(m)) e = throw_err(rt, E_TYPE, "return is not a function");
+    else e = vm_call(rt, m, it, 0, NULL, &r);
+  }
+  if (pend) { tmp_pop(rt, 1); rt->has_exc = 1; rt->exc = pe; return 0; }
+  if (!e && !V_ISOBJ(r)) e = throw_err(rt, E_TYPE, "Iterator result is not an object");   /* IteratorClose */
   return e;
 }
 
@@ -569,12 +660,22 @@ int iter_close(js_rt *rt, jsval it) {
 #define SYNC() (f->pc = pc, rt->sp = sp)
 #define LOAD() do { pc = f->pc; base = f->base; K = f->fb->consts; ICS = f->fb->ics; } while (0)
 #define KATOM(k) ((jatom)V_PTR(K[k]))
+/* The cache a slow path may fill. Site IC_NONE is shared by every site past
+ * the 16-bit index, so it must stay empty: those fills go to a scratch entry. */
+#define IC_SHARED(c) ((size_t)((c) - ICS) == IC_NONE)
+#define ICW(c) (UNLIKELY(IC_SHARED(c)) ? &ic_scratch : (c))
 #define THROWIF(e) do { if (UNLIKELY((e) < 0)) goto exception; } while (0)
+/* the running function is strict code: a refused assignment or delete throws */
+#define STRICT() ((f->fb->flags & FB_STRICT) || (f->flags & FR_STRICTX))
 /* a loop's back edge: collect when the allocation debt is due, leave the slice when it is used up */
 /* leaving vm_run before its slice is used up: the steps it took count
  * toward the run that called it (a native's callbacks run in nested runs,
  * each with a fresh slice, and would otherwise never reach the interrupt) */
-#define LEAVE_CHARGE() (rt->charge += budget > 0 ? (size_t)(VM_SLICE - budget) + 1 : 1)
+#define LEAVE_CHARGE() do { \
+    int used_ = budget > 0 ? VM_SLICE - budget + 1 : 1; \
+    rt->charge += (size_t)used_; \
+    if (rt->pollc > 0) rt->pollc -= used_;   /* a native that loops over callbacks reaches its poll sooner */ \
+  } while (0)
 #define BACKEDGE() do { \
     if (UNLIKELY(--budget <= 0 || rt->since_gc > rt->gc_threshold || rt->charge)) { \
       SYNC(); gc_maybe(rt); \
@@ -582,6 +683,28 @@ int iter_close(js_rt *rt, jsval it) {
       if (budget <= 0 || rt->over_limit) { f->sp = sp; return VM_CONTINUE; } \
     } \
   } while (0)
+
+/* The code of a direct eval, compiled against the scopes of its call site
+ * (rec) and run as an arrow function made in the caller's frame. */
+static COLD int eval_direct(js_rt *rt, frame *f, jstr *src, jobj *rec, jsval *out) {
+  size_t n;
+  char *u = str_to_utf8(rt, src, &n);
+  char err[256]; int line = 0;
+  err[0] = 0;
+  funcbc *fb = js_compile_eval(rt, u, n, rec, err, sizeof err, &line);
+  free(u);
+  if (!fb) return throw_err(rt, E_SYNTAX, "%s", err);
+  uint32_t m = TMP_MARK(rt);
+  tmp_push(rt, V_P(fb));
+  jobj *fo = closure_new(rt, fb, f->env, NULL);
+  fo->u.fn.thisv = f->thisv;
+  fo->u.fn.newtarget = f->newtarget;
+  fo->u.fn.home = f->fn ? f->fn->u.fn.home : V_UNDEF;
+  tmp_push(rt, V_OBJ(fo));
+  int r = vm_call(rt, V_OBJ(fo), V_UNDEF, 0, NULL, out);
+  TMP_RESET(rt, m);
+  return r;
+}
 
 /* Opcodes that are rare in hot loops, kept out of vm_run so that its body
  * stays small enough for V8 to compile it well. pc and sp are passed in and
@@ -646,6 +769,80 @@ static COLD int vm_cold(js_rt *rt, frame *f, const uint8_t **pcp, jsval **spp, i
       if (shape_find(rt->global->sh, key) < 0) obj_add(rt, rt->global, key, V_UNDEF, P_W | P_E);
       break;
     }
+    /* ---- vars of sloppy direct eval (compile.c ev_checks, eval_bind_vars) ----
+     * The calling function keeps them in an object without prototype, in a
+     * hidden variable of its own: undefined until an eval declares one. */
+    case OP_STRICTX:
+      if (*pc++) f->flags |= FR_STRICTX; else f->flags &= ~FR_STRICTX;
+      break;
+    case OP_EVGET: case OP_EVSET: case OP_EVDEL: {
+      int d = pc[0];
+      uint16_t idx = rd16(pc + 1);
+      jatom key = KATOM(rd16(pc + 3));
+      int pop = opc == OP_EVSET ? pc[5] : 0;
+      pc += opc == OP_EVSET ? 6 : 5;
+      int32_t off = rd32(pc);
+      pc += 4;
+      env *e = f->env;
+      while (d--) e = e->parent;
+      jsval ev = e->v[idx];
+      if (!V_ISOBJ(ev)) break;
+      int i = shape_find(O(ev)->sh, key);
+      if (i < 0) break;
+      if (opc == OP_EVGET) *sp++ = O(ev)->slots[i];
+      else if (opc == OP_EVSET) { O(ev)->slots[i] = sp[-1]; if (pop) sp--; }
+      else { obj_del_own(rt, O(ev), key); *sp++ = V_TRUE; }
+      pc += off;
+      break;
+    }
+    case OP_EVDEFVAR: case OP_EVDEFFUNC: {
+      int global = pc[0], d = pc[1];
+      uint16_t idx = rd16(pc + 2);
+      jatom key = KATOM(rd16(pc + 4));
+      pc += 6;
+      SYNC();
+      if (global) {
+        /* the code of an eval at the top level: a property of the global object, deletable */
+        if (opc == OP_EVDEFVAR) {
+          if (shape_find(rt->glex->sh, key) >= 0) {
+            char *k = str_to_utf8(rt, ATOM_STR(key), NULL);
+            throw_err(rt, E_SYNTAX, "Identifier '%s' has already been declared", k ? k : ""); free(k);
+            goto exception;
+          }
+          if (shape_find(rt->global->sh, key) < 0) obj_add(rt, rt->global, key, V_UNDEF, P_W | P_E | P_C);
+        } else {
+          v = sp[-1];   /* stays on the stack, rooted, until it is stored */
+          int i = shape_find(rt->global->sh, key);
+          if (i < 0) obj_add(rt, rt->global, key, v, P_W | P_E | P_C);
+          else if (rt->global->sh->props[i].attrs & P_C) obj_def(rt, rt->global, key, v, P_W | P_E | P_C);
+          else rt->global->slots[i] = v;
+          sp--;
+        }
+        break;
+      }
+      env *e = f->env;
+      while (d--) e = e->parent;
+      if (!V_ISOBJ(e->v[idx])) e->v[idx] = V_OBJ(obj_alloc(rt, JC_OBJECT, NULL));
+      jobj *o = O(e->v[idx]);
+      int i = shape_find(o->sh, key);
+      if (opc == OP_EVDEFVAR) { if (i < 0) obj_add(rt, o, key, V_UNDEF, P_W | P_E | P_C); }
+      else {
+        v = sp[-1];
+        if (i < 0) obj_add(rt, o, key, v, P_W | P_E | P_C);
+        else o->slots[i] = v;
+        sp--;
+      }
+      break;
+    }
+    case OP_DELNAME: {   /* delete x, for a name no declaration binds */
+      jatom key = KATOM(rd16(pc)); pc += 2;
+      SYNC();
+      int res = 1;
+      if (shape_find(rt->glex->sh, key) >= 0) res = 0;
+      else THROWIF(del_elem_ex(rt, V_OBJ(rt->global), atom_val(key), &res, 0));
+      *sp++ = V_BOOL(res);
+      break;
+    }
     case OP_DEFFUNC: {
       jatom key = KATOM(rd16(pc)); pc += 2;
       v = *--sp;
@@ -682,13 +879,13 @@ static COLD int vm_cold(js_rt *rt, frame *f, const uint8_t **pcp, jsval **spp, i
     case OP_DELFIELD: {
       jatom key = KATOM(rd16(pc)); pc += 2;
       SYNC();
-      THROWIF(del_elem(rt, sp[-1], atom_val(key), &r));
+      THROWIF(del_elem_ex(rt, sp[-1], atom_val(key), &r, STRICT()));
       sp[-1] = V_BOOL(r);
       break;
     }
     case OP_DELELEM:
       SYNC();
-      THROWIF(del_elem(rt, sp[-2], sp[-1], &r));
+      THROWIF(del_elem_ex(rt, sp[-2], sp[-1], &r, STRICT()));
       sp[-2] = V_BOOL(r); sp--;
       break;
     case OP_IN: {
@@ -762,7 +959,7 @@ static COLD int vm_cold(js_rt *rt, frame *f, const uint8_t **pcp, jsval **spp, i
         tmp_push(rt, V_OBJ(keys));
         for (uint32_t i = 0; i < keys->u.arr.len; i++) {
           jsval kv = keys->u.arr.v[i], pv; uint32_t attrs; int found;
-          if (get_own_prop(rt, so, kv, &pv, &attrs, &found) < 0) { tmp_pop(rt, 2); goto exception; }
+          if (native_poll_n(rt, 4) < 0 || get_own_prop(rt, so, kv, &pv, &attrs, &found) < 0) { tmp_pop(rt, 2); goto exception; }
           if (!found || !(attrs & P_E)) continue;
           if (get_elem(rt, V_OBJ(so), kv, &pv) < 0 || def_elem(rt, O(sp[-2]), kv, pv, P_DEFAULT) < 0) { tmp_pop(rt, 2); goto exception; }
         }
@@ -784,8 +981,9 @@ static COLD int vm_cold(js_rt *rt, frame *f, const uint8_t **pcp, jsval **spp, i
         jobj *s = O(src);
         for (uint32_t i = 0; i < s->u.arr.len; i++) {
           jsval e = i < s->u.arr.dlen ? s->u.arr.v[i] : V_HOLE;
+          THROWIF(native_poll(rt));
           if (e == V_HOLE) THROWIF(get_index(rt, src, i, &e));
-          arr_push(rt, a, e);
+          THROWIF(arr_push(rt, a, e));
         }
       } else {
         jsval it, nx;
@@ -794,9 +992,10 @@ static COLD int vm_cold(js_rt *rt, frame *f, const uint8_t **pcp, jsval **spp, i
         for (;;) {
           int done;
           jsval e;
+          if (native_poll_n(rt, POLL_CALL) < 0) { iter_close(rt, it); sp -= 2; goto exception; }
           if (iter_step(rt, it, nx, &e, &done) < 0) { sp -= 2; goto exception; }
           if (done) break;
-          arr_push(rt, a, e);
+          if (arr_push(rt, a, e) < 0) { iter_close(rt, it); sp -= 2; goto exception; }
         }
         sp -= 2;
       }
@@ -833,6 +1032,7 @@ static COLD int vm_cold(js_rt *rt, frame *f, const uint8_t **pcp, jsval **spp, i
       sp[0] = V_OBJ(keys); sp++; rt->sp = sp;
       for (uint32_t i = 0; i < keys->u.arr.len; i++) {
         jsval kv = keys->u.arr.v[i], pv; uint32_t attrs; int found, skip = 0;
+        THROWIF(native_poll_n(rt, 4));
         for (int j = 0; j < n; j++) {
           jsval ex = sp[-2 - n + j];
           if (strict_eq(rt, ex, kv)) { skip = 1; break; }
@@ -858,7 +1058,7 @@ static COLD int vm_cold(js_rt *rt, frame *f, const uint8_t **pcp, jsval **spp, i
         jobj *arr = O(sp[-1]);
         sp--;
         uint32_t n = arr->u.arr.len;
-        if (sp + n + 64 > rt->stack_end) { SYNC(); stack_overflow(rt); goto exception; }
+        if ((size_t)(rt->stack_end - sp) < (size_t)n + 64) { SYNC(); stack_overflow(rt); goto exception; }
         for (uint32_t i = 0; i < n; i++) sp[i] = i < arr->u.arr.dlen && arr->u.arr.v[i] != V_HOLE ? arr->u.arr.v[i] : V_UNDEF;
         argv = sp; argc = n; sp += n;
       }
@@ -950,10 +1150,15 @@ static COLD int vm_cold(js_rt *rt, frame *f, const uint8_t **pcp, jsval **spp, i
       jobj *p = obj_proto(O(home));
       if (!p) { v = V_UNDEF; sp[-1] = v; break; }
       jatom a; uint32_t idx;
+      /* converting the key may run script code that gives home another prototype and drops this one */
+      tmp_push(rt, V_OBJ(p));
       r = to_key(rt, key, &a, &idx);
+      if (r >= 0) {
+        if (r == 1) a = atom_index(rt, idx);
+        r = get_prop_recv(rt, V_OBJ(p), a, f->thisv, &v);
+      }
+      tmp_pop(rt, 1);
       THROWIF(r);
-      if (r == 1) a = atom_index(rt, idx);
-      THROWIF(get_prop_recv(rt, V_OBJ(p), a, f->thisv, &v));
       sp[-1] = v;
       break;
     }
@@ -964,15 +1169,23 @@ static COLD int vm_cold(js_rt *rt, frame *f, const uint8_t **pcp, jsval **spp, i
       if (!V_ISOBJ(home)) { throw_err(rt, E_SYNTAX, "'super' keyword unexpected here"); goto exception; }
       jobj *p = obj_proto(O(home));
       jatom a; uint32_t idx;
+      if (p) tmp_push(rt, V_OBJ(p));   /* as in GETSUPER: the key conversion may drop it */
       r = to_key(rt, key, &a, &idx);
+      if (r >= 0) {
+        if (r == 1) a = atom_index(rt, idx);
+        r = p ? set_prop_ex(rt, V_OBJ(p), a, val, f->thisv, STRICT()) : set_prop_ex(rt, f->thisv, a, val, f->thisv, STRICT());
+      }
+      if (p) tmp_pop(rt, 1);
       THROWIF(r);
-      if (r == 1) a = atom_index(rt, idx);
-      if (p) THROWIF(set_prop_with_receiver(rt, V_OBJ(p), a, val, f->thisv));
-      else THROWIF(set_prop(rt, f->thisv, a, val));
       sp[-2] = val; sp--;
       break;
     }
-    case OP_NEWSYM: sp[-1] = V_SYM(sym_new(rt, S(sp[-1]))); break;
+    case OP_NEWSYM: {   /* a class #name */
+      jsym *ps = sym_new(rt, S(sp[-1]));
+      ps->h.flags |= SYF_PRIVATE;
+      sp[-1] = V_SYM(ps);
+      break;
+    }
     case OP_SETNAME: break;
 
     /* ---- operators ---- */
@@ -1032,6 +1245,7 @@ static COLD int vm_cold(js_rt *rt, frame *f, const uint8_t **pcp, jsval **spp, i
           for (uint32_t i = 0; i < ks->u.arr.len; i++) {
             jsval k = ks->u.arr.v[i];
             int dup = 0;
+            THROWIF(native_poll_n(rt, p != ob ? 4 + n / 16 : 4));
             if (p != ob) for (uint32_t j = 0; j < n; j++) {
               jsval e = it->u.forin.keys[j];
               if (str_eq(rt, V_ISPTR(e) ? (jstr *)V_PTR(e) : S(e), S(k))) { dup = 1; break; }
@@ -1041,8 +1255,7 @@ static COLD int vm_cold(js_rt *rt, frame *f, const uint8_t **pcp, jsval **spp, i
             if (get_own_prop(rt, p, k, &pv, &attrs, &found) < 0) goto exception;
             if (n == cap) {
               cap = cap ? cap * 2 : 16;
-              it->u.forin.keys = realloc(it->u.forin.keys, cap * sizeof(jsval));
-              if (!it->u.forin.keys) { fputs("libjs: out of memory\n", stderr); abort(); }
+              it->u.forin.keys = jm_xrealloc(it->u.forin.keys, cap * sizeof(jsval));
             }
             it->u.forin.keys[n++] = (found && !(attrs & P_E)) ? MKV(TAG_PTR, S(k)) : k;
             it->u.forin.n = n;
@@ -1124,9 +1337,10 @@ static COLD int vm_cold(js_rt *rt, frame *f, const uint8_t **pcp, jsval **spp, i
         for (;;) {
           int done;
           jsval e;
+          if (native_poll_n(rt, POLL_CALL) < 0) { iter_close(rt, it); sp[-2] = V_UNDEF; goto exception; }
           if (iter_step(rt, it, nx, &e, &done) < 0) { sp[-2] = V_UNDEF; goto exception; }
           if (done) break;
-          arr_push(rt, a, e);
+          if (arr_push(rt, a, e) < 0) { iter_close(rt, it); sp[-2] = V_UNDEF; goto exception; }
         }
         sp[-2] = V_UNDEF;
       }
@@ -1138,10 +1352,62 @@ static COLD int vm_cold(js_rt *rt, frame *f, const uint8_t **pcp, jsval **spp, i
       if (nx != V_UNDEF) { SYNC(); rt->sp = sp + 2; THROWIF(iter_close(rt, it)); }
       break;
     }
+    case OP_ITERCLOSEA: {   /* [it next] -> [return() result, true] or [undefined, false] */
+      jsval it = sp[-2], nx = sp[-1];
+      sp[-2] = V_UNDEF; sp[-1] = V_FALSE;
+      if (nx == V_UNDEF || !V_ISOBJ(it)) break;
+      SYNC();
+      rt->sp = sp;
+      jsval m, r;
+      THROWIF(get_prop(rt, it, rt->a_return_, &m));
+      if (V_ISNULLISH(m)) break;
+      if (!obj_is_callable(m)) { THROW_TYPE("return is not a function"); goto exception; }
+      sp[-2] = it;   /* rooted while return() runs */
+      THROWIF(vm_call(rt, m, it, 0, NULL, &r));
+      sp[-2] = r; sp[-1] = V_TRUE;
+      break;
+    }
     case OP_ITERDONE: break;
+    case OP_ITERCLOSEX: {
+      /* [it next undefined exc]: an exception left the body of a for-of loop
+       * or an array destructuring.
+       * The iterator is closed; an error from its return() is dropped and
+       * the exception goes on, unless the loop is left by a generator's
+       * return, where such an error replaces it. */
+      jsval it = sp[-4], nx = sp[-3], ex = sp[-1];
+      SYNC();   /* the four slots stay on the stack (rooted) during return() */
+      if (ex == V_GENRET) {
+        if (nx != V_UNDEF && iter_close(rt, it) < 0) { sp -= 4; goto exception; }
+      } else if (nx != V_UNDEF) {
+        rt->exc = ex; rt->has_exc = 1;
+        iter_close(rt, it);
+      }
+      sp -= 4;
+      rt->exc = ex; rt->has_exc = 1;
+      goto exception;
+    }
     case OP_ASYNCITERRESULT:
       if (!V_ISOBJ(sp[-1])) { SYNC(); THROW_TYPE("Iterator result is not an object"); goto exception; }
       break;
+
+    case OP_EVAL: {   /* eval(...) written as a plain call */
+      uint16_t argc = rd16(pc), namek = rd16(pc + 2), dk = rd16(pc + 4);
+      pc += 6;
+      jsval *argv = sp - argc;
+      jsval fnv = argv[-2];
+      SYNC();
+      if (is_eval_fn(fnv)) {
+        /* a direct eval: the code sees the variables, this and super of the caller */
+        v = argc ? argv[0] : V_UNDEF;
+        if (V_ISSTR(v)) THROWIF(eval_direct(rt, f, S(v), O(K[dk]), &v));
+      } else {
+        if (!obj_is_callable(fnv)) { throw_not_callable(rt, fnv, K[namek]); goto exception; }
+        THROWIF(vm_call(rt, fnv, argv[-1], argc, argv, &v));
+      }
+      sp = argv - 1;
+      sp[-1] = v;
+      break;
+    }
 
     /* ---- generators and async ---- */
   default:
@@ -1162,6 +1428,7 @@ static int vm_run(js_rt *rt, int throw_first, jsval *result) {
   jsval *base, *sp = f->sp;
   const jsval *K;
   ic *ICS;
+  ic ic_scratch;
   int r;
   jsval v;
   int budget = VM_SLICE;
@@ -1224,7 +1491,7 @@ static int vm_run(js_rt *rt, int throw_first, jsval *result) {
         }
       }
       SYNC();
-      THROWIF(global_get(rt, key, c, &v));
+      THROWIF(global_get(rt, key, ICW(c), &v));
       *sp++ = v;
       break;
     }
@@ -1242,7 +1509,7 @@ static int vm_run(js_rt *rt, int throw_first, jsval *result) {
         }
       }
       SYNC();
-      THROWIF(global_set(rt, key, sp[-1], c, strict));
+      THROWIF(global_set(rt, key, sp[-1], ICW(c), strict));
       break;
     }
     case OP_GETFIELD: case OP_GETFIELD2: {
@@ -1263,7 +1530,7 @@ static int vm_run(js_rt *rt, int throw_first, jsval *result) {
         }
       }
       SYNC();
-      THROWIF(getfield_slow(rt, o, key, c, &v));
+      THROWIF(getfield_slow(rt, o, key, ICW(c), &v));
     got_field:
       if (opc == OP_GETFIELD) sp[-1] = v;
       else { sp[-1] = v; *sp++ = o; }
@@ -1288,7 +1555,7 @@ static int vm_run(js_rt *rt, int throw_first, jsval *result) {
         }
       }
       SYNC();
-      THROWIF(setfield_slow(rt, o, key, val, c));
+      THROWIF(setfield_slow(rt, o, key, val, ICW(c), STRICT()));
       sp[-2] = val; sp--;
       break;
     }
@@ -1322,7 +1589,7 @@ static int vm_run(js_rt *rt, int throw_first, jsval *result) {
         jobj *ob = O(o);
         double d = v_num(k);
         uint32_t i;
-        if (ob->cls == JC_ARRAY && d_u32(d, &i) && !(ob->of & (OF_FROZENARR | OF_SEALARR))) {
+        if (ob->cls == JC_ARRAY && d_u32(d, &i) && !(ob->of & OF_ARRMASK)) {
           if (i < ob->u.arr.dlen) { ob->u.arr.v[i] = val; sp[-3] = val; sp -= 2; break; }
           if (i == ob->u.arr.dlen && i == ob->u.arr.len && i < ob->u.arr.cap && (ob->of & OF_EXT)) {
             ob->u.arr.v[i] = val; ob->u.arr.dlen++; ob->u.arr.len++;
@@ -1331,7 +1598,7 @@ static int vm_run(js_rt *rt, int throw_first, jsval *result) {
         }
       }
       SYNC();
-      THROWIF(set_elem(rt, o, k, val));
+      THROWIF(set_elem_ex(rt, o, k, val, STRICT()));
       sp[-3] = val; sp -= 2;
       break;
     }
@@ -1367,7 +1634,7 @@ static int vm_run(js_rt *rt, int throw_first, jsval *result) {
         shape *old = o->sh;
         int had = shape_find(old, key) >= 0;
         obj_def(rt, o, key, sp[-1], P_DEFAULT);
-        if (!had && !(old->h.flags & SH_DICT) && !(o->sh->h.flags & SH_DICT) && o->sh != old) {
+        if (!had && !(old->h.flags & SH_DICT) && !(o->sh->h.flags & SH_DICT) && o->sh != old && !IC_SHARED(c)) {
           c->sh = old; c->hsh = o->sh; c->slot = o->sh->n - 1;
         }
       }
@@ -1396,7 +1663,7 @@ static int vm_run(js_rt *rt, int throw_first, jsval *result) {
         jobj *arr = O(sp[-1]);
         sp--;
         uint32_t n = arr->u.arr.len;
-        if (sp + n + 64 > rt->stack_end) { SYNC(); stack_overflow(rt); goto exception; }
+        if ((size_t)(rt->stack_end - sp) < (size_t)n + 64) { SYNC(); stack_overflow(rt); goto exception; }
         for (uint32_t i = 0; i < n; i++) sp[i] = i < arr->u.arr.dlen && arr->u.arr.v[i] != V_HOLE ? arr->u.arr.v[i] : V_UNDEF;
         argv = sp; argc = n; sp += n;
       }
@@ -1424,18 +1691,23 @@ static int vm_run(js_rt *rt, int throw_first, jsval *result) {
           r = fo->u.nat.f(rt, argv[-1], argc, argv, &v, fo->u.nat.data);
           rt->native_depth--;
           THROWIF(r);
+          if (UNLIKELY(argc >= 256)) native_work(rt, (size_t)argc >> 4);   /* Math.max(...big) walks every argument */
           sp = argv - 1;
           sp[-1] = v;
+          budget--;   /* a call of a built-in counts like a loop edge: the next edge sees a used-up slice */
           break;
         }
         if (fo->cls == JC_BOUND) {
-          int nb = fo->u.bound.nargs;
-          if (sp + nb + 64 > rt->stack_end) { SYNC(); stack_overflow(rt); goto exception; }
-          memmove(argv + nb, argv, argc * sizeof(jsval));
-          memcpy(argv, fo->u.bound.args, nb * sizeof(jsval));
+          /* the whole chain of bound functions in one step (bind flattened it) */
+          uint32_t nb = fo->u.bound.ba->total;
+          if ((size_t)nb + argc > MAX_CALL_ARGS || (size_t)(rt->stack_end - sp) < (size_t)nb + 64) { SYNC(); stack_overflow(rt); goto exception; }
+          if (nb) {
+            memmove(argv + nb, argv, argc * sizeof(jsval));
+            bound_fill(fo->u.bound.ba, argv + nb);
+          }
           argv[-1] = fo->u.bound.thisv;
-          argv[-2] = fnv = fo->u.bound.target;
-          argc += nb; sp += nb;
+          argv[-2] = fnv = fo->u.bound.callee;
+          argc += (int)nb; sp += nb;
           goto call_again;
         }
       }
@@ -1454,7 +1726,7 @@ static int vm_run(js_rt *rt, int throw_first, jsval *result) {
         jobj *arr = O(sp[-1]);
         sp--;
         uint32_t n = arr->u.arr.len;
-        if (sp + n + 64 > rt->stack_end) { SYNC(); stack_overflow(rt); goto exception; }
+        if ((size_t)(rt->stack_end - sp) < (size_t)n + 64) { SYNC(); stack_overflow(rt); goto exception; }
         for (uint32_t i = 0; i < n; i++) sp[i] = i < arr->u.arr.dlen && arr->u.arr.v[i] != V_HOLE ? arr->u.arr.v[i] : V_UNDEF;
         argv = sp; argc = n; sp += n;
       }
@@ -1692,7 +1964,7 @@ static int vm_run(js_rt *rt, int throw_first, jsval *result) {
         }
       }
       SYNC();
-      THROWIF(getfield_slow(rt, o, key, c, &v));
+      THROWIF(getfield_slow(rt, o, key, ICW(c), &v));
     got_lf:
       *sp++ = v;
       if (opc == OP_GETLOCF2) *sp++ = o;
@@ -1872,6 +2144,7 @@ static int vm_run(js_rt *rt, int throw_first, jsval *result) {
       int mode = g ? g->delegate_mode : 0;
       if (g) g->delegate_mode = 0;
       SYNC();
+      rt->sp = sp + 1;   /* recv is still in sp[0]: a getter for throw or return may run script code */
       if (g && g->kind == 2) { THROW_TYPE("yield* is not supported in async generators"); goto exception; }
       jsval res;
       if (mode == 0) { THROWIF(vm_call(rt, nx, it, 1, &recv, &res)); }
@@ -1951,6 +2224,7 @@ static int vm_run(js_rt *rt, int throw_first, jsval *result) {
         sp = h->sp;
         f->env = h->env;
         pc = h->pc;
+        f->flags &= ~FR_STRICTX;   /* no handler is inside a class: the class was left */
         *sp++ = rt->exc;
         rt->exc = V_UNDEF;
         rt->has_exc = 0;
@@ -2007,7 +2281,7 @@ static int gen_run(js_rt *rt, gen *g, int mode, jsval v, jsval *out) {
   f->argv = NULL; f->argc = 0;
   f->ret = NULL;
   f->hbase = rt->nhs;
-  f->flags = FR_ENTRY | FR_GEN;
+  f->flags = FR_ENTRY | FR_GEN | g->strictx;
   f->g = g;
   for (uint32_t i = 0; i < g->nhs; i++) {
     push_handler(rt, fb->code + g->hs[i].pc, base + g->hs[i].sp, g->hs[i].env, g->hs[i].kind);
@@ -2050,7 +2324,7 @@ static int gen_start(js_rt *rt, gen *g, jsval thisv, int argc, const jsval *argv
   if (rt->native_depth >= MAX_NATIVE_DEPTH) return stack_overflow(rt);
   jsval *saved = rt->sp;
   jsval *base = rt->sp;
-  if (base + argc + fb->nlocals + fb->maxstack > rt->stack_end) return stack_overflow(rt);
+  if ((size_t)(rt->stack_end - base) < (size_t)argc + fb->nlocals + fb->maxstack) return stack_overflow(rt);
   if (argc) memcpy(base, argv, argc * sizeof(jsval));
   rt->sp = base + argc;
   if (setup_frame(rt, fo, base, argc, thisv, V_UNDEF, NULL, FR_ENTRY | FR_GEN) < 0) { rt->sp = saved; return -1; }
@@ -2087,6 +2361,7 @@ static int gen_call(js_rt *rt, jobj *fo, jsval thisv, int argc, const jsval *arg
 /* mode: 0 next, 1 throw, 2 return. *done set. */
 int gen_resume(js_rt *rt, jobj *go, int mode, jsval v, jsval *ret, int *done) {
   gen *g = go->u.gen;
+  rt->script_calls++;
   if (g->state == GS_RUNNING) return THROW_TYPE("Generator is already running");
   if (g->state == GS_START && mode != 0) g->state = GS_DONE;
   if (g->state == GS_DONE) {
@@ -2271,7 +2546,7 @@ jstr *build_stack(js_rt *rt) {
     snprintf(buf, sizeof buf, ":%d)", line);
     sb_ascii(&b, buf);
   }
-  return sb_done(rt, &b);
+  return sb_take(rt, &b);
 }
 
 void vm_mark(js_rt *rt) {

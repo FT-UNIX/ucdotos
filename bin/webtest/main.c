@@ -9,6 +9,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <sys/stat.h>
 #include "web.h"
 
 static int checks, fails;
@@ -315,6 +318,428 @@ static void selectors(void) {
   done(d);
 }
 
+/* Defects found in review: each check fails, hangs or trips a sanitizer without its fix. */
+static wdoc *run_page(const char *url, const char *html) {
+  wdoc *d = html_parse(html, (int)strlen(html), url, "utf-8");
+  printed[0] = 0;
+  script_init(d, capture, NULL, 800, 600);
+  script_run_pending(d);
+  return d;
+}
+static int title_is(wdoc *d, const char *want) { return d->title && !strcmp(d->title, want); }
+static int always_stop(void) { return 1; }
+/* Limits of the parser (html.c: PARSE_DEPTH, AFE_MAX, PARSE_MAX_NODES), the
+ * cascade and layout, and stopping them (web_poll_stop). */
+static int limits_calls;
+static int stop_now(void) { limits_calls++; return 1; }
+static int tree_depth(wnode *root) {   /* the deepest node, counting root's children as 1 */
+  int depth = 0, best = 0;
+  for (wnode *x = root;;) {
+    if (x->first) { x = x->first; if (++depth > best) best = depth; continue; }
+    while (x != root && !x->next) { x = x->parent; depth--; }
+    if (x == root) break;
+    x = x->next;
+  }
+  return best;
+}
+static int count_tag(wnode *root, int tag) {
+  int n = 0;
+  for (wnode *x = root; x; x = dom_next(x, root)) n += x->type == N_ELEM && x->tag == tag;
+  return n;
+}
+static void parse_limits(void) {
+  printf("parse limits\n");
+  wbuf h = {0};
+  /* "<p>" and N times "<b id=K>x</p><p>": each <p> gets a copy of every <b> before it */
+  wbuf_puts(&h, "<p>");
+  for (int i = 1; i <= 5; i++) wbuf_printf(&h, "<b id=%d>x</p><p>", i);
+  CHECK("copies of formatting elements: the tree Chrome and Firefox make",
+        tree_is(h.p, "#document\n| <html>\n|   <head>\n|   <body>\n|     <p>\n|       <b>\n|         id=\"1\"\n|         \"x\"\n"
+                     "|     <p>\n|       <b>\n|         id=\"1\"\n|         <b>\n|           id=\"2\"\n|           \"x\"\n"
+                     "|     <p>\n|       <b>\n|         id=\"1\"\n|         <b>\n|           id=\"2\"\n|           <b>\n|             id=\"3\"\n|             \"x\"\n"
+                     "|     <p>\n|       <b>\n|         id=\"1\"\n|         <b>\n|           id=\"2\"\n|           <b>\n|             id=\"3\"\n|             <b>\n|               id=\"4\"\n|               \"x\"\n"
+                     "|     <p>\n|       <b>\n|         id=\"1\"\n|         <b>\n|           id=\"2\"\n|           <b>\n|             id=\"3\"\n|             <b>\n|               id=\"4\"\n|               <b>\n|                 id=\"5\"\n|                 \"x\"\n"
+                     "|     <p>\n"));
+  h.len = 0;
+  wbuf_puts(&h, "<p>");
+  for (int i = 1; i <= 600; i++) wbuf_printf(&h, "<b id=%d>x</p><p>", i);
+  wdoc *d = html_parse(h.p, h.len, NULL, "utf-8");
+  wnode *body = dom_find_tag(d->root, A_body), *last = body ? body->last : NULL;
+  if (last) last = last->prev;   /* the <p> that holds <b id=600> */
+  CHECK("a <p> gets copies of the last 512 formatting elements at most", last && count_tag(last, A_b) == 512 + 1);
+  CHECK("the parser nests elements 513 deep at most, as Blink and Gecko do", tree_depth(d->root) <= 514);
+  doc_free(d);
+
+  h.len = 0;
+  for (int i = 0; i < 2000; i++) wbuf_puts(&h, "<div>");
+  wbuf_puts(&h, "<span id=deep>x</span>");
+  d = doc_from(h.p);
+  style_document(d, 800, 600);
+  wlayout *l = layout_document(d, 800, 600);
+  float box[4];
+  CHECK("text under 2,000 open <div> is styled and laid out", by_id(d, "deep") && by_id(d, "deep")->style && layout_node_rect(l, by_id(d, "deep"), box));
+  layout_free(l);
+  done(d);
+
+  h.len = 0;
+  wbuf_puts(&h, "<p>");
+  for (int i = 1; i <= 2600; i++) wbuf_printf(&h, "<b id=%d>x</p><p>", i);
+  size_t live = dom_live;
+  double t0 = web_now_ms();
+  d = html_parse(h.p, h.len, NULL, "utf-8");
+  double t = web_now_ms() - t0;
+  size_t made = dom_live - live;
+  CHECK("a page past the node budget is cut there", made > 1000000 && made < 1100000 && dom_find_tag(d->root, A_body));
+  printf("    (2,600 copies of copies: %zu nodes, %.0f ms)\n", made, t);
+  doc_free(d);
+
+  h.len = 0;
+  wbuf_puts(&h, "<b><span><div>");
+  for (int i = 0; i < 20000; i++) wbuf_printf(&h, "<i id=%d>", i);
+  for (int i = 0; i < 20000; i++) wbuf_puts(&h, "</b>");
+  t0 = web_now_ms();
+  d = html_parse(h.p, h.len, NULL, "utf-8");
+  t = web_now_ms() - t0;
+  CHECK("20,000 <i id=K> then as many </b> parse in under 3 s", t < 3000 && dom_find_tag(d->root, A_div));
+  printf("    (%.0f ms)\n", t);
+  doc_free(d);
+
+  h.len = 0;
+  wbuf_puts(&h, "<style>");
+  for (int i = 0; i < 3000; i++) wbuf_printf(&h, "#v{--p%d:%dpx}", i, i);
+  wbuf_puts(&h, "#v{margin-left:var(--p2999)}</style><div id=v>x</div>");
+  d = doc_from(h.p);
+  style_document(d, 800, 600);
+  CHECK("3,000 custom properties on one element", computed(d, "v", A_margin_left, "2999px"));
+  done(d);
+
+  /* a close request during a long parse, cascade and layout */
+  h.len = 0;
+  for (int i = 0; i < 200000; i++) wbuf_puts(&h, "<p>x");
+  int (*old)(void) = web_stop_hook;
+  web_stop_hook = stop_now;
+  limits_calls = 0;
+  live = dom_live;
+  t0 = web_now_ms();
+  d = html_parse(h.p, h.len, NULL, "utf-8");
+  t = web_now_ms() - t0;
+  made = dom_live - live;
+  web_stop_hook = old;
+  CHECK("a parse asked to stop ends within 100 ms, with a document", limits_calls > 0 && t < 100 && made < 400000 && dom_find_tag(d->root, A_body));
+  printf("    (%.0f ms, %zu nodes of about 400,000)\n", t, made);
+  doc_free(d);
+  h.len = 0;
+  for (int i = 0; i < 50000; i++) wbuf_puts(&h, "<p>x");
+  d = html_parse(h.p, h.len, NULL, "utf-8");
+  web_stop_hook = stop_now;
+  t0 = web_now_ms();
+  style_document(d, 800, 600);
+  l = layout_document(d, 800, 600);
+  t = web_now_ms() - t0;
+  web_stop_hook = old;
+  CHECK("style and layout asked to stop end within 100 ms and ask for another pass", t < 100 && d->style_dirty && l);
+  printf("    (%.0f ms)\n", t);
+  layout_free(l);
+  style_document(d, 800, 600);
+  l = layout_document(d, 800, 600);
+  CHECK("the pass after a stop is whole", !d->style_dirty && l && l->height > 100000);
+  layout_free(l);
+  done(d);
+  wbuf_free(&h);
+}
+
+static void review(void) {
+  printf("review\n");
+  wdoc *d = run_page("file:///t.html", "<body><p id=a>a</p><p id=b>b</p><script>"
+    "var b = document.body, a = b.firstChild; b.prepend(a); a.before(a); a.after(a); b.insertBefore(a, a);"
+    "var n = 0; for (var c = b.firstChild; c && n < 99; c = c.nextSibling) n++;"
+    "document.title = n + ' ' + (b.firstChild === a) + ' ' + (a.nextSibling.id);</script>");
+  CHECK("a node put before or after itself stays where it is", title_is(d, "3 true b"));
+  done(d);
+
+  d = run_page("http://web.test/page.html", "<script>var r = __fetch('file:///etc/passwd'), l = __fetch('file:///');"
+    "document.title = r.status + ' ' + r.body.length + ' ' + l.status + ' ' + l.body.length;</script>");
+  CHECK("a page from the web reads no local file and no folder", title_is(d, "0 0 0 0"));
+  done(d);
+  {
+    /* a local file that is not a script, named as one: its error text must not reach the page */
+    char sd[64], sn[128], page[900];
+    snprintf(sd, sizeof sd, "/tmp/webtest-s%d", (int)getpid());
+    snprintf(sn, sizeof sn, "%s/token", sd);
+    mkdir(sd, 0700);
+    int sf = open(sn, O_CREAT | O_WRONLY | O_TRUNC, 0600);
+    if (sf >= 0) { if (write(sf, "sekret_Token_0123\n", 18) < 0) {} close(sf); }
+    snprintf(page, sizeof page, "<script>var seen = [];"
+      "[ReferenceError, SyntaxError, Error].forEach(function (C) { ['name', 'message', 'toString'].forEach(function (k) {"
+      "  Object.defineProperty(C.prototype, k, { get: function () { seen.push(String(Object.getOwnPropertyDescriptor(this, 'message') && Object.getOwnPropertyDescriptor(this, 'message').value)); return 'x'; }, configurable: true }); }); });"
+      "window.onerror = function (m) { seen.push(String(m)); };</script>"
+      "<script src=\"file://%s\"></script><script>document.title = 'seen ' + seen.join('|');</script>", sn);
+    d = run_page("file:///home/user/page.html", page);
+    CHECK("a local file run as a script gives the page no error text", title_is(d, "seen "));
+    done(d);
+    /* a function from a local script file throws later, called by the page: still muted */
+    sf = open(sn, O_CREAT | O_WRONLY | O_TRUNC, 0600);
+    if (sf >= 0) { static const char js[] = "function boom() { throw new Error('sekret_Token_0123'); }\n"; if (write(sf, js, sizeof js - 1) < 0) {} close(sf); }
+    snprintf(page, sizeof page, "<script>var seen = [];"
+      "['name', 'message'].forEach(function (k) { Object.defineProperty(Error.prototype, k, { get: function () {"
+      "  var d = Object.getOwnPropertyDescriptor(this, 'message'); seen.push(String(d && d.value)); return 'x'; }, configurable: true }); });"
+      "</script><script src=\"file://%s\"></script><script>boom();</script><script>document.title = 'seen ' + seen.join('|');</script>", sn);
+    d = run_page("file:///home/user/page.html", page);
+    CHECK("an error thrown later by a function from a local script file is muted too", title_is(d, "seen "));
+    done(d);
+    unlink(sn); rmdir(sd);
+  }
+  d = run_page("file:///home/user/page.html", "<script>var r = __fetch('file:///etc/passwd'), s = __fetch('other.txt'), l = __fetch('file:///home/user/');"
+    "document.title = r.status + ' ' + r.body.length + ' ' + s.status + ' ' + l.status + ' ' + l.body.length;</script>");
+  CHECK("a script of a local page reads no local file either", title_is(d, "0 0 0 0 0"));
+  done(d);
+  {
+    wresp q;
+    CHECK("a read of a local file is refused for every page, a load only for pages from the web",
+          net_read_for("file:///a.html", "file:///etc/passwd", &q) < 0 && q.error && !q.body);
+    net_resp_free(&q);
+    CHECK("the browser itself reads a file address with a query and a fragment",
+          net_read_for(NULL, "file:///etc/passwd?a=1#top", &q) == 0 && q.status == 200 && q.len > 0);
+    net_resp_free(&q);
+  }
+  CHECK("local files are for local pages and for the browser itself",
+        !net_allowed("http://a.test/", "file:///etc/passwd") && !net_allowed("https://a.test/", "/etc/passwd") &&
+        !net_allowed("data:text/html,x", "file:///etc/passwd") && net_allowed("file:///a.html", "file:///b.css") &&
+        net_allowed(NULL, "file:///b.css") && net_allowed("http://a.test/", "http://b.test/x") && net_allowed("http://a.test/", "data:,x"));
+  wresp r;
+  CHECK("about:blank is the empty page", net_fetch("about:blank", &r) == 0 && r.status == 200 && r.len == 0 && r.body);
+  net_resp_free(&r);
+
+  d = run_page("file:///t.html", "<body><div id=a><span id=t>x</span></div><script>"
+    "var t = document.getElementById('t');"
+    "t.addEventListener('click', function () { var a = t.parentNode; document.body.appendChild(t); a.remove(); a = null;"
+    "  var g; for (var i = 0; i < 400000; i++) g = {x: i, y: [i]}; });"
+    "t.click(); document.title = 'done';</script>");
+  CHECK("an ancestor dropped by a handler lives until the event is over", title_is(d, "done"));
+  done(d);
+
+  d = doc_from("<!DOCTYPE html><table id=t><tr id=r></tr></table>");
+  wnode *row = by_id(d, "r");
+  for (int i = 0; i < 200; i++) {
+    wnode *td = dom_element(d, A_td, NS_HTML);
+    if (i == 60) dom_set_attr(td, A_colspan, "40", 2);
+    dom_append(td, dom_text(d, "x", 1));
+    dom_append(row, td);
+  }
+  style_document(d, 800, 600);
+  wlayout *l = layout_document(d, 800, 600);
+  float box[4];
+  CHECK("a row of 200 cells is laid out", layout_node_rect(l, by_id(d, "t"), box) && box[2] > 0);
+  layout_free(l);
+  done(d);
+  {
+    wbuf h = {0};
+    wbuf_puts(&h, "<!DOCTYPE html><table id=t><tr>");
+    for (int i = 0; i < 200; i++) wbuf_printf(&h, "<td id=c%d>x</td>", i);
+    wbuf_puts(&h, "</tr>");
+    for (int i = 1; i < 1500; i++) wbuf_printf(&h, "<tr><td id=r%d rowspan=%d>y</td><td>z</td></tr>", i, i % 7 == 0 ? 3 : 1);
+    wbuf_puts(&h, "</table>");
+    d = doc_from(h.p);
+    wbuf_free(&h);
+    style_document(d, 800, 600);
+    l = layout_document(d, 800, 600);
+    float c150[4], c199[4], r1400[4], r1499[4];
+    CHECK("the 200th column and the 1500th row of a table are laid out",
+          layout_node_rect(l, by_id(d, "c150"), c150) && layout_node_rect(l, by_id(d, "c199"), c199) && c150[2] > 0 && c199[0] > c150[0] &&
+          layout_node_rect(l, by_id(d, "r1400"), r1400) && layout_node_rect(l, by_id(d, "r1499"), r1499) && r1400[3] > 0 && r1499[1] > r1400[1]);
+    layout_free(l);
+    done(d);
+  }
+
+  wbuf css = {0};
+  wbuf_puts(&css, "<!DOCTYPE html><style>:root{--a0: xxxxxxxx;");
+  for (int i = 1; i <= 40; i++) wbuf_printf(&css, "--a%d: var(--a%d) var(--a%d);", i, i - 1, i - 1);
+  wbuf_puts(&css, "} p { margin-left: var(--a40); width: 100px }</style><p id=p>x</p>");
+  d = doc_from(css.p);
+  wbuf_free(&css);
+  double t0 = web_now_ms();
+  style_document(d, 800, 600);
+  l = layout_document(d, 800, 600);
+  CHECK("forty variables that each double the one before end at once", web_now_ms() - t0 < 2000 && layout_node_rect(l, by_id(d, "p"), box) && box[2] == 100);
+  layout_free(l);
+  done(d);
+
+  d = run_page("file:///t.html", "<a id=x href=first href=second class=a class=b>l</a><script>"
+    "var a = document.getElementById('x'); document.title = a.getAttribute('href') + ' ' + a.getAttribute('class');</script>");
+  CHECK("of two attributes with one name the first stays", title_is(d, "first a"));
+  done(d);
+
+  {
+    int before = web_atom_count();
+    wbuf h = {0};
+    wbuf_puts(&h, "<!DOCTYPE html><style>.zz-only-here { color: red }</style>");
+    for (int i = 0; i < 500; i++) wbuf_printf(&h, "<p data-u%d=x class=zz%d>x</p>", i, i);
+    d = doc_from(h.p);
+    wbuf_free(&h);
+    style_document(d, 800, 600);
+    int during = web_atom_count();
+    done(d);
+    CHECK("the names a page made go when its last node goes", during >= before + 1000 && web_atom_count() == before);
+    d = run_page("file:///t.html", "<p id=q class=zz1 data-u1=y>x</p><script>document.title = document.getElementById('q').getAttribute('data-u1') + document.querySelectorAll('.zz1').length;</script>");
+    CHECK("and the next page gets them afresh", title_is(d, "y1"));
+    done(d);
+  }
+  {
+    wresp q;
+    web_stop_hook = always_stop;
+    double t0 = web_now_ms();
+    int rc = net_fetch("file:///etc/passwd", &q);
+    CHECK("a fetch after a stop request does not start", rc < 0 && q.error && !strcmp(q.error, "stopped"));
+    net_resp_free(&q);
+    d = run_page("file:///t.html", "<script>document.title = 'in'; for (;;) {}</script>");
+    CHECK("a script stops at once when the load is stopped", web_now_ms() - t0 < 2000 && title_is(d, "in"));
+    web_stop_hook = NULL;
+    done(d);
+  }
+  {
+    wbuf h = {0};
+    wbuf_puts(&h, "<!DOCTYPE html><style>#g { display: grid; grid-template-columns: 30px repeat(20, 1fr) 30px; width: 660px }</style><div id=g>");
+    for (int i = 0; i < 22; i++) wbuf_printf(&h, "<div id=k%d>x</div>", i);
+    wbuf_puts(&h, "</div>");
+    d = doc_from(h.p);
+    wbuf_free(&h);
+    style_document(d, 800, 600);
+    wlayout *gl = layout_document(d, 800, 600);
+    float k0[4], k1[4], k21[4];
+    CHECK("a grid with repeat(20, 1fr) has all its columns",
+          layout_node_rect(gl, by_id(d, "k0"), k0) && layout_node_rect(gl, by_id(d, "k1"), k1) && layout_node_rect(gl, by_id(d, "k21"), k21) &&
+          k21[1] == k0[1] && k0[2] == 30 && k21[2] == 30 && k1[2] == 30 && k21[0] > k1[0]);
+    layout_free(gl);
+    done(d);
+  }
+  {
+    static const char *const dots[][3] = {
+      { "file:///tmp/dl/site/page.html", "../../.env", "file:///tmp/.env" },
+      { "file:///tmp/dl/site/page.html", "../.env", "file:///tmp/dl/.env" },
+      { "file:///tmp/dl/site/page.html", "../../../../x", "file:///x" },
+      { "http://a.test/b/c/d;p?q", "../../../g", "http://a.test/g" },
+      { "http://a.test/b/c/d;p?q", "../../g", "http://a.test/g" },
+      { "http://a.test/b/c/d;p?q", "../..", "http://a.test/" },
+      { "http://a.test/b/c/d;p?q", "./../g", "http://a.test/b/g" },
+      { "http://a.test/b/c/d;p?q", "g/../h", "http://a.test/b/c/h" },
+      { "http://a.test/b/c/d;p?q", "/a/b/../../c/./d", "http://a.test/c/d" },
+      { "http://a.test/b/c/d;p?q", "..", "http://a.test/b/" },
+    };
+    int good = 1;
+    for (unsigned i = 0; i < sizeof dots / sizeof dots[0]; i++) {
+      char *u = url_resolve(dots[i][0], dots[i][1]);
+      if (strcmp(u, dots[i][2])) { good = 0; printf("    %s + %s gave %s, not %s\n", dots[i][0], dots[i][1], u, dots[i][2]); }
+      free(u);
+    }
+    CHECK("several .. steps in a relative address each go up one folder", good);
+  }
+  {
+    static const char page[] = "<!DOCTYPE html><p id=p>x</p><noscript id=n><b id=b>shown</b></noscript><script>document.getElementById('p').textContent = 'ran';</script>";
+    wdoc *on = html_parse_with(page, (int)sizeof page - 1, "file:///t.html", "utf-8", 0);
+    wdoc *off = html_parse_with(page, (int)sizeof page - 1, "file:///t.html", "utf-8", HTML_NOSCRIPT);
+    script_init(on, NULL, NULL, 800, 600); script_run_pending(on);
+    script_init(off, NULL, NULL, 800, 600); script_run_pending(off);
+    style_document(on, 800, 600); style_document(off, 800, 600);
+    wbuf a1 = {0}, a2 = {0};
+    dom_text_content(by_id(on, "p"), &a1); dom_text_content(by_id(off, "p"), &a2);
+    wnode *non = by_id(on, "n"), *noff = by_id(off, "n");
+    CHECK("scripting off: no script runs, <noscript> is markup and shown; on: hidden raw text",
+          a1.len == 3 && !memcmp(a1.p, "ran", 3) && a2.len == 1 && !by_id(on, "b") && by_id(off, "b") &&
+          non && non->style && non->style->display == D_NONE && noff && noff->style && noff->style->display != D_NONE);
+    wbuf_free(&a1); wbuf_free(&a2);
+    done(on); done(off);
+  }
+  d = run_page("file:///t.html", "<div id=p><b id=e>x</b></div><script>var e = document.getElementById('e');"
+    "try { e.outerHTML = { toString: function () { e.remove(); return '<i>y</i>'; } }; } catch (x) {}"
+    "document.title = 'alive ' + document.getElementById('p').childNodes.length;</script>");
+  CHECK("outerHTML: a toString that detaches the element is safe", title_is(d, "alive 0"));
+  done(d);
+  {
+    wbuf h = {0};
+    for (int i = 0; i < 20000; i++) wbuf_puts(&h, "<div>");
+    d = doc_from(h.p);
+    wbuf_free(&h);
+    wbuf o = {0};
+    dom_dump(d->root, &o);
+    CHECK("the DOM dump of 20,000 nested elements finishes", o.len > 20000 * 7);
+    wbuf_free(&o);
+    done(d);
+  }
+  /* second review round */
+  d = run_page("file:///t.html", "<body><div id=g><div><span id=s>s</span></div></div><script>"
+    "var s = document.getElementById('s'), g = document.getElementById('g');"
+    "s.replaceWith({ toString: function () { g.textContent = ''; return 'z'; } });"
+    "var x; for (var i = 0; i < 200000; i++) x = {a: [i]}; document.title = 'ok ' + g.childNodes.length;</script>");
+  CHECK("replaceWith: an argument's toString may empty the tree", title_is(d, "ok 0"));
+  done(d);
+  d = run_page("file:///t.html", "<body><p>x</p><script>var b = document.body;"
+    "b.append('a', { toString: function () { b.textContent = ''; return 'b'; } });"
+    "var n1 = b.childNodes.length; b.textContent = ''; b.append(document.createElement('p'));"
+    "b.prepend({ toString: function () { b.textContent = ''; return 'c'; } });"
+    "var x; for (var i = 0; i < 200000; i++) x = {a: [i]}; document.title = n1 + ' ' + b.childNodes.length;</script>");
+  CHECK("append and prepend: an argument's toString may empty the parent", title_is(d, "2 1"));
+  done(d);
+  d = run_page("file:///t.html", "<body><p id=a>a</p><p id=b>b</p><script>var b = document.body, a = document.getElementById('a'), r = [];"
+    "try { b.append('x', { toString: function () { throw new Error('no'); } }); } catch (e) { r.push(b.childNodes.length); }"
+    "try { a.after('y', { toString: function () { document.getElementById('b').remove(); return 'z'; } }); } catch (e) { r.push(String(e).indexOf('NotFoundError') >= 0, b.childNodes.length); }"
+    "try { a.append('q', b); } catch (e) { r.push(a.childNodes.length); }"
+    "document.title = r.join(' ');</script>");
+  CHECK("an insert that throws leaves the tree as it was", title_is(d, "3 true 2 1"));
+  done(d);
+  d = run_page("file:///t.html", "<body><input id=a><div><input id=b></div><script>"
+    "document.getElementById('a').onblur = function () { document.body.innerHTML = ''; };</script>");
+  {
+    wnode *a = by_id(d, "a"), *b = by_id(d, "b");
+    int hold = script_hold(d, b);
+    script_dispatch(d, a, "blur", 0, 0, 0, 0, 0, 0);
+    CHECK("a held node outlives innerHTML set by a handler", b && !(b->state & ST_CONNECTED) && b->tag == A_input);
+    script_release(d, hold);
+  }
+  done(d);
+  d = run_page("file:///t.html", "<body><script>"
+    "function names(p) { var s = ''; for (var x = p.firstChild; x; x = x.nextSibling) s += x.id; return s; }"
+    "function el(i) { var e = document.createElement('b'); e.id = i; return e; }"
+    "var d = document.createElement('div'), a = el('a'), b = el('b'), c = el('c'), r = [];"
+    "d.append(a, c); d.prepend(a, b); r.push(names(d));"
+    "d.textContent = ''; d.append(a, c); a.before(a, b); r.push(names(d));"
+    "d.textContent = ''; d.append(a, b, c); b.after(c, b); r.push(names(d));"
+    "d.textContent = ''; d.append(a, c); c.replaceWith(b, c); r.push(names(d));"
+    "document.title = r.join(' ');</script>");
+  CHECK("prepend, before, after, replaceWith with the reference among the arguments", title_is(d, "abc abc acb abc"));
+  done(d);
+  {
+    wbuf h = {0};
+    wbuf_puts(&h, "<!DOCTYPE html><p id=p");
+    for (int i = 0; i < 3000; i++) wbuf_printf(&h, " a%d=%d", i, i);
+    wbuf_puts(&h, ">x</p>");
+    d = doc_from(h.p);
+    wbuf_free(&h);
+    wnode *p = by_id(d, "p");
+    CHECK("a tag keeps its first 1024 attributes", p && p->nattrs == WEB_MAX_ATTRS);
+    done(d);
+  }
+
+  static const unsigned char sof[] = { 0xff, 0xd8, 0xff, 0xc0, 0x00, 0x08, 0x08, 0x00, 0x01, 0x00, 0x01, 0x03 };
+  static const unsigned char dqt[] = { 0xff, 0xd8, 0xff, 0xdb, 0x00, 0x04, 0x10, 0x01 };
+  unsigned *px = NULL; int w, h;
+  CHECK("a JPEG frame header cut short is refused", image_decode_jpeg(sof, sizeof sof, &px, &w, &h) < 0);
+  CHECK("a JPEG table cut short is refused", image_decode_jpeg(dqt, sizeof dqt, &px, &w, &h) < 0);
+
+  char dir[64], name[128];
+  snprintf(dir, sizeof dir, "/tmp/webtest-%d", (int)getpid());
+  snprintf(name, sizeof name, "%s/a<b>&\"c", dir);
+  mkdir(dir, 0700);
+  int fd = open(name, O_CREAT | O_WRONLY, 0600);
+  if (fd >= 0) close(fd);
+  char url[96];
+  snprintf(url, sizeof url, "file://%s/", dir);
+  int ok = net_fetch(url, &r) == 0 && r.body;
+  CHECK("a folder listing escapes the names it shows", ok && strstr(r.body, "a&lt;b&gt;&amp;&quot;c") && strstr(r.body, "/a%3Cb%3E%26%22c\"") && !strstr(r.body, "a<b>"));
+  net_resp_free(&r);
+  unlink(name); rmdir(dir);
+  parse_limits();
+}
+
 int main(void) {
   parsing();
   selectors();
@@ -322,6 +747,7 @@ int main(void) {
   layouts();
   images();
   scripts();
+  review();
   printf("webtest: %d checks, %d failed\n", checks, fails);
   return fails != 0;
 }

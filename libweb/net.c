@@ -23,6 +23,7 @@
 
 #define MAX_BODY (32 << 20)
 #define TIMEOUT_MS 20000
+#define TOTAL_MS 60000.0
 
 /* ---------------------------------------------------------------------- URL */
 int url_split(const char *url, char *scheme, int ns, char *host, int nh, int *port, const char **path) {
@@ -65,11 +66,13 @@ static void remove_dots(wbuf *out, const char *path, int n) {
     if (n - i >= 3 && !strncmp(path + i, "/./", 3)) { i += 2; continue; }
     if (n - i == 2 && !strncmp(path + i, "/.", 2)) { wbuf_putc(&o, '/'); i += 2; continue; }
     if ((n - i >= 4 && !strncmp(path + i, "/../", 4)) || (n - i == 3 && !strncmp(path + i, "/..", 3))) {
+      /* "/../" becomes "/" in what is left to read (so a second "/../" is seen as one too),
+       * and the last segment written goes, with its slash */
+      int last = n - i == 3;
       i += 3;
-      if (i < n && path[i] == '/') i++;
       while (o.len && o.p[o.len - 1] != '/') o.len--;
       if (o.len) o.len--;
-      wbuf_putc(&o, '/');
+      if (last) wbuf_putc(&o, '/');
       continue;
     }
     if ((n - i == 1 && path[i] == '.') || (n - i == 2 && !strncmp(path + i, "..", 2))) break;
@@ -144,8 +147,26 @@ static const char *type_for(const char *path) {
   if (wstrieq(dot, ".css")) return "text/css";
   if (wstrieq(dot, ".js") || wstrieq(dot, ".mjs")) return "text/javascript";
   if (wstrieq(dot, ".png")) return "image/png";
-  if (wstrieq(dot, ".txt") || wstrieq(dot, ".md")) return "text/plain";
-  return "application/octet-stream";
+  if (wstrieq(dot, ".jpg") || wstrieq(dot, ".jpeg")) return "image/jpeg";
+  if (wstrieq(dot, ".json")) return "application/json";
+  /* any other file of this machine is shown as text, never run as a page: a name such
+   * as .bashrc or notes.conf says nothing about HTML */
+  return "text/plain";
+}
+/* a file name as text, and as part of an address, in the listing below */
+static void put_text(wbuf *b, const char *s) {
+  for (; *s; s++) {
+    if (*s == '<') wbuf_puts(b, "&lt;"); else if (*s == '>') wbuf_puts(b, "&gt;");
+    else if (*s == '&') wbuf_puts(b, "&amp;"); else if (*s == '"') wbuf_puts(b, "&quot;");
+    else wbuf_putc(b, *s);
+  }
+}
+static void put_path(wbuf *b, const char *s) {
+  for (; *s; s++) {
+    unsigned char c = (unsigned char)*s;
+    if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '/' || c == '.' || c == '-' || c == '_' || c == '~') wbuf_putc(b, (char)c);
+    else wbuf_printf(b, "%%%02X", c);
+  }
 }
 static int fetch_file(const char *path, wresp *r) {
   int n;
@@ -156,12 +177,14 @@ static int fetch_file(const char *path, wresp *r) {
     wbuf b = {0};
     int pl = (int)strlen(p);
     const char *slash = pl && p[pl - 1] == '/' ? "" : "/";
-    wbuf_printf(&b, "<!DOCTYPE html><title>%s</title><h1>Index of %s</h1><ul><li><a href=\"%s%s..\">..</a></li>", p, p, p, slash);
+    wbuf_puts(&b, "<!DOCTYPE html><title>"); put_text(&b, p); wbuf_puts(&b, "</title><h1>Index of "); put_text(&b, p);
+    wbuf_puts(&b, "</h1><ul><li><a href=\""); put_path(&b, p); wbuf_printf(&b, "%s..\">..</a></li>", slash);
     DIR *dir = opendir(p);
     struct dirent *de;
     while (dir && (de = readdir(dir))) {
       if (de->d_name[0] == '.') continue;
-      wbuf_printf(&b, "<li><a href=\"%s%s%s\">%s</a></li>", p, slash, de->d_name, de->d_name);
+      wbuf_puts(&b, "<li><a href=\""); put_path(&b, p); wbuf_puts(&b, slash); put_path(&b, de->d_name);
+      wbuf_puts(&b, "\">"); put_text(&b, de->d_name); wbuf_puts(&b, "</a></li>");
     }
     if (dir) closedir(dir);
     wbuf_puts(&b, "</ul>");
@@ -275,6 +298,8 @@ static char *header_dup(const char *h, int hl, const char *name) {
   while (e < h + hl && *e != '\r' && *e != '\n') e++;
   return wstrndup(v, (int)(e - v));
 }
+/* when the fetch in hand began: TOTAL_MS covers all of its redirects together */
+static double fetch_t0;
 static int http_once(const char *url, wresp *r, char **location) {
   char scheme[16], host[256]; int port; const char *path;
   url_split(url, scheme, sizeof scheme, host, sizeof host, &port, &path);
@@ -285,17 +310,33 @@ static int http_once(const char *url, wresp *r, char **location) {
   if (s < 0) { r->error = wstrndup(err, (int)strlen(err)); return -1; }
   wbuf q = {0};
   const char *frag = strchr(path, '#');
-  wbuf_printf(&q, "GET %.*s HTTP/1.1\r\nHost: %s\r\nUser-Agent: UC.OS-web/1 (+https://github.com/42-UNIX-CLUB/ucdotos)\r\n"
-              "Accept: text/html,text/css,*/*;q=0.8\r\nConnection: close\r\n\r\n",
-              frag ? (int)(frag - path) : (int)strlen(path), path, host);
+  /* the address goes into the request as text: a space, a control character or a byte
+   * above 126 is sent as %XX, so that an address cannot add lines to the request */
+  for (const char *h = host; *h; h++) if ((unsigned char)*h <= ' ' || *h == 127) { close(s); r->error = wstrndup("the address has a space or a control character in its host", 58); return -1; }
+  wbuf_puts(&q, "GET ");
+  for (const char *c = path; *c && c != frag; c++) {
+    if ((unsigned char)*c <= ' ' || (unsigned char)*c >= 127) wbuf_printf(&q, "%%%02X", (unsigned char)*c);
+    else wbuf_putc(&q, *c);
+  }
+  wbuf_printf(&q, " HTTP/1.1\r\nHost: %s\r\nUser-Agent: UC.OS-web/1 (+https://github.com/FT-UNIX/ucdotos)\r\n"
+              "Accept: text/html,text/css,*/*;q=0.8\r\nConnection: close\r\n\r\n", host);
   if (write_all(s, q.p, q.len) < 0) { wbuf_free(&q); close(s); r->error = wstrndup("the connection closed while sending", 35); return -1; }
   wbuf_free(&q);
   wbuf b = {0};
   char buf[16384];
+  double t0 = fetch_t0;
   for (;;) {
+    /* TIMEOUT_MS without a byte, or TOTAL_MS in all: a server that sends one byte now
+     * and then does not hold the window for ever */
+    double left = TOTAL_MS - (web_now_ms() - t0);
     struct pollfd pf = {s, POLLIN, 0};
-    int pr = poll(&pf, 1, TIMEOUT_MS);
-    if (pr <= 0) { close(s); wbuf_free(&b); r->error = wstrndup("no answer within 20 seconds", 27); return -1; }
+    /* the wait is cut in pieces of 100 ms, so that a stop (the window closing) is seen */
+    int pr = 0, wait = left > 0 ? (left < TIMEOUT_MS ? (int)left + 1 : TIMEOUT_MS) : 0;
+    for (int waited = 0; pr == 0 && waited < wait; waited += 100) {
+      if (web_stopped()) { close(s); wbuf_free(&b); r->error = wstrndup("stopped", 7); return -1; }
+      pr = poll(&pf, 1, wait - waited < 100 ? wait - waited : 100);
+    }
+    if (pr <= 0) { close(s); wbuf_free(&b); r->error = left > 0 ? wstrndup("no answer within 20 seconds", 27) : wstrndup("the answer took more than 60 seconds", 36); return -1; }
     long k = read(s, buf, sizeof buf);
     if (k <= 0) break;
     wbuf_put(&b, buf, (int)k);
@@ -321,7 +362,7 @@ static int http_once(const char *url, wresp *r, char **location) {
       char *nl = memchr(p, '\n', (size_t)(e - p));
       if (!nl || n <= 0) break;
       p = nl + 1;
-      if (p + n > e) n = e - p;
+      if (n > e - p) n = e - p;
       wbuf_put(&out, p, (int)n);
       p += n;
       if (p < e && *p == '\r') p++;
@@ -343,22 +384,74 @@ static int http_once(const char *url, wresp *r, char **location) {
   return 0;
 }
 
+/* A file of this machine: file: or a plain path. */
+int url_is_local(const char *url) {
+  char scheme[16], host[256]; int port; const char *path;
+  if (!url) return 0;
+  if (url_split(url, scheme, sizeof scheme, host, sizeof host, &port, &path) < 0) return 1;
+  return !strcmp(scheme, "file");
+}
+/* May the page at `page` load `url` (a style sheet, a script, an image, a link)? A page
+ * that came from the web (or a data: URL) gets nothing from this machine's files: it
+ * could send them anywhere. Local pages and the browser itself (page NULL) may load
+ * everything. Reading is stricter: see net_read_for. */
+int net_allowed(const char *page, const char *url) {
+  return !page || url_is_local(page) || !url_is_local(url);
+}
+int net_fetch_for(const char *page, const char *url, wresp *r) {
+  if (!net_allowed(page, url)) {
+    memset(r, 0, sizeof *r);
+    r->url = wstrndup(url, (int)strlen(url));
+    r->error = wstrndup("a page from the web may not read local files", 44);
+    return -1;
+  }
+  return net_fetch(url, r);
+}
+/* A script reads `url` (fetch, XMLHttpRequest) and gets the bytes. No page's script
+ * may read a local file, not even a page opened from disk: a page somebody downloaded
+ * could read the rest of the disk and send it away. Such a page still shows local
+ * pictures and style sheets and runs local scripts (net_fetch_for). The owner's
+ * decision of 2026-12-03, as in today's browsers. */
+int net_read_for(const char *page, const char *url, wresp *r) {
+  if (page && url_is_local(url)) {
+    memset(r, 0, sizeof *r);
+    r->url = wstrndup(url, (int)strlen(url));
+    r->error = wstrndup("a script may not read local files", 33);
+    return -1;
+  }
+  return net_fetch_for(page, url, r);
+}
 int net_fetch(const char *url, wresp *r) {
   memset(r, 0, sizeof *r);
+  if (web_stopped()) { r->url = wstrndup(url, (int)strlen(url)); r->error = wstrndup("stopped", 7); return -1; }
   char scheme[16], host[256]; int port; const char *path;
   if (url_split(url, scheme, sizeof scheme, host, sizeof host, &port, &path) < 0) {
     /* a plain path */
     r->url = wstrndup(url, (int)strlen(url));
     return fetch_file(url, r);
   }
-  if (!strcmp(scheme, "file")) { r->url = wstrndup(url, (int)strlen(url)); return fetch_file(path, r); }
+  if (!strcmp(scheme, "file")) {
+    /* a query or a fragment is not part of the file's name (a '?' or '#' in a name is written %3F or %23) */
+    r->url = wstrndup(url, (int)strlen(url));
+    char *fp = wstrndup(path, (int)strcspn(path, "?#"));
+    int rc = fetch_file(fp, r);
+    free(fp);
+    return rc;
+  }
   if (!strcmp(scheme, "data")) { r->url = wstrndup(url, (int)strlen(url)); return fetch_data(url, r); }
+  if (!strcmp(url, "about:blank")) {   /* the empty page */
+    r->url = wstrndup(url, (int)strlen(url));
+    r->status = 200; r->body = calloc(1, 1); r->len = 0;
+    r->content_type = wstrndup("text/html", 9);
+    return 0;
+  }
   if (strcmp(scheme, "http") && strcmp(scheme, "https")) {
     r->error = malloc(128);
     snprintf(r->error, 128, "%s: is not something this browser can open", scheme);
     return -1;
   }
   char *cur = wstrndup(url, (int)strlen(url));
+  fetch_t0 = web_now_ms();
   for (int hop = 0; hop < 8; hop++) {
     char *loc = NULL;
     wresp one;
@@ -367,6 +460,13 @@ int net_fetch(const char *url, wresp *r) {
     if (one.status >= 300 && one.status < 400 && loc) {
       char *next = url_resolve(cur, loc);
       free(loc);
+      if (strncasecmp(next, "http:", 5) && strncasecmp(next, "https:", 6)) {   /* a site may not send us to a file or anything else */
+        free(next);
+        net_resp_free(&one);
+        r->url = cur;
+        r->error = wstrndup("the site redirects to something that is not a web address", 57);
+        return -1;
+      }
       int loop = !strcmp(next, cur);
       /* plain HTTP sent to https: we already tried port 80 (under Node there is no TLS) */
       if (loop || (!strncmp(next, "https:", 6) && !strncmp(cur, "https:", 6) && hop > 0)) {

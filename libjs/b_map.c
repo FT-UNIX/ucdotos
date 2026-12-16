@@ -4,6 +4,22 @@
  * hold a position keep working. WeakMap and WeakSet hold their keys
  * strongly (they are Maps that refuse primitive keys). */
 #include "jsi.h"
+#include <stdlib.h>
+
+/* TypeError for an entry of new Map or Object.fromEntries that is not an
+ * object, naming the value as V8 does. v is a primitive: no script runs. */
+int throw_not_entry(js_rt *rt, jsval v) {
+  jstr *s;
+  if (V_ISSYM(v)) {
+    jsym *y = V_PTR(v);
+    s = str_concat(rt, str_concat(rt, str_cstr(rt, "Symbol("), y->desc ? y->desc : ATOM_STR(rt->a_empty)), str_cstr(rt, ")"));
+  } else s = to_string(rt, v);
+  char *u = s ? str_to_utf8(rt, s, NULL) : NULL;
+  if (!u) return THROW_TYPE("Iterator value is not an entry object");
+  int r = THROW_TYPE("Iterator value %s is not an entry object", u);
+  free(u);
+  return r;
+}
 #include <math.h>
 #include <stdlib.h>
 #include <stdio.h>
@@ -31,7 +47,7 @@ jmap *map_new(js_rt *rt) {
 
 void map_free(js_rt *rt, jmap *m) {
   if (!m) return;
-  free(m->k); free(m->v); free(m->dead); free(m->idx);
+  free(m->k); free(m->v); free(m->dead); free(m->seq); free(m->idx);
   jm_free(rt, m, sizeof *m);
 }
 
@@ -39,8 +55,7 @@ static void map_reindex(js_rt *rt, jmap *m) {
   uint32_t sz = 8;
   while (sz < m->cap * 2) sz *= 2;
   free(m->idx);
-  m->idx = calloc(sz, sizeof(uint32_t));
-  if (!m->idx) { fputs("libjs: out of memory\n", stderr); abort(); }
+  m->idx = jm_xcalloc(sz, sizeof(uint32_t));
   m->imask = sz - 1;
   for (uint32_t i = 0; i < m->n; i++) {
     if (m->dead[i]) continue;
@@ -69,14 +84,15 @@ void map_set(js_rt *rt, jmap *m, jsval k, jsval v) {
     if (m->live < m->n / 2 && m->n > 16) {
       /* drop dead entries */
       uint32_t j = 0;
-      for (uint32_t a = 0; a < m->n; a++) if (!m->dead[a]) { m->k[j] = m->k[a]; if (m->v) m->v[j] = m->v[a]; m->dead[j] = 0; j++; }
+      for (uint32_t a = 0; a < m->n; a++) if (!m->dead[a]) { m->k[j] = m->k[a]; if (m->v) m->v[j] = m->v[a]; m->seq[j] = m->seq[a]; m->dead[j] = 0; j++; }
       m->n = j;
+      m->epoch++;   /* remembered indices are stale now */
     } else {
       uint32_t nc = m->cap ? m->cap * 2 : 8;
-      m->k = realloc(m->k, nc * sizeof(jsval));
-      if (m->v) m->v = realloc(m->v, nc * sizeof(jsval));
-      m->dead = realloc(m->dead, nc);
-      if (!m->k || !m->dead) { fputs("libjs: out of memory\n", stderr); abort(); }
+      m->k = jm_xrealloc(m->k, nc * sizeof(jsval));
+      if (m->v) m->v = jm_xrealloc(m->v, nc * sizeof(jsval));
+      m->dead = jm_xrealloc(m->dead, nc);
+      m->seq = jm_xrealloc(m->seq, nc * sizeof(uint64_t));
       m->cap = nc;
     }
     map_reindex(rt, m);
@@ -84,6 +100,7 @@ void map_set(js_rt *rt, jmap *m, jsval k, jsval v) {
   m->k[m->n] = k;
   if (m->v) m->v[m->n] = v;
   m->dead[m->n] = 0;
+  m->seq[m->n] = m->nseq++;
   uint32_t h = val_hash(rt, k) & m->imask;
   while (m->idx[h]) h = (h + 1) & m->imask;
   m->idx[h] = m->n + 1;
@@ -107,6 +124,23 @@ void map_clear(js_rt *rt, jmap *m) {
   m->live = 0;
 }
 
+/* The index of the next live entry at or after the cursor, or -1 at the
+ * end; the cursor then points past it. If the table was packed since the
+ * cursor's index was taken, the index is found again by serial. */
+static int map_next(jmap *m, mapcur *c) {
+  uint32_t i = c->i;
+  if (c->epoch != m->epoch || i > m->n) {
+    uint32_t lo = 0, hi = m->n;
+    while (lo < hi) { uint32_t mid = lo + (hi - lo) / 2; if (m->seq[mid] < c->seq) lo = mid + 1; else hi = mid; }
+    i = lo;
+  }
+  while (i < m->n && m->dead[i]) i++;
+  c->epoch = m->epoch;
+  if (i >= m->n) { c->i = m->n; c->seq = m->nseq; return -1; }
+  c->i = i + 1; c->seq = m->seq[i] + 1;
+  return (int)i;
+}
+
 static jmap *this_map(js_rt *rt, jsval t, int cls) {
   if (!V_ISOBJ(t) || O(t)->cls != cls) {
     static const char *n[] = { "Map", "Set", "WeakMap", "WeakSet" };
@@ -122,7 +156,7 @@ static int ctor_common(js_rt *rt, int cls, jobj *proto, jsval iterable, jsval *r
   if (!o) return -1;
   o->u.map = map_new(rt);
   if (cls == JC_MAP || cls == JC_WEAKMAP) {
-    o->u.map->v = malloc(sizeof(jsval));
+    o->u.map->v = jm_xmalloc(sizeof(jsval));
   }
   *ret = V_OBJ(o);
   if (V_ISNULLISH(iterable)) return 0;
@@ -137,13 +171,19 @@ static int ctor_common(js_rt *rt, int cls, jobj *proto, jsval iterable, jsval *r
   tmp_push(rt, it); tmp_push(rt, nx);
   for (;;) {
     jsval e, r; int done;
+    if (native_poll_n(rt, POLL_CALL) < 0) { iter_close(rt, it); TMP_RESET(rt, m); return -1; }
     if (iter_step(rt, it, nx, &e, &done) < 0) { TMP_RESET(rt, m); return -1; }
     if (done) break;
     tmp_push(rt, e);
     if (cls == JC_MAP || cls == JC_WEAKMAP) {
-      if (!V_ISOBJ(e)) { iter_close(rt, it); TMP_RESET(rt, m); return THROW_TYPE("Iterator value is not an entry object"); }
+      /* an error on the way closes the iterator, and stays the error that is thrown */
+      if (!V_ISOBJ(e)) { throw_not_entry(rt, e); iter_close(rt, it); TMP_RESET(rt, m); return -1; }
       jsval kv[2];
-      if (get_index(rt, e, 0, &kv[0]) < 0 || get_index(rt, e, 1, &kv[1]) < 0) { TMP_RESET(rt, m); return -1; }
+      if (get_index(rt, e, 0, &kv[0]) < 0) { iter_close(rt, it); TMP_RESET(rt, m); return -1; }
+      tmp_push(rt, kv[0]);   /* reading the value may run script code */
+      int ge = get_index(rt, e, 1, &kv[1]);
+      tmp_pop(rt, 1);
+      if (ge < 0) { iter_close(rt, it); TMP_RESET(rt, m); return -1; }
       if (vm_call(rt, adder, V_OBJ(o), 2, kv, &r) < 0) { iter_close(rt, it); TMP_RESET(rt, m); return -1; }
     } else if (vm_call(rt, adder, V_OBJ(o), 1, &e, &r) < 0) { iter_close(rt, it); TMP_RESET(rt, m); return -1; }
     tmp_pop(rt, 1);
@@ -197,11 +237,11 @@ NATIVE(mm_for_each) {
   jmap *m = this_map(rt, this_, CLS);
   if (!m) return -1;
   if (!obj_is_callable(A(0))) return THROW_TYPE("%s is not a function", typeof_str(A(0)));
-  for (uint32_t i = 0; i < m->n; i++) {
-    if (m->dead[i]) continue;
+  mapcur c = { 0, 0, m->epoch };
+  for (int i; (i = map_next(m, &c)) >= 0; ) {
     jsval k = m->k[i], v = m->v ? m->v[i] : k, r;
     jsval args[3] = { v, k, this_ };
-    if (vm_call(rt, A(0), A(1), 3, args, &r) < 0) return -1;
+    if (native_poll_n(rt, POLL_CALL) < 0 || vm_call(rt, A(0), A(1), 3, args, &r) < 0) return -1;
   }
   return 0;
 }
@@ -210,6 +250,7 @@ static int make_iter(js_rt *rt, jsval this_, int cls, int kind, jsval *ret) {
   if (!this_map(rt, this_, cls)) return -1;
   jobj *it = obj_alloc(rt, cls == JC_MAP ? JC_MAPITER : JC_SETITER, cls == JC_MAP ? rt->map_iter_proto : rt->set_iter_proto);
   it->u.it.obj = this_; it->u.it.i = 0; it->u.it.kind = kind;
+  it->u.it.seq = 0; it->u.it.epoch = O(this_)->u.map->epoch;
   *ret = V_OBJ(it);
   return 0;
 }
@@ -224,9 +265,10 @@ NATIVE(mapiter_next) {
   jobj *it = O(this_);
   if (it->u.it.obj == V_UNDEF) { *ret = V_OBJ(iter_result(rt, V_UNDEF, 1)); return 0; }
   jmap *m = O(it->u.it.obj)->u.map;
-  while (it->u.it.i < m->n && m->dead[it->u.it.i]) it->u.it.i++;
-  if (it->u.it.i >= m->n) { it->u.it.obj = V_UNDEF; *ret = V_OBJ(iter_result(rt, V_UNDEF, 1)); return 0; }
-  uint32_t i = it->u.it.i++;
+  mapcur c = { it->u.it.seq, it->u.it.i, it->u.it.epoch };
+  int i = map_next(m, &c);
+  it->u.it.seq = c.seq; it->u.it.i = c.i; it->u.it.epoch = c.epoch;
+  if (i < 0) { it->u.it.obj = V_UNDEF; *ret = V_OBJ(iter_result(rt, V_UNDEF, 1)); return 0; }
   jsval k = m->k[i], v = m->v ? m->v[i] : k, r;
   if (it->u.it.kind == 0) r = k;
   else if (it->u.it.kind == 1) r = v;

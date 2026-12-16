@@ -39,6 +39,10 @@ int js_eval(js_rt *rt, const char *src, size_t len, const char *filename, jsval 
  * "file:line: TypeError: message". Valid until the next call into the
  * runtime. Empty string when there is none. */
 const char *js_exception_message(js_rt *rt);
+/* The name of the script (as given to js_eval) whose code threw the pending exception,
+ * as a new UTF-8 string the caller frees; NULL when there is none. It runs no script
+ * code (js_exception_message reads the error's name and message, which may be getters). */
+char *js_exception_file(js_rt *rt);
 /* Take the pending exception value and clear it. undefined if none. */
 jsval js_exception(js_rt *rt);
 /* Throw v (any value) as an exception. Returns -1. */

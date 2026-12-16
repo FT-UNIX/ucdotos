@@ -746,6 +746,7 @@ static int parse_at(cursor *c, crule *r) {
 static int parse_rules(cursor *c, crule **out, int top) {
   crule *v = NULL; int n = 0, cap = 0;
   for (;;) {
+    web_poll();
     ctoken *t = peek(c);
     if (t->type == CT_EOF) break;
     if (t->type == CT_RBRACE) { if (top) { next(c); continue; } break; }

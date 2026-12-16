@@ -26,6 +26,7 @@ jstr *str_cstr(js_rt *rt, const char *a) { return str_utf8(rt, a, strlen(a)); }
 jstr *str_u16(js_rt *rt, const uint16_t *p, size_t n) {
   jstr *s = str_alloc(rt, n);
   if (n) memcpy(s->p, p, 2 * n);
+  if (n >= 256) native_work(rt, n >> 6);
   return s;
 }
 
@@ -63,11 +64,13 @@ jstr *str_utf8(js_rt *rt, const char *a, size_t n) {
     if (c > 0xffff) { c -= 0x10000; r->p[j++] = 0xd800 + (c >> 10); r->p[j++] = 0xdc00 + (c & 0x3ff); }
     else r->p[j++] = c;
   }
+  if (n >= 256) native_work(rt, n >> 3);
   return r;
 }
 
 char *str_to_utf8(js_rt *rt, jstr *s, size_t *lenp) {
   s = str_flat(rt, s);
+  if (s->len >= 256) native_work(rt, s->len >> 3);
   size_t n = 0;
   for (uint32_t i = 0; i < s->len; i++) {
     uint16_t c = s->p[i];
@@ -143,7 +146,7 @@ jstr *str_flatten(js_rt *rt, jstr *s) {
     jstr *x = stk[--n];
     if (x->h.flags & SF_ROPE) {
       if (n + 2 > cap) {
-        jstr **ns = malloc(2 * cap * sizeof(jstr *));
+        jstr **ns = jm_xmalloc(2 * (size_t)cap * sizeof(jstr *));
         memcpy(ns, stk, n * sizeof(jstr *));
         if (stk != stk0) free(stk);
         stk = ns; cap *= 2;
@@ -156,6 +159,7 @@ jstr *str_flatten(js_rt *rt, jstr *s) {
     }
   }
   if (stk != stk0) free(stk);
+  native_work(rt, s->len >> 6);
   top->l = top->r = NULL;
   s->p = buf;
   s->h.flags = (s->h.flags & ~SF_ROPE) | SF_EXTBUF;
@@ -180,13 +184,15 @@ int str_eq(js_rt *rt, jstr *a, jstr *b) {
   if ((a->h.flags & SF_ATOM) && (b->h.flags & SF_ATOM)) return 0;
   a = str_flat(rt, a); b = str_flat(rt, b);
   if (a->hash && b->hash && a->hash != b->hash) return 0;
+  if (a->len >= 256) native_work(rt, a->len >> 6);
   return memcmp(a->p, b->p, 2 * (size_t)a->len) == 0;
 }
 
 int str_cmp(js_rt *rt, jstr *a, jstr *b) {
   a = str_flat(rt, a); b = str_flat(rt, b);
   uint32_t n = a->len < b->len ? a->len : b->len;
-  for (uint32_t i = 0; i < n; i++) if (a->p[i] != b->p[i]) return a->p[i] < b->p[i] ? -1 : 1;
+  for (uint32_t i = 0; i < n; i++) if (a->p[i] != b->p[i]) { if (i >= 256) native_work(rt, i >> 4); return a->p[i] < b->p[i] ? -1 : 1; }
+  if (n >= 256) native_work(rt, n >> 4);
   return a->len < b->len ? -1 : a->len > b->len;
 }
 
@@ -228,24 +234,103 @@ int str_is_index(js_rt *rt, jstr *s, uint32_t *idx) {
   return 0;
 }
 
+/* Searches. A short pattern is compared at each start (at most SHORT_PAT
+ * characters a start, so a block of starts has a known cost). A longer one
+ * uses Knuth, Morris and Pratt: at most two steps per character of the
+ * string and of the pattern, whatever the text, where comparing at each
+ * start could cost the product of the two lengths. Both poll by the work
+ * done. The result is -2 when the poll threw. */
+#define SHORT_PAT 64
+
+/* kmp table of the pattern read forwards (rev 0) or backwards (rev 1):
+ * t[q] is the length of the longest proper border of its first q + 1 characters */
+static uint32_t *kmp_table(js_rt *rt, const uint16_t *p, uint32_t m, int rev) {
+  uint32_t *t = jm_xmalloc((size_t)m * sizeof(uint32_t));
+#define PAT(j) (rev ? p[m - 1 - (j)] : p[j])
+  t[0] = 0;
+  uint32_t k = 0;
+  for (uint32_t q = 1; q < m; q++) {
+    while (k && PAT(k) != PAT(q)) k = t[k - 1];
+    if (PAT(k) == PAT(q)) k++;
+    t[q] = k;
+    if (!(q & 0xffff) && native_poll_n(rt, 4096) < 0) { free(t); return NULL; }
+  }
+  return t;
+}
+
 int64_t str_index_of(js_rt *rt, jstr *s, jstr *pat, uint32_t from) {
   s = str_flat(rt, s); pat = str_flat(rt, pat);
-  if (pat->len == 0) return from <= s->len ? from : s->len;
-  if (pat->len > s->len) return -1;
-  uint16_t c0 = pat->p[0];
-  for (uint32_t i = from; i + pat->len <= s->len; i++)
-    if (s->p[i] == c0 && memcmp(s->p + i, pat->p, 2 * (size_t)pat->len) == 0) return i;
-  return -1;
+  uint32_t m = pat->len, n = s->len;
+  if (m == 0) return from <= n ? from : n;
+  if (m > n || from > n - m) return -1;
+  const uint16_t *sp = s->p, *pp = pat->p;
+  if (m <= SHORT_PAT) {
+    uint16_t c0 = pp[0];
+    uint32_t i = from, end = n - m + 1;   /* the last start + 1 */
+    uint32_t block = 65536 / m;           /* starts between polls: at most 65,536 characters compared */
+    while (i < end) {
+      uint32_t stop = end - i > block ? i + block : end;
+      for (; i < stop; i++)
+        if (sp[i] == c0 && memcmp(sp + i, pp, 2 * (size_t)m) == 0) goto found;
+      if (i < end && native_poll_n(rt, 4096) < 0) return -2;
+    }
+  found:
+    size_t rest = (size_t)((i - from) % block) * m;   /* characters the last, unpolled block may have compared */
+    if (rest >= 256) native_work(rt, rest >> 4);
+    return i < end ? (int64_t)i : -1;
+  }
+  uint32_t *t = kmp_table(rt, pp, m, 0);
+  if (!t) return -2;
+  uint32_t q = 0;
+  int64_t r = -1;
+  for (uint32_t i = from; i < n; i++) {
+    if (n - i < m - q) break;   /* too few characters left for a match */
+    while (q && pp[q] != sp[i]) q = t[q - 1];
+    if (pp[q] == sp[i] && ++q == m) { r = (int64_t)i - m + 1; break; }
+    if (!((i - from + 1) & 0xffff) && native_poll_n(rt, 8192) < 0) { r = -2; break; }
+  }
+  free(t);
+  native_work(rt, ((size_t)m + n - from) >> 4);
+  return r;
 }
 
 int64_t str_last_index_of(js_rt *rt, jstr *s, jstr *pat, int64_t from) {
   s = str_flat(rt, s); pat = str_flat(rt, pat);
-  if (pat->len > s->len) return -1;
-  int64_t start = (int64_t)s->len - pat->len;
+  uint32_t m = pat->len, n = s->len;
+  if (m > n) return -1;
+  int64_t start = (int64_t)n - m;
   if (from < start) start = from;
-  for (int64_t i = start; i >= 0; i--)
-    if (memcmp(s->p + i, pat->p, 2 * (size_t)pat->len) == 0) return i;
-  return -1;
+  if (!m) return start;
+  const uint16_t *sp = s->p, *pp = pat->p;
+  if (m <= SHORT_PAT) {
+    int64_t i = start, block = 65536 / m;
+    uint16_t c0 = pp[0];
+    while (i >= 0) {
+      int64_t stop = i >= block ? i - block : -1;
+      for (; i > stop; i--)
+        if (sp[i] == c0 && memcmp(sp + i, pp, 2 * (size_t)m) == 0) goto found;
+      if (i >= 0 && native_poll_n(rt, 4096) < 0) return -2;
+    }
+  found:
+    size_t rest = (size_t)((start - i) % block) * m;
+    if (rest >= 256) native_work(rt, rest >> 4);
+    return i;
+  }
+  /* the same search on both strings read backwards, from the last character
+   * a match starting at start could end on */
+  uint32_t *t = kmp_table(rt, pp, m, 1);
+  if (!t) return -2;
+  uint32_t q = 0;
+  int64_t r = -1, top = start + m - 1;
+  for (int64_t i = top; i >= 0; i--) {
+    if (i + 1 < (int64_t)(m - q)) break;
+    while (q && pp[m - 1 - q] != sp[i]) q = t[q - 1];
+    if (pp[m - 1 - q] == sp[i] && ++q == m) { r = i; break; }
+    if (!((top - i + 1) & 0xffff) && native_poll_n(rt, 8192) < 0) { r = -2; break; }
+  }
+  free(t);
+  native_work(rt, ((size_t)m + (size_t)(top + 1)) >> 4);
+  return r;
 }
 
 /* ---- atoms ---- */
@@ -262,8 +347,7 @@ static jstr **atom_slot(js_rt *rt, const uint16_t *p, size_t n, uint32_t h) {
 static void atoms_grow(js_rt *rt, uint32_t cap) {
   jstr **old = rt->atoms;
   uint32_t oldcap = rt->atomcap;
-  rt->atoms = calloc(cap, sizeof(jstr *));
-  if (!rt->atoms) { fputs("libjs: out of memory\n", stderr); abort(); }
+  rt->atoms = jm_xcalloc(cap, sizeof(jstr *));
   rt->atomcap = cap;
   for (uint32_t i = 0; i < oldcap; i++) if (old[i]) *atom_slot(rt, old[i]->p, old[i]->len, old[i]->hash) = old[i];
   free(old);
@@ -287,6 +371,7 @@ jatom atom_str(js_rt *rt, jstr *s) {
   s = str_flat(rt, s);
   if (rt->natoms * 2 >= rt->atomcap) atoms_grow(rt, rt->atomcap ? rt->atomcap * 2 : 1024);
   uint32_t h = str_hash(rt, s);
+  if (s->len >= 256) native_work(rt, s->len >> 4);
   jstr **slot = atom_slot(rt, s->p, s->len, h);
   if (*slot) return &(*slot)->h;
   /* intern this very string unless it borrows a buffer that is not its own */
@@ -321,8 +406,7 @@ void atoms_sweep(js_rt *rt) {
   for (uint32_t i = 0; i < cap; i++) if (old[i] && old[i]->h.mark) live++;
   uint32_t ncap = 1024;
   while (ncap < live * 4) ncap *= 2;
-  rt->atoms = calloc(ncap, sizeof(jstr *));
-  if (!rt->atoms) { fputs("libjs: out of memory\n", stderr); abort(); }
+  rt->atoms = jm_xcalloc(ncap, sizeof(jstr *));
   rt->atomcap = ncap;
   rt->natoms = live;
   for (uint32_t i = 0; i < cap; i++)
@@ -397,7 +481,33 @@ void sb_u16(sb *b, const uint16_t *p, uint32_t n) {
 }
 void sb_str(js_rt *rt, sb *b, jstr *s) { s = str_flat(rt, s); sb_u16(b, s->p, s->len); }
 jstr *sb_done(js_rt *rt, sb *b) {
+  if (b->oom) { sb_free(b); throw_err(rt, E_RANGE, "Invalid string length"); return NULL; }
+  if (b->n >= 2048) {
+    /* a long text keeps the buffer it was built in, cut to size: no second copy */
+    size_t bytes = 2 * (size_t)b->n;
+    uint16_t *p = realloc(b->p, bytes);
+    if (!p) p = b->p;
+    jrope *x = gc_new(rt, sizeof(jrope), GT_STR);
+    x->s.h.flags = SF_EXTBUF;
+    x->s.len = b->n;
+    x->s.p = p;
+    jm_adopt(rt, bytes);
+    native_work(rt, b->n >> 6);
+    b->p = NULL; b->n = b->cap = 0;
+    return &x->s;
+  }
   jstr *s = str_u16(rt, b->p, b->n);
   sb_free(b);
   return s;
+}
+jstr *sb_take(js_rt *rt, sb *b) {
+  jstr *s = str_u16(rt, b->p, b->n);
+  sb_free(b);
+  return s;
+}
+int sb_finish(js_rt *rt, sb *b, jsval *out) {
+  jstr *s = sb_done(rt, b);
+  if (!s) return -1;
+  *out = V_STR(s);
+  return 0;
 }

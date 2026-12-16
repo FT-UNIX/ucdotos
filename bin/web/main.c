@@ -1,14 +1,20 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 /* web: a web browser for UC.OS, on libweb.
  *
- *   web [URL|FILE]                 open a window (default: the start page)
+ *   web [--no-scripts] [URL|FILE]  open a window (default: the start page);
+ *                                  --no-scripts: no page of this window runs scripts
  *   web --dump-dom URL             print the DOM tree (html5lib test format)
  *   web --dump-css URL             print the page's style sheets as parsed
  *   web --dump-layout URL [WxH]    print the box tree with positions
  *
- * Keys: Ctrl+L or F6 the address bar, Enter go, Alt+Left / Alt+Right back
- * and forward, F5 or Ctrl+R reload, arrows, Page Up/Down, Space, Home and
- * End scroll, Tab moves between links and fields, Escape leaves a field. */
+ * Keys: Ctrl+L or F6 the address bar (selected; Ctrl+A selects all, Ctrl+U clears to
+ * the start), Enter go, Backspace back (Alt+Left back and Alt+Right forward too, when
+ * the window manager passes them on: today it keeps them for window focus), Ctrl+R reload
+ * (F5 reloads all of UC.OS: the page leaves it to the host browser), arrows, Page
+ * Up/Down, Space, Home and End scroll, Tab moves between links and fields, Escape
+ * leaves a field, Ctrl+Shift+C copies the selection, Ctrl+Shift+V pastes, Ctrl+Shift+S
+ * turns scripts on or off for the site shown (also the icon at the right of the toolbar;
+ * the default for all sites is in ~/.config/web/web.uconf). */
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -18,10 +24,13 @@
 #include "ui.h"
 #include "theme.h"
 #include "clip.h"
+#include "uconf.h"
+#include <sys/stat.h>
 
 #define HOME "file:///usr/share/web/start.html"
 #define BAR_H 34
 #define STATUS_H 20
+#define SCRIPTS_ICON_W 30   /* the scripts icon at the right end of the toolbar */
 
 static ui_window *win;
 static ui_theme th;
@@ -36,6 +45,7 @@ static float scroll_y;
 static char status[512];
 static char addr[2048];
 static int addr_len, addr_caret, addr_focus;
+static int addr_all;   /* the whole address is selected: the next character or Backspace replaces it */
 static int loading;
 static char **hist; static int nhist, hpos = -1;
 static float hist_scroll[256];
@@ -75,7 +85,7 @@ static void load_sheet_text(wdoc *d, const char *text, int len, const char *url,
       if (sh->rules[i].type != CR_IMPORT || !sh->rules[i].prelude) continue;
       char *u = url_resolve(url ? url : (d->url ? d->url : ""), sh->rules[i].prelude);
       wresp r;
-      if (net_fetch(u, &r) == 0 && r.status >= 200 && r.status < 300 && r.body) load_sheet_text(d, r.body, r.len, r.url, depth + 1);
+      if (net_fetch_for(d->url, u, &r) == 0 && r.status >= 200 && r.status < 300 && r.body) load_sheet_text(d, r.body, r.len, r.url, depth + 1);
       net_resp_free(&r);
       free(u);
     }
@@ -113,7 +123,7 @@ static void collect_sheets(wdoc *d, wnode *n) {
       char *u = doc_resolve_url(d, dom_attr(c, A_href));
       wresp r;
       snprintf(status, sizeof status, "Loading %s", u);
-      if (net_fetch(u, &r) == 0 && r.status >= 200 && r.status < 300 && r.body) load_sheet_text(d, r.body, r.len, r.url, 0);
+      if (net_fetch_for(d->url, u, &r) == 0 && r.status >= 200 && r.status < 300 && r.body) load_sheet_text(d, r.body, r.len, r.url, 0);
       else fprintf(stderr, "web: style sheet %s: %s\n", u, r.error ? r.error : "not found");
       net_resp_free(&r);
       free(u);
@@ -136,28 +146,154 @@ static wdoc *error_page(const char *url, const char *why) {
   for (const char *p = url; *p; p++) { if (*p == '<') wbuf_puts(&b, "&lt;"); else if (*p == '&') wbuf_puts(&b, "&amp;"); else wbuf_putc(&b, *p); }
   wbuf_puts(&b, "</code></p><p>");
   for (const char *p = why; *p; p++) { if (*p == '<') wbuf_puts(&b, "&lt;"); else if (*p == '&') wbuf_puts(&b, "&amp;"); else wbuf_putc(&b, *p); }
-  wbuf_puts(&b, "</p><p>In a browser tab, UC.OS reaches web sites through its router, only for sites that allow cross-origin reads. "
-                "See <code>man web</code>.</p>");
+  wbuf_puts(&b, "</p>");
+  if (!url_is_local(url))   /* the network note is only for addresses on the network */
+    wbuf_puts(&b, "<p>In a browser tab, UC.OS reaches web sites through its router, only for sites that allow cross-origin reads. "
+                  "See <code>man web</code>.</p>");
   wdoc *d = html_parse(b.p, b.len, url, "utf-8");
   wbuf_free(&b);
   return d;
 }
 static int text_type(const char *ct) { return !ct || !strncmp(ct, "text/plain", 10) || !strncmp(ct, "text/css", 8) || !strncmp(ct, "text/javascript", 15) || !strncmp(ct, "application/json", 16) || !strncmp(ct, "application/javascript", 22); }
 /* Fetch and parse, styles in; scripts run by the caller. */
+/* ---------------------------------------------------------- scripts on or off
+ * The owner's design (2026-12-04): a global default plus site exceptions. The default is
+ * set in ~/.config/web/web.uconf ([scripts] default = on|off; on when missing). The toolbar
+ * icon and Ctrl+Shift+S add the current site to the exceptions or take it out; web keeps
+ * them in ~/.config/web/sites, one site per line, so the user's comments in web.uconf are
+ * never rewritten. A site is the host with its port for http and https, and "file:" for
+ * every local page. "web --no-scripts" turns scripts off for every page of that window,
+ * whatever the exceptions say. Changing it reloads the page. */
+static int scripts_default = 1, no_scripts_flag;
+static char **sites; static int nsites;
+static char sites_path[256];
+static int hexval(char c) { return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1; }
+static void site_key(const char *url, char *out, int n) {
+  char scheme[16], host[256]; int port; const char *path;
+  if (!url || url_split(url, scheme, sizeof scheme, host, sizeof host, &port, &path) < 0) { snprintf(out, (size_t)n, "file:"); return; }
+  if (!strcmp(scheme, "http") || !strcmp(scheme, "https")) {
+    /* one name per host: %XX decoded, lower case, no trailing dot ("evil.com." and
+     * "evil.com%2e" are the same site as "evil.com") */
+    char *w = host;
+    for (const char *r = host; *r; r++) {
+      int hi, lo;
+      if (*r == '%' && (hi = hexval(r[1])) >= 0 && (lo = hexval(r[2])) >= 0) { *w++ = (char)(hi * 16 + lo); r += 2; }
+      else *w++ = *r;
+    }
+    *w = 0;
+    for (char *h = host; *h; h++) if (*h >= 'A' && *h <= 'Z') *h = (char)(*h + 32);
+    size_t hl = strlen(host);
+    while (hl && host[hl - 1] == '.') host[--hl] = 0;
+    int def = !strcmp(scheme, "https") ? 443 : 80;
+    if (port && port != def) snprintf(out, (size_t)n, "%s:%d", host, port); else snprintf(out, (size_t)n, "%s", host);
+  } else snprintf(out, (size_t)n, "%s:", scheme);
+}
+static int site_listed(const char *key) { for (int i = 0; i < nsites; i++) if (!strcmp(sites[i], key)) return i; return -1; }
+static int scripts_for(const char *url) {
+  if (no_scripts_flag) return 0;
+  char k[300]; site_key(url, k, sizeof k);
+  return site_listed(k) >= 0 ? !scripts_default : scripts_default;
+}
+/* The sites file: one site per line, leading and trailing blanks ignored, lines starting
+ * with # are comments. Read again before every change, so two windows do not undo each
+ * other, and written whole to a new file that then replaces the old one. */
+static void sites_read(void) {
+  for (int i = 0; i < nsites; i++) free(sites[i]);
+  nsites = 0;
+  unsigned n = 0;
+  char *t = (char *)ui_read_file(sites_path, &n);
+  for (char *p = t, *e = t ? t + n : NULL; p && p < e;) {
+    char *nl = memchr(p, '\n', (size_t)(e - p)); if (!nl) nl = e;
+    char *a = p, *b = nl;
+    while (a < b && (*a == ' ' || *a == '\t')) a++;
+    while (b > a && (b[-1] == ' ' || b[-1] == '\t' || b[-1] == '\r')) b--;
+    if (b > a && *a != '#') { char **v = realloc(sites, sizeof *v * (size_t)(nsites + 1)); if (!v) abort(); sites = v; sites[nsites++] = wstrndup(a, (int)(b - a)); }
+    p = nl + 1;
+  }
+  free(t);
+}
+static void scripts_config(void) {
+  const char *home = getenv("HOME");
+  char path[256];
+  snprintf(path, sizeof path, "%s/.config/web/web.uconf", home ? home : "/home/user");
+  uconf c;
+  uconf_load(&c, path);   /* a missing file: the defaults */
+  scripts_default = uconf_bool(&c, "scripts.default", 1);
+  uconf_free(&c);
+  snprintf(sites_path, sizeof sites_path, "%s/.config/web/sites", home ? home : "/home/user");
+  sites_read();
+}
+/* Add key to the sites file (add 1) or take it out (add 0). The file is read again first,
+ * and every line that is not this site is written back as it was, comments included. */
+static void sites_change(const char *key, int add) {
+  const char *home = getenv("HOME");
+  char dir[256], tmp[300];
+  snprintf(dir, sizeof dir, "%s/.config/web", home ? home : "/home/user");
+  mkdir(dir, 0755);
+  snprintf(tmp, sizeof tmp, "%s.new", sites_path);
+  unsigned n = 0;
+  char *t = (char *)ui_read_file(sites_path, &n);
+  FILE *f = fopen(tmp, "w");
+  if (!f) { free(t); snprintf(status, sizeof status, "Could not save %s", sites_path); dirty_paint = 1; return; }
+  if (!t) fprintf(f, "# Sites where scripts are the other way from the default in web.uconf ([scripts] default).\n# Written by web (the icon in the toolbar, or Ctrl+Shift+S). One site per line.\n");
+  int found = 0;
+  for (char *p = t, *e = t ? t + n : NULL; p && p < e;) {
+    char *nl = memchr(p, '\n', (size_t)(e - p)); if (!nl) nl = e;
+    char *a = p, *b = nl;
+    while (a < b && (*a == ' ' || *a == '\t')) a++;
+    while (b > a && (b[-1] == ' ' || b[-1] == '\t' || b[-1] == '\r')) b--;
+    int same = b > a && *a != '#' && (size_t)(b - a) == strlen(key) && !memcmp(a, key, (size_t)(b - a));
+    /* other lines stay as written; this site's line stays once when adding, goes when removing */
+    if (!same || (add && !found)) { fwrite(p, 1, (size_t)(nl - p), f); fputc('\n', f); }
+    if (same) found = 1;
+    p = nl + 1;
+  }
+  if (add && !found) fprintf(f, "%s\n", key);
+  free(t);
+  int bad = fclose(f) != 0;
+  if (bad || rename(tmp, sites_path) < 0) { snprintf(status, sizeof status, "Could not save %s", sites_path); dirty_paint = 1; }
+  sites_read();
+}
+static void navigate(const char *url, int push);
+static int view_h(void);
+static void toggle_site_scripts(void) {
+  if (!doc || !doc->url) return;
+  char k[300]; site_key(doc->url, k, sizeof k);
+  sites_read();   /* another window may have changed it */
+  sites_change(k, site_listed(k) < 0);
+  char *u = wstrndup(doc->url, (int)strlen(doc->url));
+  float keep = scroll_y;
+  navigate(u, 0);
+  free(u);
+  scroll_y = keep;
+  if (lay && scroll_y > lay->height - view_h()) scroll_y = lay->height - view_h();
+  if (scroll_y < 0) scroll_y = 0;
+  if (no_scripts_flag) snprintf(status, sizeof status, "Scripts are off for this window (web --no-scripts)");
+  else snprintf(status, sizeof status, "Scripts %s for %s", scripts_for(doc ? doc->url : NULL) ? "on" : "off", !strcmp(k, "file:") ? "local files" : k);   /* the site's name as people read it */
+  dirty_paint = 1;
+}
 static wdoc *load(const char *url) {
   wresp r;
   int ok = net_fetch(url, &r) == 0;
   wdoc *d;
   if (!ok || !r.body) d = error_page(url, r.error ? r.error : "Nothing came back.");
   else if (r.status >= 400 && r.len < 64) { char why[96]; snprintf(why, sizeof why, "The server answered %d.%s%s", r.status, r.error ? " " : "", r.error ? r.error : ""); d = error_page(url, why); }
-  else if (r.content_type && text_type(r.content_type) && strncmp(r.content_type, "text/html", 9)) {
+  else if (r.content_type && !strncmp(r.content_type, "image/", 6)) {
+    /* a picture opened by itself: a page with that picture */
+    wbuf b = {0};
+    wbuf_puts(&b, "<!DOCTYPE html><body style=\"margin:0\"><img src=\"");
+    for (const char *p = r.url ? r.url : url; *p; p++) { if (*p == '"') wbuf_puts(&b, "&quot;"); else if (*p == '&') wbuf_puts(&b, "&amp;"); else if (*p == '<') wbuf_puts(&b, "&lt;"); else wbuf_putc(&b, *p); }
+    wbuf_puts(&b, "\">");
+    d = html_parse(b.p, b.len, r.url ? r.url : url, "utf-8");
+    wbuf_free(&b);
+  } else if (r.content_type && text_type(r.content_type) && strncmp(r.content_type, "text/html", 9)) {
     /* plain text: shown in a <pre> */
     wbuf b = {0};
     wbuf_puts(&b, "<!DOCTYPE html><pre style=\"white-space:pre-wrap\">");
     for (int i = 0; i < r.len; i++) { char c = r.body[i]; if (c == '<') wbuf_puts(&b, "&lt;"); else if (c == '&') wbuf_puts(&b, "&amp;"); else wbuf_putc(&b, c); }
     d = html_parse(b.p, b.len, r.url, "utf-8");
     wbuf_free(&b);
-  } else d = html_parse(r.body, r.len, r.url ? r.url : url, r.charset);
+  } else d = html_parse_with(r.body, r.len, r.url ? r.url : url, r.charset, scripts_for(r.url ? r.url : url) ? 0 : HTML_NOSCRIPT);
   net_resp_free(&r);
   collect_sheets(d, d->root);
   init_forms(d->root);
@@ -175,6 +311,7 @@ static void dd_open(wnode *sel);
  * point at freed memory, so they are dropped, unread, before anything uses
  * them. Called after every entry into script. */
 static unsigned seen_gen;
+static unsigned doc_serial;   /* counts the documents freed: a hold taken in an older one is gone with it */
 static void forget_freed(void) {
   if (!doc || doc->gen == seen_gen) return;
   seen_gen = doc->gen;
@@ -273,7 +410,11 @@ static void dd_pick(int i) {
   for (int k = 0; k < dd.n; k++) if (dd.item[k]->tag == A_option) dom_remove_attr(dd.item[k], A_selected);
   dom_set_attr(dd.item[i], A_selected, "", 0);
   dd_close();
-  if (changed) { dispatch(doc, sel, "input", 0, 0, 0, 0, 0, 0); dispatch(doc, sel, "change", 0, 0, 0, 0, 0, 0); }
+  if (changed) {   /* the input handler may remove the list: it is held until both events are sent */
+    int h = script_hold(doc, sel);
+    dispatch(doc, sel, "input", 0, 0, 0, 0, 0, 0); dispatch(doc, sel, "change", 0, 0, 0, 0, 0, 0);
+    script_release(doc, h);
+  }
   doc->layout_dirty = 1;
 }
 static int dd_item_at(float px, float py) {
@@ -335,7 +476,7 @@ static void draw(void) {
   gfx_fill_rect(&s, 0, 0, w, BAR_H, th.panel ? th.panel : th.bg);
   gfx_fill_rect(&s, 0, BAR_H - 1, w, 1, th.border_normal);
   int pad = 8;
-  int field_x = pad + 64, field_w = w - field_x - pad;
+  int field_x = pad + 64, field_w = w - field_x - pad - SCRIPTS_ICON_W;
   /* back and forward */
   unsigned dim = th.dim, fg = th.fg;
   float my = BAR_H / 2.0f;
@@ -366,7 +507,31 @@ static void draw(void) {
   int tw = ui_cache ? gfx_text_width(ui_cache, addr, addr_caret) : 0;
   int off = tw > field_w - 24 ? tw - (field_w - 24) : 0;
   if (ui_cache) gfx_text(&field, ui_cache, -off, base, addr, addr_len, fg);
+  if (addr_focus && addr_all && addr_len && ui_cache) {   /* selected: drawn on the accent colour */
+    int aw = gfx_text_width(ui_cache, addr, addr_len);
+    gfx_fill_rect(&field, -off, base - ui_met.ascent, aw, ui_met.ascent + ui_met.descent, th.accent);
+    gfx_text(&field, ui_cache, -off, base, addr, addr_len, th.bg);
+  }
   if (addr_focus) gfx_fill_rect(&field, tw - off, base - ui_met.ascent, 1, ui_met.ascent + ui_met.descent, th.accent);
+  int js_on = !doc || !doc->noscript;
+  if (!js_on && ui_cache && !addr_focus) {   /* the badge: scripts are off for the page shown */
+    static const char badge[] = "scripts off";
+    int bw = gfx_text_width(ui_cache, badge, (int)sizeof badge - 1) + 12, bx = field_w - 16 - bw;
+    if (bx > tw - off + 12) {
+      gfx_round_rect_fill(&field, bx, 3, bw, BAR_H - 16, 4, th.dim);
+      gfx_text(&field, ui_cache, bx + 6, base, badge, (int)sizeof badge - 1, th.bg);
+    }
+  }
+  {   /* the toolbar icon: a script page, crossed out when scripts are off for this site */
+    float ix = (float)(field_x + field_w + 10), iy = 9;
+    unsigned c = js_on ? fg : dim;
+    gfx_line_aa(&s, ix, iy, ix + 11, iy, c); gfx_line_aa(&s, ix + 11, iy, ix + 15, iy + 4, c);
+    gfx_line_aa(&s, ix + 15, iy + 4, ix + 15, iy + 16, c); gfx_line_aa(&s, ix + 15, iy + 16, ix, iy + 16, c);
+    gfx_line_aa(&s, ix, iy + 16, ix, iy, c);
+    gfx_line_aa(&s, ix + 4, iy + 6, ix + 2, iy + 8, c); gfx_line_aa(&s, ix + 2, iy + 8, ix + 4, iy + 10, c);
+    gfx_line_aa(&s, ix + 11, iy + 6, ix + 13, iy + 8, c); gfx_line_aa(&s, ix + 13, iy + 8, ix + 11, iy + 10, c);
+    if (!js_on) gfx_line_aa(&s, ix - 2, iy + 18, ix + 17, iy - 2, th.accent);
+  }
   /* the status line */
   gfx_fill_rect(&s, 0, h - STATUS_H, w, STATUS_H, th.panel ? th.panel : th.bg);
   const char *st = hover_link ? dom_attr(hover_link, A_href) : status;
@@ -399,6 +564,12 @@ static wlayout *layout_hook(void *ctx) {
   return lay;
 }
 static void navigate(const char *url, int push);
+/* Where the page itself wants to go (a link, a form, a script). A page from the web is
+ * not taken to a local file; the address bar and the history go through navigate(). */
+static void page_navigate(const char *url) {
+  if (doc && !net_allowed(doc->url, url)) { snprintf(status, sizeof status, "Not opened: a page from the web may not open local files"); dirty_paint = 1; return; }
+  navigate(url, 1);
+}
 static void go_history(int delta);
 /* What scripts asked for: a navigation or a scroll. */
 static void script_requests(void) {
@@ -418,18 +589,61 @@ static void script_requests(void) {
       float r[4];
       if (t && lay && layout_node_rect(lay, t, r)) { scroll_y = r[1]; scroll_by(0); }
       snprintf(addr, sizeof addr, "%s", nav); addr_len = addr_caret = (int)strlen(addr);
-    } else navigate(nav, 1);
+    } else page_navigate(nav);
   }
   free(nav);
+}
+/* While libweb works (a page load, a script, a timer), the window's events are looked at
+ * now and then (libweb asks through web_stop_hook). A close request stops the work at once
+ * and ends the program. During a load, Escape stops the load, a resize is kept for after
+ * it and other keys and clicks are dropped; at other times every other event is kept, in
+ * order, for the main loop (next_event), so a busy script loses no input. */
+static void load_ui_theme(void);
+static int stop_load, quit_asked, resize_asked;
+static ui_event held[256];
+static int held_first, held_n;
+static int stop_hook(void) {
+  ui_event e;
+  int r;
+  while (!quit_asked && !(loading && stop_load) && (r = ui_wait_event(win, &e, 0)) != 0) {
+    if (r < 0 || e.type == UI_EV_CLOSE) { quit_asked = 1; stop_load = 1; }
+    else if (loading) {
+      if (e.type == UI_EV_KEY_DOWN && e.key == 1) stop_load = 1;
+      else if (e.type == UI_EV_RESIZE) resize_asked = 1;
+    } else {
+      int cap = (int)(sizeof held / sizeof held[0]);
+      ui_event *last = held_n ? &held[(held_first + held_n - 1) % cap] : NULL;
+      if (e.type == UI_EV_MOUSE_MOVE && last && last->type == UI_EV_MOUSE_MOVE) *last = e;   /* only where the pointer ended up matters */
+      else if (held_n < cap) held[(held_first + held_n++) % cap] = e;
+      else if (e.type != UI_EV_MOUSE_MOVE) {   /* full: a pointer move makes room for a click or a key */
+        for (int k = 0; k < held_n; k++) {
+          ui_event *m = &held[(held_first + k) % cap];
+          if (m->type == UI_EV_MOUSE_MOVE) {
+            for (int q = k; q < held_n - 1; q++) held[(held_first + q) % cap] = held[(held_first + q + 1) % cap];
+            held[(held_first + held_n - 1) % cap] = e;
+            break;
+          }
+        }
+      }
+    }
+  }
+  return quit_asked || (loading && stop_load);
+}
+/* the next event: one kept by stop_hook first, else from the window manager */
+static int next_event(ui_event *ev, int timeout) {
+  if (held_n) { *ev = held[held_first]; held_first = (held_first + 1) % (int)(sizeof held / sizeof held[0]); held_n--; return 1; }
+  return ui_wait_event(win, ev, timeout);
 }
 static void navigate(const char *url, int push) {
   dd.sel = NULL;
   loading = 1;
+  stop_load = 0;
   snprintf(status, sizeof status, "Loading %s", url);
   draw();
   if (doc) { if (hpos >= 0 && hpos < 256) hist_scroll[hpos] = scroll_y; }
   layout_free(lay); lay = NULL;
   style_forget(doc);
+  doc_serial++;
   doc_free(doc);
   hover_link = NULL;
   doc = load(url);
@@ -460,6 +674,7 @@ static void navigate(const char *url, int push) {
     if (t && layout_node_rect(lay, t, r)) { scroll_y = r[1]; if (scroll_y > lay->height - view_h()) scroll_y = lay->height - view_h(); if (scroll_y < 0) scroll_y = 0; }
   }
   loading = 0;
+  if (resize_asked) { resize_asked = 0; load_ui_theme(); doc->style_dirty = 1; relayout(); }
   status[0] = 0;
   set_title();
   dirty_paint = 1;
@@ -542,13 +757,17 @@ static void submit(wnode *form) {
   wbuf_printf(&u, "%s?%s", base, q.p ? q.p : "");
   free(base); wbuf_free(&q);
   char *url = wbuf_take(&u);
-  navigate(url, 1);
+  page_navigate(url);
   free(url);
 }
 static void set_focus(wnode *n) {
   if (!doc) return;
   if (doc->focus == n) return;
+  /* the blur handler may remove n: it is held, and a node no longer in the page gets no focus */
+  int h = script_hold(doc, n);
   if (doc->focus) { doc->focus->state &= (unsigned char)~ST_FOCUS; dispatch(doc, doc->focus, "blur", 0, 0, 0, 0, 0, 0); }
+  if (n && !(n->state & ST_CONNECTED)) n = NULL;
+  if (doc->focus && doc->focus != n) doc->focus->state &= (unsigned char)~ST_FOCUS;   /* a handler focused something else */
   doc->focus = n;
   if (n) {
     n->state |= ST_FOCUS;
@@ -560,16 +779,27 @@ static void set_focus(wnode *n) {
     }
     dispatch(doc, n, "focus", 0, 0, 0, 0, 0, 0);
   }
+  script_release(doc, h);
   doc->style_dirty = 1;
   dirty_paint = 1;
 }
+static void click_node(wnode *t, float dx, float dy, int button);
+/* The node under the pointer is held for the whole click: its handlers may take it, or
+ * the field around it, out of the page. A click that leaves the page frees the document
+ * and every hold with it. */
 static void click(float px, float py, int button) {
   if (!lay || !doc) return;
   float dx = px, dy = py + scroll_y;
   wnode *t = layout_hit_node(lay, dx, dy);
+  unsigned serial = doc_serial;
+  int h = script_hold(doc, t);
+  click_node(t, dx, dy, button);
+  if (doc && serial == doc_serial) script_release(doc, h);
+}
+static void click_node(wnode *t, float dx, float dy, int button) {
   if (button == 1) {   /* middle click on a link: open it here (no tabs) */
     wnode *l = link_of(t);
-    if (l) { char *u = doc_resolve_url(doc, dom_attr(l, A_href)); navigate(u, 1); free(u); }
+    if (l) { char *u = doc_resolve_url(doc, dom_attr(l, A_href)); page_navigate(u); free(u); }
     return;
   }
   if (!t) { set_focus(NULL); return; }
@@ -579,6 +809,7 @@ static void click(float px, float py, int button) {
   /* default actions */
   wnode *focusable = NULL;
   for (wnode *n = t; n; n = n->parent) if (n->type == N_ELEM && (is_text_field(n) || n->tag == A_select || n->tag == A_button || (n->tag == A_input))) { focusable = n; break; }
+  script_hold(doc, focusable);   /* let go with t, in click() */
   if (focusable && focusable->tag == A_input) {
     const char *ty = dom_attr(focusable, A_type);
     if (ty && wstrieq(ty, "checkbox")) { focusable->state ^= ST_CHECKED; dispatch(doc, focusable, "change", 0, 0, 0, 0, 0, 0); doc->style_dirty = 1; }
@@ -608,7 +839,7 @@ static void click(float px, float py, int button) {
     if (n->type == N_ELEM && n->tag == A_summary && n->parent && n->parent->type == N_ELEM && n->parent->tag == A_details) {
       wnode *det = n->parent;
       if (dom_attr(det, A_open)) dom_remove_attr(det, A_open); else dom_set_attr(det, A_open, "", 0);
-      dispatch(doc, det, "toggle", 0, 0, 0, 0, 0, 0);
+      { int hd = script_hold(doc, det); dispatch(doc, det, "toggle", 0, 0, 0, 0, 0, 0); script_release(doc, hd); }
       dirty_paint = 1;
       return;
     }
@@ -621,14 +852,14 @@ static void click(float px, float py, int button) {
       wnode *target = href[1] ? dom_by_id(doc->root, atom(href + 1, (int)strlen(href + 1))) : NULL;
       float r[4];
       if (!href[1]) scroll_y = 0;
-      else if (target && layout_node_rect(lay, target, r)) scroll_y = r[1];
-      if (scroll_y > lay->height - view_h()) scroll_y = lay->height - view_h();
+      else if (target && lay && layout_node_rect(lay, target, r)) scroll_y = r[1];
+      if (lay && scroll_y > lay->height - view_h()) scroll_y = lay->height - view_h();
       if (scroll_y < 0) scroll_y = 0;
       dirty_paint = 1;
       return;
     }
     char *u = doc_resolve_url(doc, href);
-    navigate(u, 1);
+    page_navigate(u);
     free(u);
     return;
   }
@@ -653,6 +884,32 @@ static void scroll_by(float d) {
   scroll_y += d;
   if (scroll_y > max) scroll_y = max;
   if (scroll_y < 0) scroll_y = 0;
+  dirty_paint = 1;
+}
+/* text into the address at the caret (a paste): control characters become spaces */
+static void addr_insert(const char *t, size_t n) {
+  if (addr_all) { addr_len = addr_caret = 0; addr_all = 0; }
+  for (size_t i = 0; i < n && addr_len + 1 < (int)sizeof addr - 1; i++) {
+    char c = (unsigned char)t[i] < 32 ? ' ' : t[i];
+    memmove(addr + addr_caret + 1, addr + addr_caret, (size_t)(addr_len - addr_caret));
+    addr[addr_caret++] = c; addr_len++;
+  }
+  addr[addr_len] = 0;
+  dirty_paint = 1;
+}
+static void edit_field(wnode *f, int key, unsigned cp);
+/* text into a form field (a paste), as if typed: one input event for the whole text;
+ * a one-line field takes the first line only */
+static void field_paste(wnode *f, const char *t, size_t n) {
+  if (f->tag != A_textarea) { const char *nl = memchr(t, '\n', n); if (nl) n = (size_t)(nl - t); }
+  if (!f->form_value) f->form_value = calloc(1, 1);
+  wbuf b = {0};
+  wbuf_puts(&b, f->form_value);
+  wbuf_put(&b, t, (int)n);
+  free(f->form_value);
+  f->form_value = wbuf_take(&b);
+  dispatch(doc, f, "input", 0, 0, 0, 0, 0, 0);
+  doc->layout_dirty = 1;
   dirty_paint = 1;
 }
 static void edit_field(wnode *f, int key, unsigned cp) {
@@ -701,8 +958,8 @@ static void tab(int back) {
   for (wnode *x = doc->root; x && n < 4096; x = next_node(x)) if (focusable(x)) { if (x == doc->focus) cur = n; list[n++] = x; }
   if (!n) return;
   int k = cur < 0 ? (back ? n - 1 : 0) : (cur + (back ? n - 1 : 1)) % n;
-  set_focus(list[k]);
-  scroll_into_view(list[k]);
+  set_focus(list[k]);   /* its handlers may remove the element */
+  if (doc->focus) scroll_into_view(doc->focus);
   dirty_paint = 1;
 }
 static void set_zoom_step(int dir) {
@@ -747,11 +1004,29 @@ static void key_down(int key, int mods, unsigned cp) {
     free(t);
     return;
   }
-  if ((ctrl && key == 38) || key == 64) { addr_focus = 1; addr_caret = addr_len; dirty_paint = 1; return; }   /* Ctrl+L, F6 */
+  if (ctrl && (mods & UI_SHIFT) && key == 31) { toggle_site_scripts(); return; }   /* Ctrl+Shift+S: scripts for this site */
+  if ((ctrl && key == 38) || key == 64) { addr_focus = 1; addr_all = 1; addr_caret = addr_len; dirty_paint = 1; return; }   /* Ctrl+L, F6: the address, selected */
+  if (ctrl && (mods & UI_SHIFT) && key == 47) {   /* Ctrl+Shift+V: paste the clipboard (clipd) into the address or the field */
+    char *t = NULL; size_t n = 0;
+    if (clip_get(0, &t, &n) == 0 && t) {
+      if (addr_focus) addr_insert(t, n);
+      else if (doc && doc->focus && is_text_field(doc->focus)) field_paste(doc->focus, t, n);
+    }
+    free(t);
+    return;
+  }
   if (key == 63 || (ctrl && key == 19)) { if (hpos >= 0) { char *u = wstrndup(hist[hpos], (int)strlen(hist[hpos])); navigate(u, 0); free(u); } return; }   /* F5, Ctrl+R */
   if (alt && key == 105) { go_history(-1); return; }
   if (alt && key == 106) { go_history(1); return; }
   if (addr_focus) {
+    if (ctrl && key == 30) { addr_all = 1; addr_caret = addr_len; dirty_paint = 1; return; }   /* Ctrl+A: select all */
+    if (ctrl && key == 22) {   /* Ctrl+U: delete from the start to the caret */
+      if (addr_all) addr_len = addr_caret = 0;
+      else { memmove(addr, addr + addr_caret, (size_t)(addr_len - addr_caret)); addr_len -= addr_caret; addr_caret = 0; }
+      addr_all = 0; addr[addr_len] = 0; dirty_paint = 1; return;
+    }
+    if (addr_all && (key == 14 || key == 111 || (cp >= 32 && !ctrl))) { addr_len = addr_caret = 0; addr[0] = 0; addr_all = 0; if (key == 14 || key == 111) { dirty_paint = 1; return; } }
+    if (key == 102 || key == 107 || key == 105 || key == 106) addr_all = 0;   /* a caret move ends the selection */
     if (key == 28 || key == 96) { addr[addr_len] = 0; char *u = address_to_url(addr); addr_focus = 0; navigate(u, 1); free(u); return; }
     if (key == 1) { addr_focus = 0; snprintf(addr, sizeof addr, "%s", doc && doc->url ? doc->url : ""); addr_len = addr_caret = (int)strlen(addr); dirty_paint = 1; return; }
     if (key == 14 && addr_caret > 0) {
@@ -783,10 +1058,16 @@ static void key_down(int key, int mods, unsigned cp) {
   if (doc && doc->focus && is_text_field(doc->focus)) {
     wnode *f = doc->focus;
     if (key == 1) { set_focus(NULL); return; }
-    if ((key == 28 || key == 96) && f->tag != A_textarea) { if (!dispatch(doc, f, "keydown", 0, 0, 0, key, 0, mods)) submit(form_of(f)); return; }
     if (key == 28 && f->tag == A_textarea) { edit_field(f, 0, '\n'); return; }
     if (key == 14) { edit_field(f, 14, 0); return; }
-    if (cp >= 32) { if (!dispatch(doc, f, "keydown", 0, 0, 0, key, cp, mods)) edit_field(f, 0, cp); return; }
+    int enter = (key == 28 || key == 96) && f->tag != A_textarea;
+    if (!enter && cp < 32) return;
+    /* the keydown handler may remove the field: it is held, and a field that left the page gets nothing more */
+    unsigned serial = doc_serial;
+    int h = script_hold(doc, f);
+    int stopped = dispatch(doc, f, "keydown", 0, 0, 0, key, enter ? 0 : cp, mods);
+    if (!stopped && (f->state & ST_CONNECTED)) { if (enter) submit(form_of(f)); else edit_field(f, 0, cp); }
+    if (doc && serial == doc_serial) script_release(doc, h);
     return;
   }
   if (doc && dispatch(doc, doc->focus ? doc->focus : doc->root, "keydown", 0, 0, 0, key, cp, mods)) { if (doc->style_dirty || doc->layout_dirty) relayout(); dirty_paint = 1; return; }
@@ -892,21 +1173,35 @@ static int bench(const char *arg, const char *size, int runs) {
 }
 
 int main(int argc, char **argv) {
+  if (argc > 1 && !strcmp(argv[1], "--no-scripts")) { no_scripts_flag = 1; argc--; argv++; }
+  scripts_config();   /* the dump modes follow the same settings as a window */
   if (argc >= 3 && !strcmp(argv[1], "--bench")) return bench(argv[2], argc > 3 ? argv[3] : NULL, argc > 4 ? atoi(argv[4]) : 5);
   if (argc >= 3 && !strncmp(argv[1], "--dump-", 7)) return dump(argv[1], argv[2], argc > 3 ? argv[3] : NULL);
   const char *start = argc > 1 ? argv[1] : HOME;
   load_ui_theme();
   win = ui_open("web", "web", 1024, 720, UI_NORMAL);
   if (!win) { fprintf(stderr, "web: no window manager (try web --dump-layout URL)\n"); return 1; }
+  web_stop_hook = stop_hook;   /* from here on a close request reaches libweb's long work */
   char *u = address_to_url(start);
   int started = 0;
+  double timers_at = 0;
   ui_event ev;
   for (;;) {
-    int timeout = -1;
-    if (doc) { int t = script_timers(doc, web_now_ms()); forget_freed(); if (t >= 0) timeout = t; }
-    if (dirty_paint || (doc && (doc->style_dirty || doc->layout_dirty))) timeout = 0;
-    int r = ui_wait_event(win, &ev, timeout);
-    if (r < 0) break;
+    /* what the window manager sent comes first: a page whose timers are always due
+     * must not keep a close request or a key waiting behind them */
+    int r = next_event(&ev, 0);
+    /* and a stream of events (the pointer moving) must not keep the timers waiting either */
+    if (r > 0 && doc && web_now_ms() - timers_at > 50) {
+      script_timers(doc, web_now_ms()); forget_freed(); timers_at = web_now_ms();
+      if (doc && !lay) relayout();   /* the event in hand (a click) needs the boxes */
+    }
+    if (r == 0) {
+      int timeout = -1;
+      if (doc) { int t = script_timers(doc, web_now_ms()); forget_freed(); timers_at = web_now_ms(); if (t >= 0) timeout = t; }
+      if (dirty_paint || (doc && (doc->style_dirty || doc->layout_dirty))) timeout = 0;
+      r = next_event(&ev, timeout);
+    }
+    if (r < 0 || quit_asked) break;
     if (r > 0) switch (ev.type) {
     case UI_EV_RESIZE:
       load_ui_theme();
@@ -984,7 +1279,8 @@ int main(int argc, char **argv) {
       }
       if (ev.y < BAR_H) {
         int field_x = 8 + 64;
-        if (ev.x >= field_x) { addr_focus = 1; addr_caret = addr_len; }
+        if (ev.x >= ui_width(win) - 8 - SCRIPTS_ICON_W) toggle_site_scripts();
+        else if (ev.x >= field_x) { if (!addr_focus) addr_all = 1; addr_focus = 1; addr_caret = addr_len; }   /* the first click selects the address, as browsers do */
         else if (ev.x < 8 + 20) go_history(-1);
         else if (ev.x < 8 + 42) go_history(1);
         else if (hpos >= 0) { char *h = wstrndup(hist[hpos], (int)strlen(hist[hpos])); navigate(h, 0); free(h); }

@@ -1,0 +1,11 @@
+# ~/.config/web/web.uconf: the web browser.
+#
+# web reads this when it starts. Lines starting with # are examples: remove the #
+# to use them. The format is .uconf: see ~/.config/wm/wm.uconf for a summary.
+
+[scripts]
+# Whether pages run their scripts, for every site that is not an exception.
+# The exceptions are the sites you turn the other way with the icon at the right
+# of the toolbar, or with Ctrl+Shift+S: web keeps them in ~/.config/web/sites.
+# "web --no-scripts" turns scripts off for every page of one window.
+default = on
