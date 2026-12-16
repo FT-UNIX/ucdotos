@@ -6,16 +6,18 @@
 #define NET_H
 #include "kernel.h"
 
-/* ---- timers (timer.c). The host runs one timeout for the earliest one. ---- */
+/* ---- timers (timer.c). A binary heap; the host runs one timeout for the earliest one. ---- */
 struct ktimer {
   double due;
   void (*fn)(void *);
   void *arg;
-  struct ktimer *next;
+  u32 idx;   /* its slot in the heap, while armed */
   int armed;
 };
 void timer_set(struct ktimer *t, double ms, void (*fn)(void *), void *arg);
 void timer_cancel(struct ktimer *t);
+int timer_reserve(u32 n);   /* room for n more armed timers (POSIX timers, at creation): 0 or -ENOMEM */
+void timer_unreserve(u32 n);
 
 /* ---- byte order and checksums ---- */
 static inline u16 rd16(const u8 *p) { return (u16)(p[0] << 8 | p[1]); }

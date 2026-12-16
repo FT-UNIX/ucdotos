@@ -1,13 +1,18 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 /* Time zones. The system clock is UTC; local time comes from, in this order:
  *  - TZ=":NAME" or TZ="NAME": a zone file (RFC 8536, "TZif") at NAME if it starts with '/',
- *    else under /usr/share/zoneinfo; a TZ that names no file is read as a POSIX TZ string;
+ *    else under /usr/share/zoneinfo; then, for a NAME, today's rule of that zone from the
+ *    zone table (ZONE_TABLE: one line per zone, its name and a POSIX TZ string, read only
+ *    when asked); a TZ that names neither is read as a POSIX TZ string;
  *  - TZ="std offset[dst[offset][,start[/time],end[/time]]]": a POSIX TZ string, with the
  *    RFC 8536 extensions (hours up to 167, negative transition times, <+03> names);
  *  - TZ unset: /etc/localtime (a zone file);
  *  - otherwise, or TZ="": UTC.
- * The image ships no zone files today (docs/syscalls/time.md, section 6), so without them
- * only POSIX TZ strings change anything. */
+ * A set-user-ID or set-group-ID program ignores a TZ that names a file by an absolute path
+ * (other than /etc/localtime) or with "..", as glibc: the file is the caller's choice and
+ * the program reads it with the program's rights.
+ * The image ships the zone table, no zone files (docs/syscalls/time.md, section 5.4): dates
+ * before a zone's last rule change come out with today's rule. */
 #include <time.h>
 #include <stdlib.h>
 #include <string.h>
@@ -58,11 +63,10 @@ static const char *parse_hms(const char *s, long *out) {
   if (*s == '+' || *s == '-') neg = *s++ == '-';
   if (*s < '0' || *s > '9') return NULL;
   long h = 0, m = 0, sec = 0;
-  while (*s >= '0' && *s <= '9') h = h * 10 + (*s++ - '0');
-  if (h > 167) return NULL;
-  if (*s == ':') { s++; if (*s < '0' || *s > '9') return NULL; while (*s >= '0' && *s <= '9') m = m * 10 + (*s++ - '0'); }
-  if (*s == ':') { s++; if (*s < '0' || *s > '9') return NULL; while (*s >= '0' && *s <= '9') sec = sec * 10 + (*s++ - '0'); }
-  if (m > 59 || sec > 59) return NULL;
+  /* each field is checked as its digits come, so a long run of digits cannot overflow */
+  while (*s >= '0' && *s <= '9') { h = h * 10 + (*s++ - '0'); if (h > 167) return NULL; }
+  if (*s == ':') { s++; if (*s < '0' || *s > '9') return NULL; while (*s >= '0' && *s <= '9') { m = m * 10 + (*s++ - '0'); if (m > 59) return NULL; } }
+  if (*s == ':') { s++; if (*s < '0' || *s > '9') return NULL; while (*s >= '0' && *s <= '9') { sec = sec * 10 + (*s++ - '0'); if (sec > 59) return NULL; } }
   *out = (h * 3600 + m * 60 + sec) * (neg ? -1 : 1);
   return s;
 }
@@ -104,6 +108,7 @@ static int parse_posix(const char *s, struct posix_tz *z) {
   return *s == 0;
 }
 
+#define ZONE_TABLE "/usr/share/zoneinfo/tzrules.tab"
 static int leap(long long y) { return (y % 4 == 0 && y % 100 != 0) || y % 400 == 0; }
 static long long days_from_civil(long long y, int m, int d) {
   y -= m <= 2;
@@ -160,11 +165,10 @@ static void zone_free(void) {
   Z.ntrans = Z.ntypes = Z.nchars = 0; Z.has_rule = 0;
 }
 static int load_buf(const unsigned char *buf, long n);
-/* 1 if the file was a zone file and is now loaded */
-static int load_file(const char *path) {
+/* the whole file in the heap (at most 1 MiB), or NULL; the caller frees it */
+static unsigned char *read_all(const char *path, long *len) {
   int fd = open(path, O_RDONLY);
   if (fd < 0) return 0;
-  /* the largest zone files are under 4 KiB; read into the heap, freed when parsed */
   long cap = 4096, n = 0, r;
   unsigned char *buf = malloc(cap);
   while (buf && (r = read(fd, buf + n, cap - n)) > 0) {
@@ -172,27 +176,64 @@ static int load_file(const char *path) {
     if (n == cap) { if (cap >= 1 << 20) break; unsigned char *nb = realloc(buf, cap * 2); if (!nb) { free(buf); buf = 0; break; } buf = nb; cap *= 2; }
   }
   close(fd);
+  *len = n;
+  return buf;
+}
+/* 1 if the file was a zone file and is now loaded */
+static int load_file(const char *path) {
+  long n;
+  unsigned char *buf = read_all(path, &n); /* the largest zone files are under 4 KiB; freed when parsed */
   int ok = buf && load_buf(buf, n);
   free(buf);
   return ok;
 }
+/* 1 if the zone table has NAME; its rule is then the zone */
+static int load_rule(const char *name) {
+  long n, len = (long)strlen(name);
+  unsigned char *buf = read_all(ZONE_TABLE, &n);
+  if (!buf) return 0;
+  int ok = 0;
+  for (long i = 0; i < n && !ok;) { /* lines "NAME RULE"; '#' starts a comment line */
+    long e = i;
+    while (e < n && buf[e] != '\n') e++;
+    if (buf[i] != '#' && e - i > len + 1 && !memcmp(buf + i, name, len) && buf[i + len] == ' ') {
+      char rule[128];
+      long k = e - (i + len + 1);
+      if (k < (long)sizeof rule) {
+        memcpy(rule, buf + i + len + 1, k); rule[k] = 0;
+        if (parse_posix(rule, &Z.rule)) ok = Z.has_rule = 1;
+      }
+    }
+    i = e + 1;
+  }
+  free(buf);
+  return ok;
+}
+/* RFC 8536 limits as the reference code (tzcode's TZ_MAX_TIMES, TZ_MAX_TYPES, TZ_MAX_LEAPS);
+ * real zone files are far below them. The sizes are worked out in 64 bits, so no count can
+ * wrap them on this 32-bit machine. */
+#define TZ_MAX_TIMES 2000
+#define TZ_MAX_TYPES 256
+#define TZ_MAX_CHARS 256
+#define TZ_MAX_LEAPS 50
 static int load_buf(const unsigned char *buf, long n) {
   if (n < 44 || memcmp(buf, "TZif", 4)) return 0;
   const unsigned char *p = buf, *end = buf + n;
   int ver = buf[4], tsz = 4;
   for (int pass = 0; pass < 2; pass++) {
     if (end - p < 44 || memcmp(p, "TZif", 4)) return 0;
-    long isut = be(p + 20, 4), isstd = be(p + 24, 4), leapc = be(p + 28, 4), timec = be(p + 32, 4), typec = be(p + 36, 4), charc = be(p + 40, 4);
-    if (timec < 0 || typec < 1 || typec > 256 || charc < 0 || leapc < 0 || isut < 0 || isstd < 0) return 0;
-    long size = timec * tsz + timec + typec * 6 + charc + leapc * (tsz + 4) + isstd + isut;
+    long long isut = be(p + 20, 4), isstd = be(p + 24, 4), leapc = be(p + 28, 4), timec = be(p + 32, 4), typec = be(p + 36, 4), charc = be(p + 40, 4);
+    if (timec < 0 || timec > TZ_MAX_TIMES || typec < 1 || typec > TZ_MAX_TYPES || charc < 0 || charc > TZ_MAX_CHARS
+        || leapc < 0 || leapc > TZ_MAX_LEAPS || (isut != 0 && isut != typec) || (isstd != 0 && isstd != typec)) return 0;
+    long long size = timec * tsz + timec + typec * 6 + charc + leapc * (tsz + 4) + isstd + isut;
     p += 44;
-    if (end - p < size) return 0;
+    if ((long long)(end - p) < size) return 0;
     if (pass == 0 && ver >= '2') { p += size; tsz = 8; continue; } /* skip the 32-bit block */
     zone_free();
-    Z.trans = malloc((timec ? timec : 1) * sizeof *Z.trans);
-    Z.idx = malloc(timec ? timec : 1);
-    Z.types = malloc(typec * sizeof *Z.types);
-    Z.chars = malloc(charc + 1);
+    Z.trans = malloc((size_t)(timec ? timec : 1) * sizeof *Z.trans); /* at most 16,000 bytes: the limits above */
+    Z.idx = malloc((size_t)(timec ? timec : 1));
+    Z.types = malloc((size_t)typec * sizeof *Z.types);
+    Z.chars = malloc((size_t)charc + 1);
     if (!Z.trans || !Z.idx || !Z.types || !Z.chars) { zone_free(); return 0; }
     for (long i = 0; i < timec; i++) Z.trans[i] = be(p + i * tsz, tsz);
     p += timec * tsz;
@@ -200,6 +241,7 @@ static int load_buf(const unsigned char *buf, long n) {
     p += timec;
     for (long i = 0; i < typec; i++, p += 6) {
       Z.types[i].off = (long)be(p, 4); Z.types[i].isdst = p[4]; Z.types[i].abbr = p[5] < charc ? p[5] : 0;
+      if (Z.types[i].off == -2147483647L - 1) { zone_free(); return 0; } /* RFC 8536: never -2^31 (its negation overflows) */
     }
     memcpy(Z.chars, p, charc); Z.chars[charc] = 0;
     p += charc + leapc * (tsz + 4) + isstd + isut;
@@ -249,11 +291,14 @@ void tzset(void) {
     const char *name = *tz == ':' ? tz + 1 : tz;
     char path[256];
     int ok = 0;
-    if (*name == '/') ok = load_file(name);
-    else if (*name && !strstr(name, "..") && strlen(name) < 200) {
+    if (*name == '/') {
+      /* set-user-ID or set-group-ID: only the system's own zone, as glibc */
+      int secure = getuid() != geteuid() || getgid() != getegid();
+      if (!secure || !strcmp(name, "/etc/localtime")) ok = load_file(name);
+    } else if (*name && !strstr(name, "..") && strlen(name) < 200) {
       strcpy(path, "/usr/share/zoneinfo/");
       strcat(path, name);
-      ok = load_file(path);
+      ok = load_file(path) || load_rule(name);
     }
     if (!ok && *tz != ':' && parse_posix(tz, &Z.rule)) Z.has_rule = 1;
     else if (!ok && *tz != ':') { /* not a valid string: UTC under the name it gave, as glibc */

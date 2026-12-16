@@ -34,6 +34,20 @@ static void on_sleepy(int s) { /* sleeps 10 ms inside the handler */
   clock_gettime(CLOCK_MONOTONIC, &b);
   handler_slept = (b.tv_sec - a.tv_sec) * 1e3 + (b.tv_nsec - a.tv_nsec) / 1e6;
 }
+static volatile double busy_ms = -1;
+static void on_busy(int s) { /* runs 300 ms, making system calls (the time slice ends inside it) */
+  hits[s]++;
+  struct timespec a, b;
+  clock_gettime(CLOCK_MONOTONIC, &a);
+  do { getppid(); clock_gettime(CLOCK_MONOTONIC, &b); } while ((b.tv_sec - a.tv_sec) * 1e3 + (b.tv_nsec - a.tv_nsec) / 1e6 < 300);
+  busy_ms = (b.tv_sec - a.tv_sec) * 1e3 + (b.tv_nsec - a.tv_nsec) / 1e6;
+}
+static void on_handler(int sig, void (*h)(int)) {
+  struct sigaction sa;
+  memset(&sa, 0, sizeof sa);
+  sa.sa_handler = h;
+  sigaction(sig, &sa, 0);
+}
 static void on_info(int s, siginfo_t *si, void *u) { (void)u; hits[s]++; last_code = si->si_code; if (ovr_timer >= 0) overrun_seen = timer_getoverrun(ovr_timer); }
 static void install(int sig, int flags, int info) {
   struct sigaction sa;
@@ -42,14 +56,15 @@ static void install(int sig, int flags, int info) {
   sa.sa_flags = flags;
   sigaction(sig, &sa, 0);
 }
-static int run_child(char *mode) {
-  char *av[] = {"timetest", mode, 0};
+static int run_child_env(char *mode, char *env) {
+  char *av[] = {"timetest", mode, 0}, *ev[] = {env, 0};
   pid_t pid;
   int st;
-  if (posix_spawn(&pid, "/bin/timetest", 0, 0, av, 0)) return -1;
+  if (posix_spawn(&pid, "/bin/timetest", 0, 0, av, env ? ev : 0)) return -1;
   if (waitpid(pid, &st, 0) != pid) return -1;
   return WIFEXITED(st) ? WEXITSTATUS(st) : 128 + (st & 0x7f);
 }
+static int run_child(char *mode) { return run_child_env(mode, 0); }
 
 static void clock_checks(void) {
   printf("clocks\n");
@@ -249,6 +264,48 @@ static void sleep_checks(void) {
   d = ts_ms(15);
   t0 = now_ms();
   CHECK("a sleep after an interrupted one has no stale deadline", nanosleep(&d, 0) == 0 && now_ms() - t0 >= 15 && now_ms() - t0 < 250);
+
+  /* A handler that sleeps itself, while it interrupts a sleep (review of #83, bug 4: the
+   * handler's sleep took over the one record of the process; the outer sleep started over
+   * and returned 0 after a second, rem unwritten) */
+  on_handler(SIGALRM, on_sleepy);
+  {
+    struct itimerval at40 = {{0, 0}, {0, 40000}};
+    setitimer(ITIMER_REAL, &at40, 0);
+    struct timespec one = {1, 0};
+    rem.tv_sec = rem.tv_nsec = -1;
+    handler_slept = -1;
+    t0 = now_ms();
+    r = nanosleep(&one, &rem);
+    int e2 = errno;
+    dt = now_ms() - t0;
+    printf("  info  nanosleep(1 s) cut at 40 ms by a handler that sleeps 10 ms: r=%d errno=%d after %.0f ms, rem %.0f ms, the handler slept %.1f ms\n", r, r ? e2 : 0, dt, tsd(&rem), handler_slept);
+    errno = e2;
+    CHECK("a sleep cut by a handler that sleeps 10 ms: EINTR at once, rem about 960 ms, the handler's sleep 10 ms",
+          r == -1 && e2 == EINTR && dt < 400 && tsd(&rem) > 900 && tsd(&rem) < 970 && handler_slept >= 10 && handler_slept < 100);
+    setitimer(ITIMER_REAL, &at40, 0);
+    unsigned left3 = sleep(3);
+    CHECK("sleep(3) cut at 40 ms by a handler that sleeps 10 ms returns 3", left3 == 3);
+  }
+  /* rem is the time left when the signal came, not after the handler (review of #83, bug 5:
+   * a 300 ms handler gave 663 ms less) */
+  on_handler(SIGALRM, on_busy);
+  {
+    struct itimerval at40 = {{0, 0}, {0, 40000}};
+    setitimer(ITIMER_REAL, &at40, 0);
+    struct timespec one = {1, 0};
+    rem.tv_sec = rem.tv_nsec = -1;
+    busy_ms = -1;
+    t0 = now_ms();
+    r = nanosleep(&one, &rem);
+    int e2 = errno;
+    dt = now_ms() - t0;
+    printf("  info  nanosleep(1 s) cut at 40 ms, the handler ran %.0f ms: r=%d errno=%d after %.0f ms, rem %.0f ms (Linux: about 960)\n", busy_ms, r, r ? e2 : 0, dt, tsd(&rem));
+    errno = e2;
+    CHECK("rem is measured when the signal comes: a 300 ms handler leaves rem about 960 ms; EINTR after the handler",
+          r == -1 && e2 == EINTR && busy_ms >= 300 && dt < busy_ms + 400 && tsd(&rem) > 900 && tsd(&rem) < 970);
+  }
+  install(SIGALRM, 0, 0);
 }
 
 static void timer_checks(void) {
@@ -273,7 +330,7 @@ static void timer_checks(void) {
   CHECK("timer_create: bad clock -> EINVAL; coarse clock -> EOPNOTSUPP; a CPU clock of a pid nobody has -> EINVAL",
         timer_create(42, 0, &a) == -1 && errno == EINVAL && timer_create(CLOCK_MONOTONIC_COARSE, 0, &a) == -1 && errno == EOPNOTSUPP &&
         timer_create(CLOCK_CPU_MAKE(63, 2), 0, &a) == -1 && errno == EINVAL);
-  struct itimerspec v, o;
+  struct itimerspec v = {{0, 0}, {0, 1}}, o;
   CHECK("timer_settime, timer_gettime, timer_getoverrun, timer_delete on an unknown id -> EINVAL",
         timer_settime(5, 0, &v, 0) == -1 && errno == EINVAL && timer_gettime(5, &v) == -1 && errno == EINVAL &&
         timer_getoverrun(5) == -1 && errno == EINVAL && timer_delete(5) == -1 && errno == EINVAL);
@@ -509,6 +566,90 @@ static void timer_checks(void) {
     CHECK("an interval timer survives execve (POSIX); spawn starts without one", run_child("child-itimer-exec") == 0);
   }
 
+  /* CPU-time timers are checked at the time-slice check of each system call, not only when
+   * the process parks (review of #83, bug 6: about one signal per 8 ms slice) */
+  for (int attempt = 1; attempt <= 3; attempt++) {
+    install(SIGPROF, 0, 0);
+    hits[SIGPROF] = 0;
+    struct itimerval p2 = {{0, 2000}, {0, 2000}}, off2 = {{0, 0}, {0, 0}};
+    setitimer(ITIMER_PROF, &p2, 0);
+    double c0 = ms_of(CLOCK_PROCESS_CPUTIME_ID), w0 = now_ms();
+    while (ms_of(CLOCK_PROCESS_CPUTIME_ID) - c0 < 100 && now_ms() - w0 < 3000) getppid();
+    setitimer(ITIMER_PROF, &off2, 0);
+    printf("  info  attempt %d: ITIMER_PROF every 2 ms, 100 ms of CPU time in system calls: %d SIGPROF (50 expiries)\n", attempt, hits[SIGPROF]);
+    if ((hits[SIGPROF] >= 35 && hits[SIGPROF] <= 50) || attempt == 3) {
+      CHECK("ITIMER_PROF every 2 ms over 100 ms of CPU time spent in system calls: 35 to 50 signals", hits[SIGPROF] >= 35 && hits[SIGPROF] <= 50);
+      break;
+    }
+  }
+  { /* a CPU timer on another process's clock stops when that process ends, even when a new
+     * process gets the same pid (review of #83, bug 9) */
+    clockid_t kc;
+    char *av[] = {"timetest", "child-spin", 0};
+    pid_t k1, k2 = -1;
+    struct sigevent ce;
+    memset(&ce, 0, sizeof ce);
+    ce.sigev_notify = SIGEV_SIGNAL; ce.sigev_signo = SIGUSR1;
+    timer_t ct;
+    int made_t = 0;
+    if (posix_spawn(&k1, "/bin/timetest", 0, 0, av, 0) == 0 && clock_getcpuclockid(k1, &kc) == 0 && timer_create(kc, &ce, &ct) == 0) {
+      made_t = 1;
+      struct itimerspec kv = {{0, 0}, {100, 0}};
+      timer_settime(ct, 0, &kv, 0);
+      kill(k1, SIGKILL); waitpid(k1, 0, 0);
+      for (int i = 0; i < 8 && k2 != k1; i++) {
+        if (k2 > 0) { kill(k2, SIGKILL); waitpid(k2, 0, 0); }
+        if (posix_spawn(&k2, "/bin/timetest", 0, 0, av, 0)) k2 = -1;
+      }
+      usleep(20000);
+      timer_gettime(ct, &kv);
+      printf("  info  pid %d ended and came back: %s; the timer reads %.3f ms\n", k1, k2 == k1 ? "yes" : "no", tsd(&kv.it_value));
+      CHECK("a timer on a CPU clock is disarmed when its process ends, and stays so when the pid comes back", k2 == k1 && tsd(&kv.it_value) == 0);
+      if (k2 > 0) { kill(k2, SIGKILL); waitpid(k2, 0, 0); }
+      timer_delete(ct);
+    }
+    if (!made_t) CHECK("a timer on a CPU clock of a child", 0);
+  }
+
+  /* One user may not pin the machine with periodic timers whose signal is blocked (review of
+   * #83, bug 3): a timer whose signal is still pending is parked, and one uid may have 1,024
+   * timers in all its processes. Four children make 256 each (1 ms, SIGUSR1 blocked). The
+   * cost itself is measured with a counter in the host (docs/syscalls/time.md section 3): a
+   * call rate on a shared machine wanders too much to show it here. */
+  {
+    struct sigaction sa2;
+    memset(&sa2, 0, sizeof sa2);
+    sa2.sa_handler = on_sig;
+    sigaction(SIGUSR2, &sa2, 0);
+    hits[SIGUSR2] = 0;
+    long base = 0, with = 0;
+    double w = now_ms();
+    while (now_ms() - w < 50) getppid();
+    w = now_ms();
+    while (now_ms() - w < 200) { getppid(); base++; }
+    pid_t kids[4];
+    int nk = 0;
+    char *av[] = {"timetest", "child-timers-hold", 0};
+    for (int i = 0; i < 4; i++) if (posix_spawn(&kids[i], "/bin/timetest", 0, 0, av, 0) == 0) nk++;
+    w = now_ms();
+    while (hits[SIGUSR2] < nk && now_ms() - w < 10000) usleep(5000);
+    timer_t extra;
+    int capped = timer_create(CLOCK_MONOTONIC, 0, &extra) == -1 && errno == EAGAIN;
+    if (!capped) timer_delete(extra);
+    usleep(100000);
+    w = now_ms();
+    while (now_ms() - w < 200) { getppid(); with++; }
+    struct timespec s300 = ts_ms(300);
+    double t1 = now_ms();
+    nanosleep(&s300, 0);
+    double slept = now_ms() - t1;
+    for (int i = 0; i < nk; i++) { kill(kids[i], SIGKILL); waitpid(kids[i], 0, 0); }
+    int again = timer_create(CLOCK_MONOTONIC, 0, &extra) == 0;
+    if (again) timer_delete(extra);
+    printf("  info  %d children hold 256 blocked 1 ms timers each: calls in 200 ms %ld alone, %ld with them; a 300 ms sleep took %.1f ms\n", nk, base, with, slept);
+    CHECK("1,024 timers per uid: the 1,025th -> EAGAIN, and timers come back when their processes end", nk == 4 && hits[SIGUSR2] == 4 && capped && again);
+  }
+
   /* limits and memory */
   long h0 = heap_used();
   int made = 0;
@@ -590,7 +731,9 @@ static void tz_checks(void) {
         fmt_is(syd, 1768478400, "2026-01-15 23:00:00 AEDT +1100 015") & fmt_is(syd, 1784116800, "2026-07-15 22:00:00 AEST +1000 196") &
         fmt_is(syd, 1775318399, "2026-04-05 02:59:59 AEDT +1100 095") & fmt_is(syd, 1775318400, "2026-04-05 02:00:00 AEST +1000 095"));
   CHECK("POSIX TZ: a quoted name and a half-hour offset", fmt_is("<+0330>-3:30", t, "2026-07-01 15:30:00 +0330 +0330 182"));
-  CHECK("POSIX TZ: dst with no rule takes the US rule (as glibc)", fmt_is("EST5EDT", t, "2026-07-01 08:00:00 EDT -0400 182"));
+  CHECK("POSIX TZ: dst with no rule takes the US rule (as glibc)", fmt_is("ABC5DEF", t, "2026-07-01 08:00:00 DEF -0400 182"));
+  /* a run of digits cannot wrap a field (review of #83: 4294967326 minutes read as 30) */
+  CHECK("POSIX TZ: an offset field of 4294967326 minutes is invalid (UTC), not 30 minutes", fmt_is("UTC0:4294967326", t, "2026-07-01 12:00:00 UTC +0000 182"));
   CHECK("an invalid TZ is UTC under the name it gives; TZ=\"\" is UTC", fmt_is("Foo", t, "2026-07-01 12:00:00 Foo +0000 182") & fmt_is("", t, "2026-07-01 12:00:00 UTC +0000 182"));
   setenv("TZ", lis, 1); tzset();
   CHECK("tzname, timezone, daylight: Lisbon", !strcmp(tzname[0], "WET") && !strcmp(tzname[1], "WEST") && timezone == 0 && daylight == 1);
@@ -634,6 +777,69 @@ static void tz_checks(void) {
   setenv("TZ", "UTC0", 1); tzset();
   unsetenv("TZ"); tzset();
 
+  /* A crafted zone file (review of #83, bug 1): header counts that wrap a 32-bit size check
+   * (A: reads past the buffer; B: malloc(0), then 2^29 writes). Each in a child. */
+  {
+    static const unsigned long hdr[2][3] = {{4000, 0x7fffffffUL, 2147463659UL}, {0x20000000UL, 0x30000005UL, 0x30000005UL}};
+    int ok = 1;
+    for (int i = 0; i < 2; i++) {
+      unsigned char zb[64], *q = zb + 20;
+      memset(zb, 0, sizeof zb);
+      memcpy(zb, "TZif", 4);
+      q = put32(q, (long)hdr[i][2]); q = put32(q, (long)hdr[i][1]); q = put32(q, 0); q = put32(q, (long)hdr[i][0]); q = put32(q, 1); q = put32(q, 4);
+      FILE *f = fopen("/tmp/tz-crafted", "w");
+      if (!f || fwrite(zb, 1, sizeof zb, f) != sizeof zb) ok = 0;
+      if (f) fclose(f);
+      int st = run_child_env("child-tz", "TZ=/tmp/tz-crafted");
+      if (st) printf("  info  crafted zone file %c: the child ended with %d\n", 'A' + i, st);
+      ok &= st == 0;
+    }
+    unlink("/tmp/tz-crafted");
+    CHECK("crafted zone files whose counts wrap the size check are refused (UTC); the reader does not crash", ok);
+  }
+  /* A set-user-ID program ignores TZ=/absolute/path, as glibc. Here: an effective uid that is
+   * not the real one, as a set-user-ID program has. */
+  if (getuid() == 0) {
+    int okz = write_zone("/tmp/tz-test");
+    seteuid(1000);
+    int secure_utc = fmt_is("/tmp/tz-test", t, "2026-07-01 12:00:00 UTC +0000 182");
+    seteuid(0);
+    int plain = fmt_is("/tmp//tz-test", t, "2026-07-01 15:00:00 XYZ +0300 182");
+    unlink("/tmp/tz-test");
+    CHECK("with an effective uid not its real one, TZ=/absolute/file is ignored (UTC); otherwise read", okz && secure_utc && plain);
+  }
+  /* the zone table: today's rule of each zone, read when TZ names a zone with no file */
+  CHECK("TZ=Europe/Lisbon from the zone table: WEST in July, WET in January",
+        fmt_is("Europe/Lisbon", t, "2026-07-01 13:00:00 WEST +0100 182") & fmt_is("Europe/Lisbon", 1768478400, "2026-01-15 12:00:00 WET +0000 015"));
+  CHECK("TZ=Asia/Kolkata and TZ=:America/New_York from the zone table",
+        fmt_is("Asia/Kolkata", t, "2026-07-01 17:30:00 IST +0530 182") & fmt_is(":America/New_York", t, "2026-07-01 08:00:00 EDT -0400 182"));
+  {
+    FILE *zt = fopen("/usr/share/zoneinfo/tzrules.tab", "r");
+    int zones = 0, bad = 0;
+    char line[256];
+    while (zt && fgets(line, sizeof line, zt)) {
+      if (line[0] == '#') continue;
+      char *sp = strchr(line, ' ');
+      if (!sp) { bad++; continue; }
+      *sp = 0;
+      zones++;
+      char want[16], *r = sp + 1;
+      int k = 0;
+      if (*r == '<') { r++; while (*r && *r != '>' && k < 15) want[k++] = *r++; }
+      else while (((*r >= 'A' && *r <= 'Z') || (*r >= 'a' && *r <= 'z')) && k < 15) want[k++] = *r++;
+      want[k] = 0;
+      setenv("TZ", line, 1); tzset();
+      /* the standard time's name comes from the table's rule (a zone that was not found is
+       * named after the letters of TZ) */
+      if (strcmp(tzname[0], want)) { printf("  info  %s: tzname %s, the table says %s\n", line, tzname[0], want); bad++; }
+    }
+    if (zt) fclose(zt);
+    printf("  info  zone table: %d zones\n", zones);
+    CHECK("every zone of the table has a rule the C library reads (about 600 zones)", zones > 500 && bad == 0);
+    setenv("TZ", "UTC0", 1); tzset();
+    unsetenv("TZ"); tzset();
+  }
+
   printf("strptime\n");
   struct tm p;
   memset(&p, 0, sizeof p);
@@ -666,6 +872,25 @@ int main(int argc, char **argv) {
     struct itimerspec v = {{0, 50000000}, {0, 50000000}};
     for (int i = 0; i < 20; i++) { timer_t t; if (timer_create(CLOCK_MONOTONIC, &ev, &t)) return 2; timer_settime(t, 0, &v, 0); }
     return 0;
+  }
+  if (argc > 1 && !strcmp(argv[1], "child-timers-hold")) { /* 256 periodic 1 ms timers, SIGUSR1 blocked; tell the parent; wait to be killed */
+    sigset_t m;
+    sigemptyset(&m); sigaddset(&m, SIGUSR1);
+    sigprocmask(SIG_BLOCK, &m, 0);
+    struct sigevent ev;
+    memset(&ev, 0, sizeof ev);
+    ev.sigev_notify = SIGEV_SIGNAL; ev.sigev_signo = SIGUSR1;
+    struct itimerspec v = {{0, 1000000}, {0, 1000000}};
+    int n = 0;
+    for (; n < 256; n++) { timer_t t; if (timer_create(CLOCK_MONOTONIC, &ev, &t)) break; timer_settime(t, 0, &v, 0); }
+    kill(getppid(), SIGUSR2);
+    for (;;) pause();
+  }
+  if (argc > 1 && !strcmp(argv[1], "child-tz")) { /* local time under the TZ we were given: 0 if it is UTC */
+    time_t t = 1700000000;
+    struct tm tm;
+    localtime_r(&t, &tm);
+    return tm.tm_gmtoff == 0 ? 0 : 3;
   }
   if (argc > 1 && !strcmp(argv[1], "child-sigusr-wait")) { /* SIGUSR1 kills us by default: a stray timer would */
     usleep(150000);

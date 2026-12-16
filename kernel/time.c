@@ -6,9 +6,9 @@
  * in whole milliseconds). The CPU clocks come from the time the host has counted while a
  * process ran (proc_account) plus the current stretch for the caller.
  *
- * POSIX timers sit on the kernel's one timer list (kernel/timer.c), so a timer fires on
+ * POSIX timers sit on the kernel's one timer heap (kernel/timer.c), so a timer fires on
  * time even when its process is parked in a call with no timeout. A SIGEV_NONE timer is
- * never put on the list: its remaining time is worked out when someone asks.
+ * never put on the heap: its remaining time is worked out when someone asks.
  *
  * Setting the clock (clock_settime, settimeofday, adjtimex with modes) answers EPERM, as
  * Linux does for a process without CAP_SYS_TIME: what setting the clock should mean in a
@@ -16,7 +16,6 @@
 #include "kernel.h"
 #include "net.h" /* struct ktimer, timer_set, timer_cancel */
 
-#define SIGBIT(s) (1ull << ((s) - 1))
 #define MAX_TIMERS 256 /* per process; Linux bounds them by RLIMIT_SIGPENDING */
 
 /* ---- reading the clocks ---- */
@@ -161,51 +160,104 @@ static long sys_clock_adjtime(int clk, u32 utx) {
 
 /* ---- sleeping ---- */
 
-/* One sleep per process, kept here and not in cur->sleep_until: that field is shared by every
- * timed call, so a sleep inside a signal handler would take over the deadline of the call the
- * handler interrupted (found by the IPC session: a 10 ms nanosleep in a handler slept 268 ms).
- * A sleep is known by the address of its request, so the retry after a wake-up continues
- * it and a sleep made by a handler starts its own. */
+/* A process's sleeps in progress, innermost last: a sleep made inside a signal handler
+ * gets its own record and leaves the one below it alone. A sleep is known by the address
+ * of its request, so the retry after a wake-up continues it.
+ *
+ * When a signal handler is about to run while a sleep is in progress, the sleep is cut
+ * (time_sleep_interrupted): the time it had left goes to rem at once, as Linux writes it
+ * before the handler runs, and the sleep fails with EINTR (time_sleep_eintr ends it). A
+ * sleep never restarts after a handler, as on Linux.
+ *
+ * SLEEP_RETRY_CUT: main's signal layer makes the interrupted call again after the handlers
+ * and fails it with EINTR from a flag that a nested delivery can take (docs/syscalls/time.md
+ * section 7). So a cut sleep keeps its record, and its retry fails with EINTR here even if
+ * the flag went elsewhere. The signals branch (#81) fails the call in the libc instead
+ * (SIGTAKE_EINTR), with no retry: set this to 0 at that merge, so that a handler sleeping
+ * on the same request as the sleep it cut starts a sleep of its own. */
+#define SLEEP_RETRY_CUT 1
+#define SLEEP_DEPTH 4
+enum { SL_LIVE = 1, SL_CUT = 2 };
 struct tsleep {
-  u32 key;        /* the request's address | 1; 0 = no sleep in progress */
+  u32 key;        /* the request's address | 1 */
+  u8 state;       /* SL_LIVE or SL_CUT */
+  u8 real_abs;    /* an absolute CLOCK_REALTIME deadline: until is in host_epoch milliseconds */
   int cpu_pid;    /* a sleep on a CPU clock: the process it counts; 0 = a wall clock */
-  double until;   /* host_now milliseconds, or CPU milliseconds of cpu_pid */
+  u32 cpu_gen;    /* pgen[cpu_pid] when the sleep began */
+  double until;   /* host_now milliseconds; host_epoch (real_abs); or CPU milliseconds of cpu_pid */
   u32 rem;        /* where a relative sleep reports the time it had left; 0 = nowhere */
-  double left;    /* the time left when a signal interrupted it, before the handlers; -1 = not yet */
 };
-static struct tsleep sl[NPROC];
+static struct tsleep sl[NPROC][SLEEP_DEPTH];
+static u8 sl_n[NPROC];
+/* Bumped when a process ends: a CPU clock, sleep or timer that names the old process stops
+ * there, and does not count the CPU time of a new process given the same pid. */
+static u32 pgen[NPROC];
 static double cpu_now(int pid);
-static double sleep_left(struct tsleep *z) { return (z->cpu_pid ? z->until - cpu_now(z->cpu_pid) : z->until - host_now()); }
+/* The longest a realtime-absolute deadline is waited for in one go. Date.now follows the
+ * computer's clock (a time service step, a suspend), so the deadline is looked at again at
+ * least this often; it is never computed once and turned into a monotonic one. */
+#define REAL_RECHECK_MS 1000.0
+
+static struct tsleep *sleep_top(int pid) { return sl_n[pid] ? &sl[pid][sl_n[pid] - 1] : NULL; }
+/* Time left in ms; <= 0 when over (also when the measured process ended). */
+static double sleep_left(struct tsleep *z) {
+  if (z->cpu_pid) return pgen[z->cpu_pid] != z->cpu_gen ? 0 : z->until - cpu_now(z->cpu_pid);
+  return z->until - (z->real_abs ? host_epoch() : host_now());
+}
+static void sleep_report(struct tsleep *z) {
+  if (!z->rem) return;
+  struct timespec ts;
+  ms_to_ts(sleep_left(z), &ts);
+  copy_to_user(z->rem, &ts, sizeof ts); /* a bad pointer here is the program's loss, as on Linux */
+}
 
 /* A signal handler ends a sleep with EINTR even with SA_RESTART (block_nr), as on Linux. On a
  * CPU clock: another process's CPU time cannot grow faster than the wall clock, so waiting
  * the CPU time still missing, then looking again, wakes on time; our own process uses no CPU
- * while it sleeps, so with one thread its sleep lasts until a signal, as on Linux. */
+ * while it sleeps, so with one thread its sleep lasts until a signal, as on Linux.
+ * One clock read per entry: the first entry computes the deadline from it, a retry the time
+ * left. A negative timeout makes the host wait for ever, so it is never handed one. */
 static long do_sleep(int clk, int flags, u32 ureq, u32 urem) {
-  struct tsleep *z = &sl[cur->pid];
-  if (z->key != (ureq | 1)) {
+  int pid = cur->pid;
+  struct tsleep *z = sleep_top(pid);
+  double remain;
+  if (z && z->key == (ureq | 1) && (z->state == SL_LIVE || SLEEP_RETRY_CUT)) {
+    if (z->state == SL_CUT) { sl_n[pid]--; return -EINTR; } /* the retry of a sleep a handler cut */
+    remain = sleep_left(z);
+    if (remain <= 0) { sl_n[pid]--; return 0; }
+  } else {
     struct proc *m = NULL;
     if (clock_kind(clk) == K_CPU) { m = clk < 0 ? cpu_clock_proc(clk) : cur; if (!m || m->state == P_FREE) return -EINVAL; }
     struct timespec ts;
     if (copy_from_user(&ts, ureq, sizeof ts)) return -EFAULT;
     if (!ts_valid(&ts)) return -EINVAL;
     double ms = ts_to_ms(&ts), now;
+    int abs = flags & TIMER_ABSTIME, real_abs = abs && clock_kind(clk) == K_REAL;
     if (m) now = cpu_now(m->pid);
-    else clock_ms(clk, &now); /* an absolute realtime deadline becomes a monotonic one now: the
-                                * realtime clock cannot be set here, so it cannot move under the sleeper */
-    double left = flags & TIMER_ABSTIME ? ms - now : ms;
-    if (left <= 0) { z->key = 0; return 0; }
+    else if (real_abs) now = host_epoch();
+    else now = host_now(); /* a relative sleep on any wall clock, or an absolute monotonic one */
+    remain = abs ? ms - now : ms;
+    if (remain <= 0) return 0;
+    if (sl_n[pid] == SLEEP_DEPTH) { /* nested deeper than this: the outermost is forgotten */
+      memmove(&sl[pid][0], &sl[pid][1], (SLEEP_DEPTH - 1) * sizeof sl[pid][0]);
+      sl_n[pid]--;
+    }
+    z = &sl[pid][sl_n[pid]++];
     z->key = ureq | 1;
+    z->state = SL_LIVE;
+    z->real_abs = (u8)real_abs;
     z->cpu_pid = m ? m->pid : 0;
-    z->until = (m ? now : host_now()) + left;
-    z->rem = flags & TIMER_ABSTIME ? 0 : urem;
-    z->left = -1;
+    z->cpu_gen = m ? pgen[m->pid] : 0;
+    z->until = abs ? ms : now + ms;
+    z->rem = abs ? 0 : urem;
   }
-  /* The time left is read once: a second read can fall past the deadline and come out
-   * negative, and a negative timeout makes the host wait for ever (a kfuzz stall, 2026-12-03). */
-  double remain = z->cpu_pid && procs[z->cpu_pid].state == P_FREE ? 0 : sleep_left(z);
-  if (remain <= 0) { z->key = 0; return 0; }
-  return block_nr(z->cpu_pid == cur->pid ? -1 : remain);
+  double wait = z->cpu_pid == pid ? -1 : z->real_abs && remain > REAL_RECHECK_MS ? REAL_RECHECK_MS : remain;
+  long r = block_nr(wait);
+  if (r == -ERESTARTSYS && cur->block_ms == -2 && cur->state == P_RUN && z->state == SL_LIVE) { /* a handler is to run now */
+    sleep_report(z);
+    z->state = SL_CUT;
+  }
+  return r;
 }
 static long sys_clock_nanosleep(int clk, int flags, u32 ureq, u32 urem) {
   switch (clock_kind(clk)) {
@@ -218,45 +270,74 @@ static long sys_clock_nanosleep(int clk, int flags, u32 ureq, u32 urem) {
   if (clk == CLOCK_REALTIME_ALARM || clk == CLOCK_BOOTTIME_ALARM) { if (fscred[cur->pid].euid != 0 && vfs_enforce >= 2) return -EPERM; }
   return do_sleep(clk, flags, ureq, urem);
 }
-/* From the signal code, when a signal interrupts a call, before the handlers run: a sleep
- * notes the time it has left, as Linux reports it from the moment of the interruption. */
-void time_sleep_interrupted(struct proc *p) {
-  struct tsleep *z = &sl[p->pid];
-  if (z->key && z->rem && z->left < 0) z->left = sleep_left(z);
+/* Hook (sig_hook_interrupted): a signal handler is about to run while p is in a call. A sleep
+ * in progress reports the time it has left now, before the handler, as Linux does. */
+static void time_sleep_interrupted(struct proc *p) {
+  struct tsleep *z = sleep_top(p->pid);
+  if (p != cur || !z || z->state != SL_LIVE) return; /* rem is in the caller's memory */
+  sleep_report(z);
+  z->state = SL_CUT;
 }
-/* From the signal code, when the interrupted call is about to fail with EINTR: a sleep ends
- * and reports what was left. */
-void time_sleep_eintr(struct proc *p) {
-  struct tsleep *z = &sl[p->pid];
-  if (!z->key) return;
-  z->key = 0;
-  if (!z->rem) return;
-  struct timespec ts;
-  ms_to_ts(z->left >= 0 ? z->left : sleep_left(z), &ts);
-  copy_to_user(z->rem, &ts, sizeof ts); /* a bad pointer here is the program's loss, as on Linux */
+/* Hook (sig_hook_eintr[0]): the interrupted call fails with EINTR. The sleep it was ends. */
+static void time_sleep_eintr(struct proc *p) {
+  if (sl_n[p->pid]) sl_n[p->pid]--;
 }
 
-/* ---- POSIX timers ---- */
-
+/* ---- POSIX timers ----
+ * A timer on a wall clock sits on the kernel's timer heap (kernel/timer.c). When it expires,
+ * it sends its signal with sig_send_timer. If the signal is now pending (blocked, or waiting
+ * for the process's next system call), the timer is parked: it is not armed again until the
+ * signal is taken or dropped (sig_on_dequeue: ptimer_taken). Then it counts the expiries it
+ * missed as the overrun of that signal, from its schedule, and arms for the next one, as Linux
+ * does. A timer nobody takes signals from therefore costs nothing. A signal that did not
+ * become pending (ignored, acted on at once, or merged into one of the same number already
+ * pending) brings no report, so the timer looks again later, each time twice as long, from
+ * 1 ms to 64 ms; its schedule does not move.
+ * Each arming has a tag (seq), unique on the machine, that travels with the signal (ktag),
+ * so a signal from before a timer_settime or a timer_delete, or from another timer that got
+ * the same id, is recognised as stale. Timers are found by tag in the owner's list; no table
+ * is ever indexed by a value a process supplied.
+ * One user (real uid) may have TIMERS_PER_UID timers in all its processes, as Linux bounds
+ * them with RLIMIT_SIGPENDING. */
+#define TIMERS_PER_UID 1024
+#define BACKOFF_MAX 64.0
 struct ptimer {
-  struct ktimer kt;    /* on the kernel's timer list while armed (not for SIGEV_NONE) */
-  struct ptimer *next; /* the process's timers */
+  struct ktimer kt;    /* on the timer heap while armed (wall clocks; never for SIGEV_NONE) */
+  struct ptimer *next; /* the owner's timers */
+  struct ptimer *cpu_next; /* CPU-time timers: on cpu_list[cpu_pid] while armed and not parked */
   int id, pid, clock, notify, signo;
-  u32 value;           /* sigev_value, for when signals carry one */
-  double due;          /* host_now milliseconds of the next expiry; 0 = disarmed */
+  u32 value;           /* sigev_value */
+  u32 seq;             /* the tag of the current arming (never 0) */
+  u8 uq;               /* the slot of tuid[] it is counted in */
+  u8 real_abs;         /* an absolute CLOCK_REALTIME expiry: due follows changes of Date.now */
+  u8 queued;           /* parked: its signal is pending and ptimer_taken will be told */
+  u8 cpu_linked;
+  double due;          /* host_now milliseconds (CPU milliseconds of cpu_pid for a CPU timer) of the next expiry; 0 = disarmed */
   double interval;     /* milliseconds; 0 = one shot */
-  int overrun;         /* expirations while its signal was still pending */
-  int overrun_last;    /* overrun of the signal last delivered (timer_getoverrun) */
-  int queued;          /* its signal was sent and may still be pending */
-  int dropped;         /* its last signal was dropped (ignored, or a stop) */
-  double backoff;      /* ms: the next check is at least this far away while busy */
+  double real_off;     /* real_abs: host_epoch - host_now when due was last lined up with Date.now */
+  int overrun;         /* expiries since its signal was sent, not counting that one */
+  int overrun_last;    /* overrun of the signal last taken (timer_getoverrun) */
+  double backoff;      /* ms: while signals bring no report, the next look is at least this far away */
   int cpu_pid;         /* a CPU-time timer: the process whose CPU time it counts; 0 = not one */
+  u32 cpu_gen;         /* pgen[cpu_pid] when created */
 };
 static struct ptimer *ptimers[NPROC];
+static struct { u32 key, n; } tuid[NPROC]; /* timers per uid: key uid + 1 (0 free) */
+static u32 tseq;
 
 static struct ptimer *ptimer_find(int id) {
   for (struct ptimer *t = ptimers[cur->pid]; t; t = t->next) if (t->id == id) return t;
   return NULL;
+}
+static u32 next_seq(void) { if (++tseq == 0) tseq = 1; return tseq; }
+static int tuid_slot(u32 uid) {
+  int free_slot = -1;
+  for (int i = 0; i < NPROC; i++) {
+    if (tuid[i].key == uid + 1) return i;
+    if (!tuid[i].n && free_slot < 0) free_slot = i;
+  }
+  if (free_slot >= 0) tuid[free_slot].key = uid + 1;
+  return free_slot;
 }
 /* Move a periodic timer's deadline past now; returns the expiries skipped. */
 static s64 ptimer_forward(struct ptimer *t, double now) {
@@ -271,118 +352,160 @@ static void ptimer_add_overrun(struct ptimer *t, s64 n) {
   s64 v = (s64)t->overrun + n;
   t->overrun = v > 0x7fffffff ? 0x7fffffff : (int)v; /* DELAYTIMER_MAX */
 }
-/* The signal sent last has been delivered (or dropped): its overrun count is final. Linux
- * counts the expiries up to the moment of delivery; the kernel learns of the delivery late
- * (here), so it counts up to now, which is the delivery when the handler asks. */
-static void ptimer_sync(struct ptimer *t) {
-  if (t->queued && !(procs[t->pid].sig_pending & SIGBIT(t->signo))) {
-    double now = host_now();
-    if (t->interval > 0 && t->due && t->due <= now) ptimer_add_overrun(t, ptimer_forward(t, now) + 1);
-    t->overrun_last = t->overrun; t->overrun = 0; t->queued = 0;
-  }
+/* A realtime-absolute timer: move due by what Date.now moved against performance.now since
+ * it was last lined up. Changes under 2 ms are the two clocks' rounding and are left. */
+static void real_sync(struct ptimer *t, double now) {
+  if (!t->real_abs) return;
+  double off = host_epoch() - now, d = off - t->real_off;
+  if (d > 2 || d < -2) { t->due -= d; t->real_off = off; if (t->due <= 0) t->due = 1e-9; }
 }
-/* One expiry, and the ones missed since (missed). Signals carry no queue yet, so while the
- * timer's signal is pending another expiry only counts as an overrun, as Linux does with
- * its one queued signal per timer. Must be the last thing done with t: the signal can kill
- * the process, and its exit frees its timers. */
-static void ptimer_deliver(struct ptimer *t, s64 missed) {
-  ptimer_sync(t);
-  if (t->queued) { ptimer_add_overrun(t, missed + 1); return; }
-  ptimer_add_overrun(t, missed);
-  t->queued = 1;
-  int pid = t->pid;
-  sig_send(&procs[pid], t->signo, SI_TIMER, 0, 0);
-  if (procs[pid].state != P_RUN) return; /* the signal killed it: t is gone */
-  t->dropped = !(procs[pid].sig_pending & SIGBIT(t->signo));
-  if (t->dropped) t->queued = 0;
-}
-/* Linux does not re-arm a periodic timer while its signal is still queued, so a timer
- * nobody takes signals from costs nothing. Without a hook at delivery, the kernel looks
- * again later instead: while the last signal is still pending (or was dropped), each check
- * waits twice as long as the one before, from 1 ms to 64 ms. The schedule (t->due) does
- * not move, so the overrun count stays exact. */
-#define BACKOFF_MAX 64.0
-static void ptimer_fire(void *arg) {
-  struct ptimer *t = arg;
-  double now = host_now();
-  if (t->due > now) { timer_set(&t->kt, t->due - now, ptimer_fire, t); return; } /* moved on by ptimer_sync */
-  s64 missed = ptimer_forward(t, now);
-  ptimer_sync(t);
-  int busy = t->queued || t->dropped;
-  t->backoff = !busy ? 0 : t->backoff ? (t->backoff * 2 < BACKOFF_MAX ? t->backoff * 2 : BACKOFF_MAX) : 1;
-  if (t->due) {
-    double at = t->due;
-    if (t->backoff && at < now + t->backoff) at = now + t->backoff;
-    timer_set(&t->kt, at - now, ptimer_fire, t);
-  }
-  ptimer_deliver(t, missed);
+static void ptimer_fire(void *arg);
+static void ptimer_arm(struct ptimer *t, double now, double at_least) {
+  real_sync(t, now);
+  double ms = t->due - now;
+  if (ms < at_least) ms = at_least;
+  if (t->real_abs && ms > REAL_RECHECK_MS) ms = REAL_RECHECK_MS;
+  timer_set(&t->kt, ms, ptimer_fire, t);
 }
 
 /* ---- CPU-time timers: POSIX timers on a CPU clock, ITIMER_VIRTUAL and ITIMER_PROF ----
- * Their deadlines are in CPU milliseconds of the process they measure. The host reports a
- * process's CPU time each time it parks (proc_account): at every blocking call and at the
- * end of every time slice, so they fire within a slice (8 ms) of their deadline. A process
- * that computes without system calls is never parked and never sees them, as with every
- * other signal. Delivery happens from a kernel timer on the next turn, not inside
- * proc_account: the host is in the middle of parking that process there. */
+ * Their deadlines are in CPU milliseconds of the process they measure. They are checked when
+ * the host reports that process's CPU time (proc_account: at every blocking call and the
+ * end of every time slice), and at the time-slice check of its system calls (every 256th
+ * call, time_slice_check), so a process that computes and makes calls gets them on time. A
+ * stretch with no system call at all cannot be interrupted (nothing can stop running
+ * WebAssembly): its expiries come at the first check after it, the missed ones counted as
+ * overruns (POSIX timers) or merged into one signal (interval timers), as Linux merges
+ * signals that are already pending.
+ * Each measured pid has its own list of armed CPU timers and a count (time_cpu_armed), so a
+ * park or a slice check of a process that nothing measures costs one load. */
 struct itimer_cpu { double due[2], ival[2]; }; /* [0] ITIMER_VIRTUAL, [1] ITIMER_PROF */
 static struct itimer_cpu itimers[NPROC];
-static int cpu_armed;          /* armed CPU-time timers anywhere: 0 keeps proc_account cheap */
+static struct ptimer *cpu_list[NPROC];
+u16 time_cpu_armed[NPROC];
+static u64 cpu_due_mask;       /* pids whose CPU timers are due, for cpu_kick */
 static struct ktimer cpu_kick; /* runs cpu_deliver on the next turn */
 #define SIGVTALRM 26
 #define SIGPROF 27
 
-static void cpu_recount(void) {
-  int n = 0;
-  for (int i = 0; i < NPROC; i++) {
-    for (struct ptimer *t = ptimers[i]; t; t = t->next) n += t->cpu_pid && t->due && t->notify != SIGEV_NONE;
-    n += (itimers[i].due[0] != 0) + (itimers[i].due[1] != 0);
-  }
-  cpu_armed = n;
-}
 static double cpu_now(int pid) { return procs[pid].state == P_FREE ? 0 : cpu_ms_of(&procs[pid]); }
-/* Deliver every CPU-time timer that is due. A delivery can kill a process and free its
- * timers, so the scan starts again after each one; each fired timer moves past now or is
- * disarmed, so this ends. */
+static void cpu_link(struct ptimer *t) {
+  if (t->cpu_linked || !t->cpu_pid) return;
+  t->cpu_next = cpu_list[t->cpu_pid]; cpu_list[t->cpu_pid] = t;
+  t->cpu_linked = 1; time_cpu_armed[t->cpu_pid]++;
+}
+static void cpu_unlink(struct ptimer *t) {
+  if (!t->cpu_linked) return;
+  for (struct ptimer **pp = &cpu_list[t->cpu_pid]; *pp; pp = &(*pp)->cpu_next)
+    if (*pp == t) { *pp = t->cpu_next; break; }
+  t->cpu_linked = 0; time_cpu_armed[t->cpu_pid]--;
+}
+static void itimer_count(int pid, int w, double newdue) {
+  struct itimer_cpu *it = &itimers[pid];
+  if (!it->due[w] && newdue) time_cpu_armed[pid]++;
+  if (it->due[w] && !newdue) time_cpu_armed[pid]--;
+  it->due[w] = newdue;
+}
+static int cpu_due_any(int pid, double now) {
+  struct itimer_cpu *it = &itimers[pid];
+  if ((it->due[0] && now >= it->due[0]) || (it->due[1] && now >= it->due[1])) return 1;
+  for (struct ptimer *t = cpu_list[pid]; t; t = t->cpu_next) if (now >= t->due) return 1;
+  return 0;
+}
+static void ptimer_deliver(struct ptimer *t, s64 missed);
+/* Deliver every CPU timer of pid that is due. A delivery can kill a process and free its
+ * timers, so the scan starts again after each one; each fired timer moves past now, is
+ * disarmed or is parked, so this ends. */
+static void cpu_deliver_pid(int pid) {
+  for (int n = 0; n < 4096 && time_cpu_armed[pid] && procs[pid].state == P_RUN; n++) {
+    double now = cpu_now(pid);
+    struct itimer_cpu *it = &itimers[pid];
+    int w = it->due[0] && now >= it->due[0] ? 0 : it->due[1] && now >= it->due[1] ? 1 : -1;
+    if (w >= 0) {
+      if (it->ival[w] > 0) { s64 k = (s64)((now - it->due[w]) / it->ival[w]); it->due[w] += (double)(k + 1) * it->ival[w]; }
+      else itimer_count(pid, w, 0);
+      sig_send(&procs[pid], w ? SIGPROF : SIGVTALRM, 0x80, 0, 0);
+      continue;
+    }
+    struct ptimer *t = cpu_list[pid];
+    while (t && now < t->due) t = t->cpu_next;
+    if (!t) return;
+    s64 missed = ptimer_forward(t, now);
+    if (!t->due) cpu_unlink(t); /* one shot: done */
+    ptimer_deliver(t, missed);
+  }
+}
 static void cpu_deliver(void *arg) {
   (void)arg;
-  for (int again = 1; again;) {
-    again = 0;
-    for (int i = 1; i < NPROC && !again; i++) {
-      for (int w = 0; w < 2; w++) {
-        struct itimer_cpu *it = &itimers[i];
-        if (!it->due[w] || procs[i].state != P_RUN) continue;
-        double now = cpu_now(i);
-        if (now < it->due[w]) continue;
-        if (it->ival[w] > 0) { s64 n = (s64)((now - it->due[w]) / it->ival[w]); it->due[w] += (double)(n + 1) * it->ival[w]; }
-        else it->due[w] = 0;
-        sig_send(&procs[i], w ? SIGPROF : SIGVTALRM, 0x80, 0, 0);
-        again = 1;
-        break;
-      }
-      for (struct ptimer *t = ptimers[i]; t && !again; t = t->next) {
-        if (!t->cpu_pid || !t->due || t->notify == SIGEV_NONE) continue;
-        if (procs[t->cpu_pid].state != P_RUN) { t->due = 0; continue; } /* the clock's process is gone */
-        double now = cpu_now(t->cpu_pid);
-        if (now < t->due) continue;
-        s64 missed = ptimer_forward(t, now);
-        ptimer_deliver(t, missed);
-        again = 1;
-      }
-    }
+  while (cpu_due_mask) {
+    int pid = __builtin_ctzll(cpu_due_mask);
+    cpu_due_mask &= cpu_due_mask - 1;
+    cpu_deliver_pid(pid);
   }
-  cpu_recount();
 }
-/* From proc_account: pid's CPU time grew. */
+/* From proc_account: pid's CPU time grew. Delivery happens from a kernel timer on the next
+ * turn: the host is in the middle of parking that process here. */
 void time_cpu_account(int pid) {
-  if (!cpu_armed || cpu_kick.armed) return;
-  double now = cpu_now(pid);
-  int due = (itimers[pid].due[0] && now >= itimers[pid].due[0]) || (itimers[pid].due[1] && now >= itimers[pid].due[1]);
-  for (int i = 1; i < NPROC && !due; i++)
-    for (struct ptimer *t = ptimers[i]; t && !due; t = t->next)
-      if (t->cpu_pid == pid && t->due && t->notify != SIGEV_NONE && now >= t->due) due = 1;
-  if (due) timer_set(&cpu_kick, 0, cpu_deliver, NULL);
+  if (!time_cpu_armed[pid] || !cpu_due_any(pid, cpu_now(pid))) return;
+  cpu_due_mask |= 1ull << pid;
+  if (!cpu_kick.armed) timer_set(&cpu_kick, 0, cpu_deliver, NULL);
 }
+/* From the time-slice check of a system call (kernel/syscall.c), when time_cpu_armed[cur]:
+ * the clock was just read there. Inside a system call, so the signals go out at once. */
+void time_slice_check(double now) {
+  struct proc *p = cur;
+  double c = p->cpu_ms + (p->resumed_at > 0 ? now - p->resumed_at : 0);
+  if (cpu_due_any(p->pid, c)) cpu_deliver_pid(p->pid);
+}
+
+/* One expiry, and the ones missed since (missed): the signal goes out, and the timer parks if
+ * it became pending. The signal can kill the owner, and its exit frees its timers: the
+ * caller looks at the owner's state before it touches t again. */
+static void ptimer_send(struct ptimer *t, s64 missed) {
+  ptimer_add_overrun(t, missed);
+  int pid = t->pid;
+  struct ksig k = {SI_TIMER, {(u32)t->id, (u32)t->overrun, t->value}, t->seq};
+  int queued = sig_send_timer(&procs[pid], t->signo, &k);
+  if (procs[pid].state != P_RUN) return; /* the signal killed it: t is gone */
+  if (queued) { t->queued = 1; t->backoff = 0; return; }
+  /* not pending (ignored, acted on, or merged): no report will come */
+  t->overrun_last = t->overrun; t->overrun = 0;
+  t->backoff = t->backoff ? (t->backoff * 2 < BACKOFF_MAX ? t->backoff * 2 : BACKOFF_MAX) : 1;
+}
+static void ptimer_deliver(struct ptimer *t, s64 missed) {
+  int owner = t->pid;
+  ptimer_send(t, missed);
+  if (procs[owner].state != P_RUN) return; /* the owner died: t was freed (time_proc_end) */
+  if (t->queued) { cpu_unlink(t); return; } /* parked until ptimer_taken */
+  if (t->cpu_pid) return; /* a CPU timer stays on its list; its next look is at the next check */
+  if (t->due) ptimer_arm(t, host_now(), t->backoff);
+}
+static void ptimer_fire(void *arg) {
+  struct ptimer *t = arg;
+  double now = host_now();
+  real_sync(t, now);
+  if (t->due > now) { ptimer_arm(t, now, 0); return; } /* early: a capped wait, or the clock moved */
+  s64 missed = ptimer_forward(t, now);
+  ptimer_deliver(t, missed);
+}
+/* Hook (sig_on_dequeue): a timer's signal was taken (a handler is about to run) or dropped.
+ * The timer counts the expiries it missed while parked, as that signal's overrun, and arms
+ * for the next one. */
+static void ptimer_taken(struct proc *p, int sig, struct ksig *info) {
+  (void)sig;
+  struct ptimer *t = ptimers[p->pid];
+  while (t && t->seq != info->ktag) t = t->next;
+  if (!t || !t->queued) return; /* stale: re-armed or deleted since */
+  t->queued = 0;
+  double now = t->cpu_pid ? cpu_now(t->cpu_pid) : host_now();
+  if (t->interval > 0 && t->due && t->due <= now) ptimer_add_overrun(t, ptimer_forward(t, now) + 1);
+  info->w[1] = (u32)t->overrun;
+  t->overrun_last = t->overrun; t->overrun = 0;
+  if (!t->due) return;
+  if (t->cpu_pid && pgen[t->cpu_pid] != t->cpu_gen) { t->due = 0; return; } /* its clock's process ended while it was parked */
+  if (t->cpu_pid) cpu_link(t); else ptimer_arm(t, now, 0);
+}
+
 /* setitimer and getitimer for ITIMER_VIRTUAL (1) and ITIMER_PROF (2), from the signal
  * code. Both count the whole time the process runs: the kernel cannot tell time spent in
  * the program from time spent in its system calls (ITIMER_VIRTUAL should count only the
@@ -410,11 +533,17 @@ long time_setitimer_cpu(int which, u32 unew, u32 uold) {
   if (uold) { long e = time_getitimer_cpu(which, uold); if (e) return e; }
   double val = (double)v.value_sec * 1000.0 + v.value_usec / 1000.0;
   it->ival[w] = val > 0 ? (double)v.interval_sec * 1000.0 + v.interval_usec / 1000.0 : 0;
-  it->due[w] = val > 0 ? cpu_now(cur->pid) + val : 0;
-  cpu_recount();
+  itimer_count(cur->pid, w, val > 0 ? cpu_now(cur->pid) + val : 0);
   return 0;
 }
 
+static void ptimer_free(struct ptimer *t) {
+  timer_cancel(&t->kt);
+  cpu_unlink(t);
+  if (tuid[t->uq].n) tuid[t->uq].n--;
+  timer_unreserve(1);
+  kfree(t);
+}
 static long sys_timer_create(int clk, u32 usev, u32 uid) {
   int cpu_pid = 0;
   switch (clock_kind(clk)) {
@@ -451,23 +580,30 @@ static long sys_timer_create(int clk, u32 usev, u32 uid) {
     default: return -EINVAL;
     }
   } else { memset(&ev, 0, sizeof ev); ev.notify = SIGEV_SIGNAL; ev.signo = SIGALRM; ev.value = (u32)id; }
+  int uq = tuid_slot(fscred[cur->pid].uid);
+  if (uq < 0 || tuid[uq].n >= TIMERS_PER_UID) return -EAGAIN; /* the user's share, as RLIMIT_SIGPENDING */
   if (copy_to_user(uid, &id, sizeof id)) return -EFAULT;
   struct ptimer *t = kzalloc(sizeof *t);
   if (!t) return -EAGAIN;
-  t->id = id; t->pid = cur->pid; t->clock = clk; t->notify = ev.notify; t->signo = ev.signo; t->value = ev.value; t->cpu_pid = cpu_pid;
+  if (timer_reserve(1)) { kfree(t); return -EAGAIN; }
+  tuid[uq].n++;
+  t->id = id; t->pid = cur->pid; t->clock = clk; t->notify = ev.notify; t->signo = ev.signo; t->value = ev.value;
+  t->cpu_pid = cpu_pid; t->cpu_gen = cpu_pid ? pgen[cpu_pid] : 0; t->uq = (u8)uq; t->seq = next_seq();
   t->next = ptimers[cur->pid];
   ptimers[cur->pid] = t;
   return 0;
 }
+static int ptimer_clock_gone(struct ptimer *t) { return t->cpu_pid && pgen[t->cpu_pid] != t->cpu_gen; }
 /* Remaining time and interval of t, as of now. */
 static void ptimer_get(struct ptimer *t, struct k_itimerspec *v) {
+  if (ptimer_clock_gone(t)) t->due = 0;
   double now = t->cpu_pid ? cpu_now(t->cpu_pid) : host_now(), left = 0;
-  if (t->cpu_pid && procs[t->cpu_pid].state != P_RUN) t->due = 0;
+  real_sync(t, now);
   if (t->due) {
     if (t->notify == SIGEV_NONE && t->due <= now) { /* nothing fires it: catch up here */
       ptimer_forward(t, now);
     }
-    if (t->due && t->due <= now && t->interval > 0) /* a delayed check: the next expiry on the schedule */
+    if (t->due && t->due <= now && t->interval > 0) /* parked, or a delayed look: the next expiry on the schedule */
       left = t->due + (double)((s64)((now - t->due) / t->interval) + 1) * t->interval - now;
     else if (t->due) { left = t->due - now; if (left <= 0) left = 1e-6; } /* expired, not yet handled: 1 ns, as Linux */
   }
@@ -490,26 +626,34 @@ static long sys_timer_settime(int id, int flags, u32 unew, u32 uold) {
   if (!ts_valid(&v.value) || !ts_valid(&v.interval)) return -EINVAL;
   if (uold) { ptimer_get(t, &old); if (copy_to_user(uold, &old, sizeof old)) return -EFAULT; }
   timer_cancel(&t->kt);
-  t->overrun = t->overrun_last = 0; t->queued = 0; t->dropped = 0; t->backoff = 0;
+  cpu_unlink(t);
+  t->overrun = t->overrun_last = 0; t->queued = 0; t->backoff = 0; t->real_abs = 0;
+  t->seq = next_seq(); /* a signal of the old arming still pending is stale now */
+  if (v.value.tv_sec == 0 && v.value.tv_nsec == 0) { t->due = 0; t->interval = 0; return 0; } /* disarm */
+  if (ptimer_clock_gone(t)) { t->due = 0; t->interval = 0; return -ESRCH; } /* its clock's process ended, as Linux */
   double value = ts_to_ms(&v.value), now = t->cpu_pid ? cpu_now(t->cpu_pid) : host_now();
-  if (v.value.tv_sec == 0 && v.value.tv_nsec == 0) { t->due = 0; t->interval = 0; if (t->cpu_pid) cpu_recount(); return 0; } /* disarm */
   t->interval = ts_to_ms(&v.interval);
-  if (flags & TIMER_ABSTIME) { double c = now; if (!t->cpu_pid) clock_ms(t->clock, &c); value -= c; } /* the timer's own clock */
+  if (flags & TIMER_ABSTIME) {
+    double c = now;
+    if (!t->cpu_pid) clock_ms(t->clock, &c); /* the timer's own clock */
+    value -= c;
+    if (!t->cpu_pid && clock_kind(t->clock) == K_REAL) { t->real_abs = 1; t->real_off = c - now; }
+  }
   t->due = now + (value > 0 || t->interval <= 0 ? (value > 0 ? value : 0) : value); /* a periodic deadline in the past: the expiries since count as overruns, as Linux */
+  if (t->due <= 0) t->due = 1e-9;
   if (t->notify == SIGEV_NONE) return 0;
   if (t->cpu_pid) { /* checked when the host reports CPU time; already due: at once */
-    cpu_recount();
-    if (value <= 0) { cpu_deliver(NULL); return cur->state == P_RUN ? 0 : -ERESTARTSYS; }
+    cpu_link(t);
+    if (value <= 0) { cpu_deliver_pid(t->cpu_pid); return cur->state == P_RUN ? 0 : -ERESTARTSYS; }
     return 0;
   }
-  if (value > 0) { timer_set(&t->kt, value, ptimer_fire, t); return 0; }
+  if (value > 0) { ptimer_arm(t, now, 0); return 0; }
   ptimer_fire(t); /* already due: the signal is sent before the call returns, as on Linux */
   return cur->state == P_RUN ? 0 : -ERESTARTSYS;
 }
 static long sys_timer_getoverrun(int id) {
   struct ptimer *t = ptimer_find(id);
   if (!t) return -EINVAL;
-  ptimer_sync(t);
   return t->overrun_last;
 }
 static long sys_timer_delete(int id) {
@@ -517,28 +661,37 @@ static long sys_timer_delete(int id) {
     struct ptimer *t = *pp;
     if (t->id != id) continue;
     *pp = t->next;
-    timer_cancel(&t->kt);
-    int was_cpu = t->cpu_pid;
-    kfree(t);
-    if (was_cpu) cpu_recount();
+    ptimer_free(t);
     return 0;
   }
   return -EINVAL;
 }
 
-/* execve: the POSIX timers go (POSIX), and so does a sleep's report address. Interval
- * timers (setitimer) survive execve. */
+/* execve: the POSIX timers go (POSIX), and so do the sleeps in progress. Interval timers
+ * (setitimer) survive execve. */
 void time_proc_exec(struct proc *p) {
   struct ptimer *t = ptimers[p->pid];
   ptimers[p->pid] = NULL;
-  while (t) { struct ptimer *n = t->next; timer_cancel(&t->kt); kfree(t); t = n; }
-  memset(&sl[p->pid], 0, sizeof sl[p->pid]); /* a sleep in progress */
-  cpu_recount();
+  while (t) { struct ptimer *n = t->next; ptimer_free(t); t = n; }
+  sl_n[p->pid] = 0;
 }
-/* exit: everything goes, the CPU interval timers too */
+/* exit: everything goes, the CPU interval timers too; CPU timers of other processes that
+ * measure this one stop (their clock is gone), so a new process with this pid is not
+ * counted against them. */
 void time_proc_end(struct proc *p) {
-  memset(&itimers[p->pid], 0, sizeof itimers[p->pid]);
+  int pid = p->pid;
   time_proc_exec(p);
+  itimer_count(pid, 0, 0); itimer_count(pid, 1, 0);
+  memset(&itimers[pid], 0, sizeof itimers[pid]);
+  while (cpu_list[pid]) { struct ptimer *t = cpu_list[pid]; t->due = 0; cpu_unlink(t); }
+  pgen[pid]++;
+  cpu_due_mask &= ~(1ull << pid);
+}
+
+void time_init(void) {
+  sig_hook_interrupted = time_sleep_interrupted;
+  sig_hook_eintr[0] = time_sleep_eintr;
+  sig_on_dequeue = ptimer_taken;
 }
 
 long time_syscall(long nr, long a, long b, long c, long d) {

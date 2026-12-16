@@ -17,13 +17,13 @@ decided.
 | `gettimeofday` (169) | done (the libc still uses `clock_gettime`) | `kernel/time.c` | timetest |
 | `settimeofday` (170) | refused with `EPERM`, after Linux's argument checks | `kernel/time.c` | timetest |
 | `adjtimex` (171), `clock_adjtime` (266) | reading works (`TIME_OK`, synchronised, `tai` 0); any change `EPERM`; struct is Linux's 208-byte `__kernel_timex` | `kernel/time.c` | timetest |
-| `timer_create` (107) | done: `SIGEV_SIGNAL`, `SIGEV_NONE`, `SIGEV_THREAD_ID` (our own thread), wall clocks and CPU clocks (ours or another process's); 256 per process | `kernel/time.c` | timetest "POSIX timers" |
+| `timer_create` (107) | done: `SIGEV_SIGNAL`, `SIGEV_NONE`, `SIGEV_THREAD_ID` (our own thread), wall clocks and CPU clocks (ours or another process's); 256 per process, 1,024 per user (real uid) in all its processes | `kernel/time.c` | timetest "POSIX timers" |
 | `timer_settime` (110), `timer_gettime` (108) | done: relative, absolute, periodic, disarm, old value; no new value: `EINVAL`, as Linux | `kernel/time.c` | timetest |
-| `timer_getoverrun` (109) | done; exact while the signal is blocked (see 2.3) | `kernel/time.c` | timetest |
+| `timer_getoverrun` (109) | done; counted up to the moment the signal is taken (see 2.3) | `kernel/time.c` | timetest |
 | `timer_delete` (111) | done; timers also go at exit and at `execve` | `kernel/time.c` | timetest (kernel heap checked) |
 | `setitimer`/`getitimer` `ITIMER_VIRTUAL`, `ITIMER_PROF` | done (were `EINVAL`); both count all the time the process runs | `kernel/time.c`, two lines in `kernel/signal.c` | timetest |
 | `SIGEV_THREAD` | `ENOTSUP` in the libc: needs a thread to run the function in | `libc/src/timer.c` | timetest |
-| libc: `tzset`, `tzname`, `timezone`, `daylight`; `localtime`, `mktime`, `ctime`, `strftime %z %Z %s` follow the zone | done: POSIX TZ strings, zone files (RFC 8536 version 1 to 4), `/etc/localtime` | `libc/src/tz.c`, `libc/src/time.c` | timetest "time zones"; 565,572 points against glibc (2.6) |
+| libc: `tzset`, `tzname`, `timezone`, `daylight`; `localtime`, `mktime`, `ctime`, `strftime %z %Z %s` follow the zone | done: POSIX TZ strings, zone files (RFC 8536 version 1 to 4), `/etc/localtime`, the zone table (`TZ=Europe/Lisbon` with no zone file: today's rule, 2.4) | `libc/src/tz.c`, `libc/src/time.c`, `rootfs/usr/share/zoneinfo/tzrules.tab` | timetest "time zones"; 565,572 points against glibc (2.6) |
 | libc: `strptime`, `ctime_r`, `timespec_get`, `timespec_getres`, `clock_getcpuclockid`, `adjtime`, `ntp_adjtime`, `sys/timex.h` | done | `libc/src/strptime.c`, `libc/src/timer.c` | timetest "strptime" |
 | libc: `clock()` | fixed: was the wall time since boot, is now processor time (C and POSIX) | `libc/src/unistd.c` | timetest |
 | libc: `sleep()` | fixed: returns the seconds left when cut short (was always 0) | `libc/src/unistd.c` | timetest |
@@ -56,41 +56,85 @@ included; the kernel cannot split user time from system time.
 
 ### 2.2 Sleeps
 
-The deadline is computed once and kept in a sleep record of the process in `time.c`, known by
-the address of the request, so the retry after every wake-up continues the same sleep (the
-rule in DEVELOPMENT.md that every blocking call is re-run) and a sleep made inside a signal
-handler starts its own. It does not use `cur->sleep_until`: that field is shared by every
-timed call, and a 10 ms `nanosleep` in a handler that interrupted a 300 ms `mq_timedreceive`
-slept 268 ms (found by the IPC session). timetest checks it with a 300 ms `ppoll`: 11.4 ms. An absolute `CLOCK_REALTIME` deadline is turned into a monotonic one at the start:
-the realtime clock cannot be set here, so it cannot move under the sleeper. The time left
-is noted when the signal interrupts the sleep, before any handler runs
-(`time_sleep_interrupted`, one line in `sig_kicked`), and written to `rem` when the call
-fails with `EINTR` (`time_sleep_eintr`, one line in `sig_kicked`). Not verified end to end
-with a long handler, because of the signal-layer bug in section 7.
+Each process keeps a small stack of sleep records in `time.c` (four deep), innermost last.
+A sleep is known by the address of its request, so the retry after every wake-up continues
+the same sleep (the rule in DEVELOPMENT.md that every blocking call is re-run), and a sleep
+made inside a signal handler pushes its own record and leaves the one it interrupted alone.
+It does not use `cur->sleep_until`: that field is shared by every timed call (a 10 ms
+`nanosleep` in a handler that interrupted a 300 ms `mq_timedreceive` once slept 268 ms;
+found by the IPC session). timetest checks it with a 300 ms `ppoll`.
+
+When a signal handler is about to run while a sleep is in progress, the sleep is cut: the
+time it had left is written to `rem` at once, before the handler runs, as Linux writes it,
+and the sleep ends with `EINTR` (a sleep never restarts after a handler, on Linux either).
+The hook is `sig_hook_interrupted`, a function pointer the signal code calls; `time_init`
+sets it at kernel start. Before, the time left was measured after the handlers (a 300 ms
+handler gave `rem` 163 ms instead of about 960), and a handler's own sleep took over the
+one record of the process (the outer sleep started over and returned 0 after a second).
+
+`SLEEP_RETRY_CUT` in `time.c`: main's signal layer makes an interrupted call again after
+the handlers and turns it into `EINTR` with a flag (`eintr_next`) that a delivery nested in
+the handler can take for its own call (section 7). So a cut sleep keeps its record, and its
+retry fails with `EINTR` in `time.c` even when the flag went elsewhere. The cost: a handler
+that sleeps on the very same `struct timespec` as the sleep it cut gets `EINTR` at once.
+The signals branch (#81) fails the call in the libc instead (`SIGTAKE_EINTR`), with no
+retry; at that merge the constant goes to 0 and the cost goes away.
+
+Deadlines: a relative sleep on any wall clock and an absolute `CLOCK_MONOTONIC` one are kept
+in `performance.now` time. An absolute `CLOCK_REALTIME` deadline stays in `Date.now` time and
+is looked at again at least once a second (`REAL_RECHECK_MS`), so it follows a step of the
+computer's clock or a suspend instead of being turned into a monotonic deadline once. One
+clock read per entry: the first entry computes the deadline from it, a retry the time left.
+CPU-clock sleeps keep the measured pid and its generation (`pgen`, bumped when a process
+ends), so a new process with the same pid is never counted.
 
 ### 2.3 POSIX timers
 
-A timer on a wall clock sits on the kernel's one timer list (`kernel/timer.c`, already used
-by the network), so it fires on time even when its process is parked in a call with no
-timeout. Signals carry no queue yet, so while a timer's signal is pending another expiry
-counts as an overrun, as Linux does with its one queued signal per timer.
+A timer on a wall clock sits on the kernel's timer heap (`kernel/timer.c`: a binary heap,
+decision 5.2 d; the network uses it too), so it fires on time even when its process is
+parked in a call with no timeout. The heap is an array of pointers, each timer keeping its
+slot: insert, cancel, move and taking the earliest are O(log n). It grows by doubling and
+shrinks when a quarter full. A POSIX timer reserves its slot at `timer_create`, so arming one
+never fails for lack of memory.
 
-Linux does not re-arm a periodic timer while its signal is still queued. Without a hook at
-delivery, the kernel looks again later: while the last signal is pending, or was dropped
-(ignored), each check waits twice as long as the one before, from 1 ms to 64 ms. The
-schedule itself does not move, so the overrun count stays exact; it is completed when the
-delivery is noticed (`timer_getoverrun` in the handler is exact). Without this, a 1 ns
-periodic timer with an ignored signal made `timer_fire` run its 4,096-iteration cap on every
-turn of the event loop (kfuzz seed 2 went from more than 14 minutes, stopped by hand, to 36 s).
+When a timer expires it sends its signal with `sig_send_timer`. If the signal is now pending
+(blocked, or waiting for the process's next system call), the timer is **parked**: it is not
+armed again until the signal is taken or dropped. The signal code then calls
+`sig_on_dequeue`; the timer counts the expiries it missed while parked, from its schedule, as
+that signal's overrun (`timer_getoverrun` in the handler, `si_overrun` once siginfo carries
+it), and arms for the next one. This is what Linux does. A timer whose signal stays blocked
+costs nothing after its first expiry. A signal that did not become pending (ignored, acted on
+at once, or merged into a pending one of the same number) brings no report, so the timer looks
+again later, each time twice as long, from 1 ms to 64 ms, without moving its schedule.
 
-A `SIGEV_NONE` timer is never put on the list; `timer_gettime` works out its remaining time.
+Each arming has a tag, unique on the machine, that travels with the signal (`ktag`, seen by
+the kernel only). A signal from before a `timer_settime` or a `timer_delete`, or from another
+timer that got the same id (ids are reused at once), is recognised as stale. A process cannot
+forge it: `sig_send` always stores 0 there. Timers are found by tag in the owner's list; no
+table is indexed by a value a process gave.
+
+Limits: 256 timers per process (`MAX_TIMERS`) and 1,024 per user, counted by real uid over
+all its processes (`TIMERS_PER_UID`), as Linux bounds them with `RLIMIT_SIGPENDING` (each
+Linux timer holds one preallocated signal). Then `EAGAIN`.
+
+A `SIGEV_NONE` timer is never put on the heap; `timer_gettime` works out its remaining time.
+An absolute `CLOCK_REALTIME` timer follows `Date.now`: at each expiry check its deadline moves
+by what `Date.now` moved against `performance.now` (changes over 2 ms), and its host wait is
+at most one second.
 
 A timer on a CPU clock, `ITIMER_VIRTUAL` and `ITIMER_PROF` count CPU milliseconds of the
-process they measure. The host reports a process's CPU time each time it parks
-(`proc_account`): at every blocking call and at the end of every time slice. They fire
-within one slice (8 ms) of their deadline, delivered from a kernel timer on the next turn
-(not inside `proc_account`, where the host is in the middle of parking the process). With no
-CPU timer armed anywhere, the hook in `proc_account` is one comparison.
+process they measure. They are checked when the host reports that process's CPU time
+(`proc_account`: every blocking call and the end of every time slice), and at the time-slice
+check of its system calls (every 256th call, `time_slice_check` from `slice_over`, which
+reads the clock there anyway). A process that computes and makes system calls gets them on
+time (ITIMER_PROF every 2 ms over 100 ms of calls: 35 to 50 signals of 50 in timetest; before,
+about one per 8 ms slice). A stretch with no system call cannot be interrupted (nothing can
+stop running WebAssembly): its expiries come at the first check after it, the missed ones
+counted as overruns, or merged into one signal for the interval timers. Each measured pid has
+its own list of armed CPU timers and a count (`time_cpu_armed`), so a park or a slice check of
+a process that nothing measures costs one load; before, one armed CPU timer anywhere made
+every park of every process scan every POSIX timer on the machine. When a process ends, the
+CPU timers that measure it are disarmed and its generation moves on.
 
 ### 2.4 Time zones (libc)
 
@@ -101,7 +145,27 @@ RFC 8536 extensions: hours up to 167, negative times, `<+03>` names); `TZ` unset
 under the name it gives, and dst without a rule takes the US rule, both as glibc. `mktime`
 resolves an hour that happens twice and a time inside a gap the way glibc does (checked
 against glibc on the build machine). Zone files are read into the heap and freed after
-parsing. The image ships no zone files (section 5.4).
+parsing.
+
+The zone table (decision 5.4 c): `TZ=NAME` with no zone file of that name looks NAME up in
+`/usr/share/zoneinfo/tzrules.tab`, one line per zone, its name and the POSIX TZ string it
+follows today. The file is read only then (17,141 bytes, 598 zones; 4,957 gzipped), not
+compiled into the C library, so programs that use local time do not grow by it. It is made
+by `tools/zonetab.mjs` from the compiled zone files of the build machine (IANA's time zone
+database 2026f, public domain): the footer of each file is its rule after the last
+transition. Dates before a zone's last rule change come out with today's rule. A zone whose
+recent years are a list of transitions rather than a rule gets the rule the list ends with:
+Africa/Casablanca reads `<+00>0` all year, while its zone file gives +01 for July 2026. `TZ`
+unset still means `/etc/localtime`, then UTC (the default zone is deferred, 5.4).
+
+Zone files are checked as the reference code checks them: at most 2,000 transitions, 256
+types, 256 bytes of names and 50 leap seconds, the two indicator counts 0 or the number
+of types, and no offset of -2^31 (RFC 8536); every size is worked out in 64 bits. Before, the six counts were added in a 32-bit
+`long` and a crafted 64-byte file read about 20 KB past its buffer or wrote 2^29 entries into
+`malloc(0)`. Each field of a POSIX TZ offset is bounded as its digits come. A set-user-ID or
+set-group-ID program (real and effective ids differ) ignores a `TZ` that names a file by an
+absolute path other than `/etc/localtime`, as glibc; relative names with `..` were already
+refused.
 
 ### 2.5 A change to the firmware: the kernel's timer fires at every yield
 
@@ -124,6 +188,25 @@ after it fixed its own blocking read), and 10 `epoll_wait` or `ppoll` calls on a
 kernel with this host 6.9 ns; this kernel with `main`'s host 6.9 to 7.3 ns; this kernel and
 host 6.9 ns. In Chromium (headless, load 2.3), three runs each: `main`'s firmware 11.5 to
 12.0 ns, this firmware 10.5 to 12.5 ns.
+
+### 2.6 The host's timers wait the time asked (review of 2026-12-04)
+
+Three changes to `boot/host.mjs`, in `waitUntil`, used by the kernel's timer and by every
+parked process's timeout:
+- **No early wake.** `setTimeout` takes whole milliseconds in browsers (a WebIDL `long`: 1.5
+  becomes 1) and fires up to 1 ms early in Node (libuv keeps its clock in whole ms). The host
+  now asks for the time rounded up and, if the callback still comes early, waits again for the
+  rest without resuming the program. Before, the kernel saw the sleep not yet over and parked
+  the process a second time (a resume, a retry and a park for nothing).
+- **No wait over 2^31-1 ms.** Above it `setTimeout` waits 1 ms in Node and 0 in browsers; a
+  30-day timer made the kernel's timer fire about 850 times a second for its whole life. The
+  kernel caps what it asks (`HOST_MAX_MS` in `kernel/timer.c`) and the host makes a longer
+  wait in pieces.
+- **Browsers: the wake-up goes through the message channel.** A program resumed inside a
+  timer's task raises the timer nesting level, and from the fifth level browsers wait at least
+  4 ms whatever was asked. Under Node, which has no such clamp, the wake-up stays in the timer
+  callback.
+The yield handler also reads `performance.now` once instead of twice.
 
 ## 3. Measurements
 
@@ -190,6 +273,46 @@ each, six busy loops (load 4.8 to 11.3): 0 runs without a verdict in 30. All 30 
 (heap difference 0, no names left behind); in one (seed 5, load 10.9) the ktest that follows
 failed one check, see section 7.
 
+**After the review fixes** (2026-12-04). Node 24, the build machine shared with other
+sessions. "Before" is 8582e18 (this branch merged with main), "after" this tree; both with a
+counter added to a private copy of `boot/host.mjs` (calls of `timer_fire`, parks by kind).
+
+| Case | Before | After |
+|---|---|---|
+| 16 processes, 256 periodic 1 ms timers each, signal blocked, each sleeps 2 s (whole run under `/usr/bin/time`) | 153.4 s wall, 149.6 s CPU | 2.25 s wall, 0.37 s CPU (the cap lets 1,024 timers be made); with the cap lifted, all 4,096 made: 2.44 s, 0.63 s |
+| the same, 4,096 timers whose signal is ignored (back-off), cap lifted | not run | 2.41 s wall, 0.58 s CPU |
+| an idle `sh` sleeping 2 s, for scale | | 2.12 s wall, 0.12 s CPU |
+| a 30-day timer, then a 1 s sleep: kernel timer firings | 710 (Node prints `TimeoutOverflowWarning` each time) | 0 |
+| 100 sleeps of 0.5 / 1 / 1.5 / 2 / 5 ms: mean, and parks | 1.66 / 1.46 / 2.52 / 2.56 / 5.65 ms; 102 / 103 / 188 / 201 / 202 parks | 1.19 / 1.21 / 2.21 / 2.22 / 5.23 ms; 100 parks each |
+| absolute 1 ms loop, 200 times | 201.0 ms, 14 iterations over 2 ms late | 200.9 ms, 0 |
+| `nanosleep(1 s)` cut at 40 ms, the handler sleeps 10 ms | returns 0 after 1,051 ms, `rem` not written | `EINTR` after 52 ms, `rem` 959 ms |
+| the same, a 300 ms handler making calls | returns 0 after 1,343 ms | `EINTR` after 341 ms, `rem` 960 ms |
+| ITIMER_PROF every 2 ms, 100 ms of CPU in system calls (timetest) | 12 signals | 49 |
+| absolute `CLOCK_REALTIME` sleep and timer 5 s ahead, `Date.now` stepped 10 s forward after 0.5 s (a private harness) | 5,002 ms and 5,004 ms | 1,001 ms and 1,002 ms |
+| crafted zone file B (`revtz`) | the child dies of signal 11 | UTC, exit 0 |
+
+The system call paths that were there are unchanged: `sysbench`, best of four runs each,
+alternating, Node: getppid 14.2 and 14.2 ns, read 50.5 and 50.4, write 24.3 and 24.3, pipe
+95.5 and 95.3, open and close 217 and 218, stat 159 and 159, clock_gettime 127 and 127,
+spawn and wait 117 and 119 us (before, after). The hot path of `syscall_pid` has no new code;
+`slice_over` (every 256th call) gained one load. `timebench`: `timer_settime` with no other
+timer armed 234 ns before, 249 after (the arming's tag, the CPU list check); with 255 others
+armed 2,063 ns before, 973 after (the heap). Size: `kernel.wasm` 173,979 bytes before,
+179,291 after (gzip 69,732 and 71,797); programs that read time zones grow by about 1 KB
+(`stat` 35,057 to 36,165 bytes, `find` 73,115 to 74,230, `dpkg` 206,584 to 207,611); the
+zone table is a file of 17,141 bytes in the image, not code.
+
+Periodic timers faster than the host's timer step are unchanged: with a handler and `pause`,
+100 us and 1 ms timers give about 830 to 870 signals a second under Node (setTimeout cannot
+wait under 1 ms there; the expiries in between are counted as overruns). Running the kernel's
+timer from the message channel instead would spin a CPU core while it waits; not done.
+
+Fuzzing the zone file reader: `libc/src/tz.c` built natively for 32-bit x86 (as wasm32, `long`
+is 32 bits) with AddressSanitizer and libFuzzer, inputs either a zone file or a TZ string,
+seeded with the 392 zone files of the build machine and the two crafted files. The reader
+from 8582e18 fails at once on both crafted files (heap-buffer-overflow, a read and an 8-byte
+write); this one ran FUZZ_RESULT. All 599 zone files of the build machine still load.
+
 ## 4. What the "run any distro in the browser" goal needs from this area
 
 Distribution programs run today only through `lx` (riscv64), which has its own system call
@@ -211,8 +334,10 @@ package installs both), which apt could already install into a guest root.
 
 ## 5. Choices for the owners, and what was decided
 
-Decided by the owner (ruislayer) on 2026-12-03 (DECISIONS.md 39 to 43). None of these is
-built yet on this branch; the options below stay as the record of what was weighed.
+Decided by the owner (ruislayer) on 2026-12-03 (DECISIONS.md 39 to 43 on the branch; they get
+new numbers after main's). Built after the review of 2026-12-04: 5.2 d (the binary heap,
+2.3) and 5.4 c (the zone table, as one file read on demand, 2.4). Not built: 5.1 F, 5.2 b,
+5.3 d, the default zone. The options below stay as the record of what was weighed.
 
 | Topic | Decision |
 |---|---|
@@ -304,26 +429,36 @@ today's epoch); or the latter, resynced to `Date.now` now and then. Cost: Node a
 
 ## 6. Dependencies on other areas
 
-- **signals:** sys-signals reworked delivery (`sigtake` flags `SIGTAKE_FIRST`,
-  `SIGTAKE_EINTR`, `SIGTAKE_RESUME`). At the merge, the two time hooks now in `sig_kicked`
-  go, and `time.c` sets their function pointers at kernel start instead:
-  `sig_hook_interrupted = time_sleep_interrupted` (called at `SIGTAKE_FIRST`),
-  `sig_hook_eintr[0] = time_sleep_eintr` (called at `SIGTAKE_EINTR`), and `sig_on_dequeue` to a
-  timer function that fills `si_overrun` and re-arms a periodic timer when its signal is taken,
-  which replaces the 1 to 64 ms backoff (agreed with them, 2026-12-01); their `block` to `block_nr` edit of `sys_nanosleep` meets
-  this branch's removal of that function from `syscall.c`. Timer signals will go through
-  their `sig_send_info` (`struct ksig`: code `SI_TIMER`, timer id, overrun, `sigev_value`);
-  their `struct sigevent` in `signal.h` replaces the one in `time.h`.
-- **signals:** `sigev_value`, `si_timerid` and `si_overrun` reach no handler: `sig_send` has
-  no parameter for them and `siginfo_t` has no fields. sys-signals is adding `struct ksig`
-  (code plus three words); the timer code will pass value, timer id and overrun through it
-  once agreed. A queue for real-time signals would also make overruns exact without the
-  pending-bit test (2.3). A delivery hook would let a periodic timer re-arm at delivery,
-  as Linux, instead of backing off.
+- **signals (#81), the interfaces this branch uses.** This branch has main's signal code
+  plus the smallest change that gives the time code what #81 provides, under #81's names, so
+  that at the merge `kernel/signal.c` is #81's and `kernel/time.c` keeps its code:
+  - `struct ksig { s32 code; u32 w[3]; u32 ktag; }`: a timer's signal carries code `SI_TIMER`,
+    `w[0]` timer id, `w[1]` overrun, `w[2]` `sigev_value`, `ktag` its arming's tag.
+  - `int sig_send_timer(p, sig, info)`: needed result: **1 when the signal is now pending as
+    the timer's (so `sig_on_dequeue` will see it), 0 otherwise** (ignored, acted on at once,
+    merged into a standard signal already pending, or `-EAGAIN` from the real-time quota). #81
+    returns 0 or `-EAGAIN` today: the 1 is the change it needs.
+  - `sig_on_dequeue(p, sig, info)`: called when a timer's signal is taken, **and also when it
+    is dropped without delivery** (`discard`: SIGCONT and stop signals, `sigaction` to ignore;
+    `apply_default` from `after_unblock`). Otherwise a parked timer would stay parked. The time
+    code writes `info->w[1]` (the overrun) there, before the siginfo is copied out.
+  - `sig_hook_interrupted(p)` at `SIGTAKE_FIRST` and `sig_hook_eintr[0](p)` at `SIGTAKE_EINTR`,
+    as #81 has them. `time_init()` (called from `kernel/main.c`) sets all three.
+  - **One mechanism for `rem`**: the time code writes it when the sleep is cut. #81's
+    `sys_nanosleep` goes (the call is `do_sleep` in `time.c`), sleeps never set `left_uaddr`,
+    so `SIGTAKE_EINTR` writes nothing for them. `SLEEP_RETRY_CUT` goes to 0 (2.2).
+  - Linux preallocates one queue entry per timer, so a timer's signal is never refused for
+    lack of room. With #81's per-uid quota (`SIGQ_USER`, 1,024) a timer on a real-time signal
+    can get `-EAGAIN`; the timer then backs off. A parked timer holds one entry at most, and
+    `TIMERS_PER_UID` is the same 1,024, so exempting `SIGQ_KTIMER` sends from the quota (or
+    charging the entry at `timer_create`) would match Linux; that is #81's code.
+  - `si_value`, `si_timerid` and `si_overrun` reach handlers once #81's siginfo is merged
+    (`w[0..2]`); main's `struct sigtake` has no room for them.
+- **signals:** `ITIMER_REAL` stays where it is (decision 5.2 b, not built: it is in #81's file).
 - **threads:** `SIGEV_THREAD`; per-thread CPU clocks and `pthread_getcpuclockid`; timers
   directed at one thread.
 - **processes:** `times` and `getrusage` read the same CPU time; a growable process table
-  would need the per-pid arrays in `time.c` (`ptimers`, `itimers`, `rem_ptr`, `rem_left`) to
+  would need the per-pid arrays in `time.c` (`ptimers`, `itimers`, `sl`, `sl_n`, `cpu_list`, `time_cpu_armed`, `pgen`) to
   move into `struct proc`.
 - **linux-only:** `timerfd` should reuse the POSIX timer code and the timer list instead of
   a second implementation.
@@ -334,12 +469,24 @@ today's epoch); or the latter, resynced to `Date.now` now and then. Cost: Node a
   session, kept out of its comparison): Linux still reports the old expiry from
   `timer_gettime` on a disarmed `SIGEV_NONE` timer (here it reads 0), and Linux rounds the
   remaining time of `ITIMER_VIRTUAL` and `ITIMER_PROF` up by one tick (here it is exact).
-- Setting the clock (5.3), zone data (5.4), the fast clock (5.1).
-- Tested under Node and Chromium only, not Firefox (clock step about 1 ms) or Safari.
-- `rem` after a handler that runs long: the signal layer loses the `EINTR` when a handler
-  runs about 100 ms (with or without system calls); the sleep then starts over (1 s sleep
-  cut at 40 ms returned 0 after 1,146 ms). Reported to the signals session with the
-  suspected cause (a preemption on a delivery call spends `eintr_next` on the wrong call).
+- Setting the clock (5.3), the fast clock (5.1 F), `ITIMER_REAL` on the heap (5.2 b), the
+  default zone (5.4).
+- Tested under Node and Chromium only, not Firefox (clock step about 1 ms) or Safari. The
+  host changes of 2.6 (rounding up, the message-channel wake-up) were measured under Node
+  only; the browser path was not run.
+- main's signal layer still loses an `EINTR` in one case: a delivery nested in a handler (a
+  handler's own blocking call, or the time slice ending inside a handler) takes the outer
+  call's `eintr_next`. For sleeps the time code no longer depends on it (2.2: a cut sleep
+  fails with `EINTR` on its retry). For other calls it stays until #81 merges. The handler's
+  own call may get a spurious `EINTR` meanwhile.
+- With `SLEEP_RETRY_CUT` (main's signal layer): a handler that sleeps on the very same
+  `struct timespec` as the sleep it cut gets `EINTR` at once.
+- A timer deleted while its signal is pending: the signal is still delivered (Linux 6.13 and
+  later drop it). A timer whose signal is ignored backs off (1 to 64 ms) instead of being
+  parked until the action changes, as Linux 6.13 does with its "ignored" list; measured cost
+  with 4,096 such timers: 2.41 s for a 2 s run, 0.58 s CPU.
+- Timers faster than the host's timer step (1 ms under Node, 4 ms clamp in browsers) give
+  their expiries as overruns, not as more signals.
 - **kfuzz sometimes ended with no verdict: two causes, one older than this branch, one in it.**
   Some runs of seeds 5, 7 and 8 stopped 10 to 13 s in: the supervisor's progress lines stop,
   then Node exits (or hangs) because only parked processes are left.

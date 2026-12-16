@@ -294,7 +294,7 @@ struct sysinfo {
 #define SIGEV_NONE 1
 #define SIGEV_THREAD 2
 #define SIGEV_THREAD_ID 4
-#define SI_TIMER (-2)
+#define SI_TIMER -2 /* the same token as the signals branch, so the two definitions agree */
 struct k_sigevent {    /* Linux's struct sigevent on a 32-bit machine: 64 bytes */
   u32 value;           /* sigev_value */
   int signo, notify;

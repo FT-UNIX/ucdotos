@@ -41,6 +41,7 @@ EXPORT(kmain) int kmain(u8 *initrd, u32 initrd_len, const char *cmdline) {
   net_init();
   fb_init();
   audio_init();
+  time_init(); /* kernel/time.c: its signal hooks */
   int files = vfs_load_tar(initrd, initrd_len);
   remote_init(); /* remote.c: files from /etc/remote-files, fetched on first open; before the store, which may hold the user's own file of that name */
   store_apply(); /* file system: lay the persistent store over the image (kernel/store.c) */

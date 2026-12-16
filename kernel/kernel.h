@@ -275,6 +275,7 @@ struct proc {
   u64 sig_pending, sig_blocked, sig_saved_mask; /* bit n-1 = signal n; saved_mask: rt_sigsuspend */
   struct k_sigaction sa[65];
   s32 sig_pid[65], sig_code[65], sig_status[65]; /* who sent each pending signal, for siginfo */
+  u32 sig_ktag[65];   /* kernel only: the POSIX timer arming that sent a pending signal (sig_send_timer); 0 = not a timer */
   u32 kick_skew;      /* added to nsys to reach the next slow-path check; taken back there */
   long kick_ret;      /* what the kicked system call returns instead of running */
   u8 sig_kick;        /* check signals at the next system call entry */
@@ -334,13 +335,22 @@ long sys_execve(u32 upath, u32 uargv, u32 uenvp);
 long sys_signal_call(long nr, long a, long b, long c, long d);
 /* clocks, sleeps, POSIX timers: kernel/time.c */
 long time_syscall(long nr, long a, long b, long c, long d);
-void time_sleep_eintr(struct proc *p); /* a sleep fails with EINTR: report the time left */
-void time_sleep_interrupted(struct proc *p); /* a signal interrupts a sleep: note the time left */
+void time_init(void);                  /* sets the signal hooks below */
 void time_proc_end(struct proc *p);    /* exit: its timers go */
 void time_proc_exec(struct proc *p);   /* execve: the POSIX timers go, interval timers stay */
 void time_cpu_account(int pid);        /* the host reported more CPU time for pid */
 long time_getitimer_cpu(int which, u32 uval);           /* ITIMER_VIRTUAL, ITIMER_PROF */
 long time_setitimer_cpu(int which, u32 unew, u32 uold);
+void time_slice_check(double now);     /* from the time-slice check: CPU-time timers of cur */
+extern u16 time_cpu_armed[NPROC];      /* armed CPU-time timers that measure each pid */
+/* Signal hooks, as the signals branch (#81) names them: NULL until an area sets them at
+ * kernel start (time_init). The siginfo a timer sends: code SI_TIMER, w[0] timer id,
+ * w[1] overrun, w[2] sigev_value; ktag is seen by the kernel only. */
+struct ksig { s32 code; u32 w[3]; u32 ktag; };
+extern void (*sig_hook_interrupted)(struct proc *p); /* a handler is about to run while p was in a call */
+extern void (*sig_hook_eintr[2])(struct proc *p);   /* the interrupted call fails with EINTR: [0] time */
+extern void (*sig_on_dequeue)(struct proc *p, int sig, struct ksig *info); /* a timer's signal is taken or dropped */
+int sig_send_timer(struct proc *p, int sig, const struct ksig *info); /* 1: pending, and sig_on_dequeue will see it; 0: not */
 long sys_kill2(int pid, int sig);
 int tty_sig_leader(struct proc *p, int sig); /* Ctrl-C to a session leader with the default action: set intr instead */
 int pipe_create(struct file **r, struct file **w);

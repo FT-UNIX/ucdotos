@@ -61,7 +61,7 @@ pid_t wait(int *status) { return waitpid(-1, status, 0); }
 int nanosleep(const struct timespec *req, struct timespec *rem) { return __sysret(__syscall2(SYS_nanosleep, req, rem)); }
 int usleep(unsigned us) { struct timespec ts = {us / 1000000, (us % 1000000) * 1000}; return nanosleep(&ts, 0); }
 /* the seconds left when a signal handler cut the sleep short, rounded up, as glibc */
-unsigned sleep(unsigned s) { struct timespec ts = {s, 0}, rem; return nanosleep(&ts, &rem) == 0 ? 0 : (unsigned)rem.tv_sec + (rem.tv_nsec > 0); }
+unsigned sleep(unsigned s) { struct timespec ts = {s, 0}, rem = {0, 0}; return nanosleep(&ts, &rem) == 0 ? 0 : (unsigned)rem.tv_sec + (rem.tv_nsec > 0); }
 int clock_gettime(int clk, struct timespec *ts) { return __sysret(__syscall2(SYS_clock_gettime, clk, ts)); }
 time_t time(time_t *t) { struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts); if (t) *t = ts.tv_sec; return ts.tv_sec; }
 clock_t clock(void) { struct timespec ts; clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &ts); return (clock_t)(ts.tv_sec * 1000000 + ts.tv_nsec / 1000); } /* processor time, as C says */

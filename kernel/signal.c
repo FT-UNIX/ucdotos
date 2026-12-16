@@ -34,6 +34,27 @@ void sig_kick(struct proc *p) {
   p->kick_skew += add;
 }
 
+/* Hooks of other areas, NULL until the area sets them at kernel start (time_init). The
+ * signals branch (#81) defines the same three at its own delivery steps. */
+void (*sig_hook_interrupted)(struct proc *p);
+void (*sig_hook_eintr[2])(struct proc *p);
+void (*sig_on_dequeue)(struct proc *p, int sig, struct ksig *info);
+/* Pending signals in m go away. A POSIX timer's signal (sig_ktag) is reported to the timer
+ * code, delivered or not, so the timer can count its overruns and arm again. */
+static void drop(struct proc *p, u64 m) {
+  m &= p->sig_pending;
+  p->sig_pending &= ~m;
+  for (int s = 1; m && s < 65; s++) {
+    if (!(m & BIT(s))) continue;
+    m &= ~BIT(s);
+    u32 tag = p->sig_ktag[s];
+    if (!tag) continue;
+    p->sig_ktag[s] = 0;
+    struct ksig k = {SI_TIMER, {(u32)p->sig_pid[s], 0, (u32)p->sig_status[s]}, tag};
+    if (sig_on_dequeue) sig_on_dequeue(p, s, &k);
+  }
+}
+
 static void notify_parent(struct proc *c, int code, int status) {
   struct proc *par = c->ppid > 0 ? &procs[c->ppid] : NULL;
   if (!par || par->state != P_RUN) return;
@@ -48,7 +69,7 @@ static void stop(struct proc *p, int sig) {
   notify_parent(p, 5 /* CLD_STOPPED */, sig);
 }
 static void cont(struct proc *p) {
-  p->sig_pending &= ~STOPSIGS;
+  drop(p, STOPSIGS);
   if (!p->stopped) return;
   p->stopped = 0; p->wait_report = 2;
   host_wake(p->pid);
@@ -56,7 +77,7 @@ static void cont(struct proc *p) {
 }
 /* the default action of an unblocked signal with no handler */
 static void apply_default(struct proc *p, int sig) {
-  p->sig_pending &= ~BIT(sig);
+  drop(p, BIT(sig));
   if (BIT(sig) & DFL_IGNORE) return;
   if (BIT(sig) & STOPSIGS) { stop(p, sig); return; }
   proc_exit(p, 256 + sig);
@@ -64,15 +85,20 @@ static void apply_default(struct proc *p, int sig) {
 }
 
 /* code, from_pid and status go to siginfo: code is Linux's si_code (0 kill, 0x80 kernel, CLD_* for SIGCHLD) */
-void sig_send(struct proc *p, int sig, int code, int from_pid, int status) {
+static void send(struct proc *p, int sig, int code, int from_pid, int status, u32 ktag) {
   if (sig <= 0 || sig > 64 || p->state != P_RUN) return;
   if (sig == SIGKILL) { proc_exit(p, 256 + SIGKILL); host_wake(p->pid); return; }
   if (sig == SIGCONT) cont(p);
-  if (BIT(sig) & STOPSIGS) p->sig_pending &= ~BIT(SIGCONT);
+  if (BIT(sig) & STOPSIGS) drop(p, BIT(SIGCONT));
   u32 h = p->sa[sig].handler;
   if (h == 1 && sig != SIGSTOP) return;                     /* ignored */
   if (h == 0 && (BIT(sig) & DFL_IGNORE)) return;            /* ignored by default */
-  p->sig_pid[sig] = from_pid; p->sig_code[sig] = code; p->sig_status[sig] = status;
+  /* the siginfo of the last sender, except that a timer's pending signal keeps its own,
+   * so the timer hears when it is taken */
+  if (!((p->sig_pending & BIT(sig)) && p->sig_ktag[sig])) {
+    p->sig_pid[sig] = from_pid; p->sig_code[sig] = code; p->sig_status[sig] = status;
+    p->sig_ktag[sig] = ktag;
+  }
   if ((p->sig_blocked & BIT(sig)) && !(BIT(sig) & UNBLOCKABLE)) { p->sig_pending |= BIT(sig); return; }
   if (h == 0 || sig == SIGSTOP) { apply_default(p, sig); return; }
   p->sig_pending |= BIT(sig);
@@ -81,6 +107,15 @@ void sig_send(struct proc *p, int sig, int code, int from_pid, int status) {
     host_wake(p->pid);
   }
   sig_kick(p);
+}
+void sig_send(struct proc *p, int sig, int code, int from_pid, int status) { send(p, sig, code, from_pid, status, 0); }
+/* For POSIX timers (kernel/time.c): info->ktag (not 0) comes back to sig_on_dequeue when the
+ * signal is taken or dropped. Only the kernel sends this way: no process can forge it. */
+int sig_send_timer(struct proc *p, int sig, const struct ksig *info) {
+  if (sig <= 0 || sig > 64 || p->state != P_RUN) return 0;
+  if ((p->sig_pending & BIT(sig)) && p->sig_ktag[sig]) return 0; /* another timer's is pending: merged */
+  send(p, sig, info->code, (int)info->w[0], (int)info->w[2], info->ktag);
+  return p->state == P_RUN && (p->sig_pending & BIT(sig)) && p->sig_ktag[sig] == info->ktag;
 }
 
 /* At a system call entry, when the process was kicked. Returns 1 when the call must not
@@ -94,7 +129,10 @@ int sig_kicked(long nr) {
   if (nr == SYS_sigtake) { sig_kick(p); return 0; }
   if (p->eintr_next) { /* this is the retry of a call a handler interrupted */
     p->eintr_next = 0;
-    time_sleep_eintr(p); /* a relative sleep reports the time left */
+    /* time: a sleep ends. This flag can land on another call than the one interrupted (a
+     * delivery nested in a handler takes it: docs/syscalls/time.md section 7), so the time
+     * hook runs only when the call is a sleep; the signals branch directs it exactly. */
+    if (sig_hook_eintr[0] && (nr == SYS_nanosleep || nr == SYS_clock_nanosleep)) sig_hook_eintr[0](p);
     p->sleep_until = 0;
     if (p->in_sigsuspend) { p->sig_blocked = p->sig_saved_mask; p->in_sigsuspend = 0; }
     p->kick_ret = -EINTR;
@@ -108,7 +146,7 @@ int sig_kicked(long nr) {
     return 1;
   }
   if (deliverable(p)) {
-    time_sleep_interrupted(p); /* a sleep notes the time it has left, before the handlers */
+    if (sig_hook_interrupted) sig_hook_interrupted(p); /* time: a sleep reports the time it has left, before the handlers */
     p->nsys--; /* the call is made again after the handlers */
     if (p->blk_signal) { p->in_delivery = p->blk_signal; p->blk_signal = 0; }
     p->block_ms = -2; /* the host returns at once: no waiting */
@@ -155,7 +193,7 @@ static long sys_sigtake(u32 uout) {
   t.handler = a->handler; t.flags = a->flags; t.oldmask = p->sig_blocked;
   t.signo = sig; t.code = p->sig_code[sig]; t.pid = p->sig_pid[sig]; t.status = p->sig_status[sig];
   if (copy_to_user(uout, &t, sizeof t)) return -EFAULT;
-  p->sig_pending &= ~BIT(sig);
+  drop(p, BIT(sig)); /* a timer's signal: the timer hears of it here (sig_on_dequeue) */
   if (p->in_delivery && (!(a->flags & SA_RESTART) || (p->in_delivery & 2))) p->want_eintr = 1;
   p->sig_blocked |= a->mask & ~UNBLOCKABLE;
   if (!(a->flags & SA_NODEFER)) p->sig_blocked |= BIT(sig);
@@ -274,7 +312,7 @@ static long sys_rt_sigaction(int sig, u32 uact, u32 uold, u32 size) {
   a.mask &= ~UNBLOCKABLE;
   cur->sa[sig] = a;
   /* now ignored: a pending one is dropped */
-  if (a.handler == 1 || (a.handler == 0 && (BIT(sig) & DFL_IGNORE))) cur->sig_pending &= ~BIT(sig);
+  if (a.handler == 1 || (a.handler == 0 && (BIT(sig) & DFL_IGNORE))) drop(cur, BIT(sig));
   return 0;
 }
 /* After the mask changed: unblocked signals take their default action now; handlers are

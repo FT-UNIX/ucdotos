@@ -212,8 +212,9 @@ export async function boot({ kernel, initrd, cmdline = '', screen = null, log = 
   const turn = () => { turnAt = performance.now(); }; // called where a new turn begins: a timer, input, a yield
   yieldChannel.port1.onmessage = () => {
     turn();
-    if (sleepers.size) { const now = performance.now(); for (const S of sleepers) if (S.deadline <= now) S.fire(); }
-    if (kdue >= 0 && performance.now() >= kdue) kfire(); // the kernel's timer, for the same reason
+    const now = turnAt;
+    if (sleepers.size) for (const S of sleepers) if (S.deadline <= now) S.fire();
+    if (kdue >= 0 && now >= kdue) kfire(); // the kernel's timer, for the same reason
     const f = yieldQueue.shift();
     if (f) f();
     if (!yieldQueue.length && port.unref) port.unref(); // Node: do not keep the process alive when idle
@@ -224,6 +225,24 @@ export async function boot({ kernel, initrd, cmdline = '', screen = null, log = 
   // The forced turn must be a whole one. Node serves up to a thousand messages in a row
   // before it looks at its timers again, so there it takes setImmediate (the test tools wait on timers).
   const fullTurn = typeof setImmediate === 'function' ? (f) => setImmediate(() => { turn(); f(); }) : yieldTask;
+  // waitUntil(deadline, f, keep): call f once performance.now() reaches deadline; keep(handle)
+  // receives each setTimeout handle, for clearTimeout. setTimeout takes whole milliseconds in
+  // browsers (1.5 becomes 1) and fires up to 1 ms early in Node (libuv keeps its clock in
+  // whole ms), so a wait that ends early is made again for the rest, without resuming the
+  // program. Above 2^31-1 ms setTimeout fires at once, so a longer wait goes in pieces. In a
+  // browser the wake-up goes through the message channel: a program resumed inside a timer's
+  // task raises the timer nesting level, and from the fifth level browsers wait at least 4 ms
+  // whatever was asked.
+  const TIMEOUT_MAX = 2147483647;
+  const timerTail = typeof setImmediate === 'function' ? (f) => f() : yieldTask;
+  const waitUntil = (deadline, f, keep) => {
+    const left = deadline - performance.now();
+    keep(setTimeout(() => {
+      if (performance.now() < deadline) { waitUntil(deadline, f, keep); return; }
+      turn();
+      timerTail(f);
+    }, Math.min(Math.ceil(left > 0 ? left : 0), TIMEOUT_MAX)));
+  };
   const shimModule = await WebAssembly.compile(SHIM);
   const trampModule = await WebAssembly.compile(TRAMPOLINE);
   const zcopyModule = await WebAssembly.compile(ZCOPY);
@@ -283,7 +302,7 @@ export async function boot({ kernel, initrd, cmdline = '', screen = null, log = 
       if (ms < 0) return;
       const fire = () => { if (g === kgen) { kgen++; kdue = -1; clearTimeout(ktimer); k.timer_fire(); } };
       if (ms === 0) yieldTask(fire);
-      else { kdue = performance.now() + ms; kfire = fire; ktimer = setTimeout(() => { turn(); fire(); }, ms); }
+      else { kdue = performance.now() + ms; kfire = fire; waitUntil(kdue, fire, (h) => { ktimer = h; }); }
     },
     clip_out(p, n, flags) {
       if (flags & 1) clipParts = [];
@@ -425,7 +444,7 @@ export async function boot({ kernel, initrd, cmdline = '', screen = null, log = 
         P.wake = resolve;
         const fire = () => { if (P.wake === resolve) { P.wake = null; resolve(); } };
         if (ms === 0) yieldTask(fire);
-        else if (ms > 0) { P.deadline = performance.now() + ms; P.fire = fire; sleepers.add(P); P.timer = setTimeout(() => { turn(); fire(); }, ms); }
+        else if (ms > 0) { P.deadline = performance.now() + ms; P.fire = fire; sleepers.add(P); waitUntil(P.deadline, fire, (h) => { P.timer = h; }); }
       });
       sleepers.delete(P);
       clearTimeout(P.timer);

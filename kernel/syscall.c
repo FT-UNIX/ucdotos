@@ -310,6 +310,10 @@ static __attribute__((noinline)) long syscall_slow(long nr, long a, long b, long
 static __attribute__((noinline)) int slice_over(long nr) {
   if (cur->sig_kick && sig_kicked(nr)) return 1; /* a signal or a stop: kernel/signal.c */
   double now = host_now();
+  if (time_cpu_armed[cur->pid]) { /* CPU-time timers measure this process: kernel/time.c */
+    time_slice_check(now);
+    if (cur->state != P_RUN) { cur->kick_ret = -ERESTARTSYS; return 1; } /* SIGPROF killed it */
+  }
   if (cur->alarm_at && now >= cur->alarm_at) {
     alarm_check(now);
     if (cur->state != P_RUN) { cur->kick_ret = -ERESTARTSYS; return 1; } /* SIGALRM killed it */
