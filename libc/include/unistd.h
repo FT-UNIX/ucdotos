@@ -61,4 +61,18 @@ int getpagesize(void);
 int getopt(int, char *const[], const char *);
 extern char *optarg;
 extern int optind, opterr, optopt;
+/* links and owners (libc/src/arc_compat.c; the kernel may answer ENOSYS) */
+int symlink(const char *, const char *);
+int symlinkat(const char *, int, const char *);
+int link(const char *, const char *);
+int linkat(int, const char *, int, const char *, int);
+ssize_t readlink(const char *, char *, size_t);
+ssize_t readlinkat(int, const char *, char *, size_t);
+int chown(const char *, uid_t, gid_t);
+int lchown(const char *, uid_t, gid_t);
+int fchown(int, uid_t, gid_t);
+int fchownat(int, const char *, uid_t, gid_t, int);
+/* durability (libc/src/pkg_compat.c; the kernel may answer ENOSYS) */
+int fsync(int);
+int fdatasync(int);
 #endif
