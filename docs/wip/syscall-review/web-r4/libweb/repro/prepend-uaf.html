@@ -1,0 +1,5 @@
+<body><p>old</p><script>
+var b = document.body;
+b.prepend({ toString: function () { b.textContent = ''; return 'b'; } });
+console.log('survived ' + b.childNodes.length);
+</script>

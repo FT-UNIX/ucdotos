@@ -1,0 +1,26 @@
+function t(n, f) { try { console.log(n, JSON.stringify(f())); } catch (e) { console.log(n, 'threw', e.name, e.message); } }
+t('var leaks to global (expect ["number","undefined"])', function () { function f(){ eval("var q1=1"); return typeof q1; } var r = f(); return [r, typeof q1]; });
+t('fn decl leaks (expect ["number","undefined"])', function () { function f(){ eval("function zz1(){return 5}"); return typeof zz1() } var r = f(); return [r, typeof zz1]; });
+t('scopes (expect 10)', function () { function g(a){ let b=2; { let c=3; for (let i=0;i<1;i++) { try { throw 4 } catch(e) { return eval("a+b+c+i+e") } } } } return g(1); });
+t('const (expect TypeError)', function () { const k=1; try { eval("k=2") } catch(e){ return e.name } return k; });
+t('tdz (expect ReferenceError)', function () { try { eval("yy"); } catch(e) { return e.name } let yy; return 'no'; });
+t('arguments (expect 3)', function () { function a(){ return eval("arguments.length") } return a(1,2,3); });
+t('assign caller var (expect 5)', function () { var z = 1; eval("z = 5"); return z; });
+t('closure (expect [1,2])', function () { function mk(){ let x=1; return eval("()=>x++") } var f=mk(); return [f(), f()]; });
+t('strict var local (expect "undefined")', function () { 'use strict'; eval("var q2=1"); return typeof q2; });
+t('this sloppy prim (expect "object")', function () { function f(){ return eval("typeof this") } return f.call(5); });
+t('super in eval', function () { class B { m(){ return 'B' } } class D extends B { m(){ return eval("super.m()") } } return new D().m(); });
+t('super() in eval (expect object)', function () { class B {} class D extends B { constructor(){ eval("super()"); } } return typeof new D(); });
+t('new.target in eval', function () { function F(){ return eval("new.target === F") } return new F() instanceof F; });
+t('generator after yield (expect 7)', function () { function* g(){ var v = 3; yield 1; yield eval("v+4"); } var it = g(); it.next(); return it.next().value; });
+t('nested eval (expect 3)', function () { var a = 1; return eval("var b = 2; eval('a + b')"); });
+t('eval in arrow (expect 9)', function () { var w = 9; return (() => eval("w"))(); });
+t('fn name readonly (expect fn)', function () { var f = function nm(){ eval("nm = 1"); return typeof nm; }; return f(); });
+t('class field eval', function () { class A { x = 4; m(){ return eval("this.x") } } return new A().m(); });
+t('param default eval (expect 6)', function () { function f(a, b = eval("a*2")) { return b } return f(3); });
+t('eval var in block shadow (expect 1)', function () { var r; { let s = 1; r = eval("s"); } return r; });
+t('let in eval does not leak (expect "undefined")', function () { eval("let ll = 1"); return typeof ll; });
+t('deep recursion', function () { function r(n){ return n ? eval("r(n-1)") : 0 } return r(100000); });
+t('var redeclare let (expect SyntaxError)', function () { let rr = 1; try { eval("var rr = 2"); } catch (e) { return e.name } return rr; });
+t('catch param var', function () { try { throw 1 } catch (e) { eval("var e = 2"); return e; } });
+t('eval loop closure', function () { var fs = []; for (let i = 0; i < 3; i++) fs.push(eval("() => i")); return fs.map(f => f()); });

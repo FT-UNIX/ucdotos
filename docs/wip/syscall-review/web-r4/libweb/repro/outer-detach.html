@@ -1,0 +1,6 @@
+<div id=p><b id=e>x</b></div>
+<script>
+var e = document.getElementById('e');
+e.outerHTML = { toString: function () { e.remove(); return '<i>y</i>'; } };
+console.log('survived');
+</script>

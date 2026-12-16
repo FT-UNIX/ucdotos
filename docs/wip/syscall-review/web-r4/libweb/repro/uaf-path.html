@@ -1,0 +1,10 @@
+<body><div id=a><span id=t>x</span></div>
+<script>
+var t = document.getElementById('t');
+t.addEventListener('click', function () {
+  var a = t.parentNode; document.body.appendChild(t); a.remove(); a = null;
+  var g; for (var i = 0; i < 400000; i++) g = {x: i, y: [i]};
+});
+t.click();
+console.log('done');
+</script>

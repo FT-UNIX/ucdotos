@@ -1,0 +1,5 @@
+<body><div id=g><div><span id=s>s</span></div></div><script>
+var s = document.getElementById('s'), g = document.getElementById('g');
+s.replaceWith({ toString: function () { g.textContent = ''; return 'z'; } });
+console.log('survived');
+</script>

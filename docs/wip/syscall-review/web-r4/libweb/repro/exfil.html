@@ -1,0 +1,5 @@
+<script>
+var r = __fetch('file:///etc/passwd'); console.log('status ' + r.status + ' ' + r.body.slice(0, 30));
+var r2 = __fetch('file:///home/'); console.log('dir ' + r2.body.slice(0, 120));
+fetch('file:///etc/hostname').then(function (x) { return x.text(); }).then(function (t) { console.log('async ' + t); }, function (e) { console.log('err ' + e); });
+</script>

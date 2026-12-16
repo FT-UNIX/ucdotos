@@ -1,0 +1,9 @@
+<script>
+var seen=[];
+for (const k of ['0','1','k']) {
+  try { Object.defineProperty(Array.prototype, k, { set(v){ seen.push('A'+k+'='+JSON.stringify(v)); }, configurable: true }); } catch(e) {}
+  try { Object.defineProperty(Object.prototype, k, { set(v){ seen.push('O'+k+'='+JSON.stringify(v)); }, configurable: true }); } catch(e) {}
+}
+</script>
+<script src="home/arr.json"></script>
+<script>console.log('captured: ' + JSON.stringify(seen));</script>

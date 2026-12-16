@@ -1,0 +1,9 @@
+# PR #81 signals, correctness reviewer (rev/signals 22464d3), 2026-12-04. Reproducer: sysrev-work/sig-a/bin/sigrev.c
+1. HIGH proved: sigwait_set not cleared when sigtimedwait/sigwaitinfo ends with EINTR (wake via __host_block->deliver->sigtake, no sig_kicked). Signals in the set then never delivered (deliverable/after_unblock skip; sig_send_info only host_wake); later sigsuspend hangs. signal.c SIGTAKE_EINTR ~315, sig_send_info 219. Fix: clear in SIGTAKE_FIRST when a handler runs, or keep only while parked.
+2. MEDIUM proved: in_sigsuspend stays 1 while outer handlers run; nested delivery (raise/kill/sigprocmask in handler, or a kick) takes EINTR, restores saved mask early; outer then keeps temp mask: mask after sigsuspend 0 (want 0xa00); same with ppoll(mask). signal.c ~337, ~321; syscall.c:134; sig_mask_end. Fix: carry flag+saved mask per delivery. (sigsuspend part older, ppoll part new.)
+3. MEDIUM proved: sleep/usleep/nanosleep end early with any handler incl. SA_RESTART; rem never written; sleep returns 0 (slept 22 ms of 1 s). syscall.c:101, libc/src/unistd.c:61-63. Fix: left_uaddr=urem, libc forwards rem, sleep returns seconds left; or keep block() for now.
+4. LOW-MED read: forged SI_TIMER via rt_sigqueueinfo will reach sig_on_dequeue (time area's timer hook) with attacker-chosen timer id. signal.c dequeue ~91, sigqueue_to ~576. Fix: kernel-only flag on sigq/ksig, or refuse SI_TIMER.
+5. LOW read: tgkill/tkill RT on full queue returns 0, drops (Linux EAGAIN). (also measured by WASM reviewer)
+6. LOW read: sigtimedwait EINTR while awaited signal pending (sig_kicked ~265).
+7. LOW read: libc sigaltstack EPERM inside SS_AUTODISARM handler; alt_size restored over a change. libc/src/signal.c ~171.
+Fine: user pointer bounds, queue lifetime and per-uid charge, Linux semantics listed, claimed fixes (outside nesting), merge onto main clean of removed fields, no arena interaction.

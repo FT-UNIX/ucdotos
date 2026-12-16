@@ -1,0 +1,8 @@
+<base href="file:///etc/">
+<script>
+var tries = ['passwd', 'FILE:///etc/hostname', 'file:/etc/hostname', 'file:\\\\etc\\hostname', ' file:///etc/hostname', '\tfile:///etc/hostname',
+ '\rfile:///etc/hostname', '\x01file:///etc/hostname', '%66ile:///etc/hostname', 'fi\tle:///etc/hostname', 'file://localhost/etc/hostname',
+ '/etc/hostname', '//etc/hostname', 'File:etc/hostname', 'file:', 'data:text/plain,hi', 'about:blank', 'x:/etc/hostname', ':/etc/hostname', 'file :///etc/hostname'];
+for (var i = 0; i < tries.length; i++) { var r = __fetch(tries[i]); console.log(JSON.stringify(tries[i]) + ' -> ' + r.status + ' ' + JSON.stringify((r.body||'').slice(0, 20))); }
+location.href = 'file:///etc/passwd';
+</script>

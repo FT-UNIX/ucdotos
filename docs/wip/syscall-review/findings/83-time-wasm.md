@@ -1,0 +1,13 @@
+# PR #83 time, WASM-fit reviewer (rev/time 8582e18), 2026-12-04. Probe: sysrev-work/time-b/bin/tprobe.c (+UCSTAT counters in that copy's host.mjs/run.mjs)
+1. HIGH measured: blocked periodic POSIX timers pin the machine: 16 procs x 256 timers at 1 ms, blocked signal, sleep 2 s -> 120.8 s wall, 118.7 s CPU. time.c:304-319 back-off, MAX_TIMERS 256/proc (time.c:20) no per-user cap, O(n) sorted list timer.c:34-59. ~1.8 MB kernel heap worst case. Fix: don't re-arm while signal pending (sig_on_dequeue), per-uid/machine cap, land the heap with this branch.
+2. HIGH measured: host_timer(ms) uncapped (timer.c:24-25): 30-day timer -> setTimeout overflow -> 1 ms -> 847 timer_fire/s for the timer's life (Chromium ~250/s). Fix: cap at 2^31-1.
+3. MEDIUM measured: sleeps >=1.5 ms park twice in Node and ~1 ms late (table 0.5..5 ms); <1 ms -> ~1.2 ms; periodic 100 us/1 ms -> ~830 signals/s; Chromium WebIDL long truncation + 4.2 ms clamp. host.mjs:428, time.c:206-208. Fix: host re-arms while deadline not reached / ceil; message-channel tail; one host deadline.
+4. MEDIUM measured: CPU-time timers (ITIMER_PROF/VIRTUAL, CPU POSIX timers) lost for code without syscalls: 0 SIGPROF in 490 ms loop, expiries dropped. time.c:321-385, proc.c:217. Fix: check in slice_over, or document, or refuse.
+5. MEDIUM read: one armed CPU timer makes every park scan all POSIX timers machine-wide (cpu_armed global, time.c:377-385; cpu_recount on exec/exit). Fix: per-pid count.
+6. MEDIUM read: absolute CLOCK_REALTIME sleeps/timers converted to monotonic once (time.c:194, 497); wrong after NTP step/suspend/offset (5.3 d). Fix: cap waits, re-check host_epoch, rescan on offset change.
+7. LOW-MED measured size: kernel.wasm +10,490 (+6.4%), gz +3,475; programs using localtime/strftime +8.2-9.3 KB each (~86 KB image) yet image has no zone data (UTC); timetest 95 KB + timebench 16 KB in system image. Ship the 5.4c table as a file read on demand, not compiled into libc.
+8. LOW: under #78 TEST_PROGS timetest timebench; test.sh line to test image.
+9. LOW: clock_getres spin once per boot, truthful; fine.
+10. LOW: clock reads ~90% JS clock cost; option D impossible without SAB worker; decision A costs ~35 ns vs B; win is F (fewer internal reads).
+11. LOW: sleep record keyed by timespec address (time.c:186) mixes nested sleeps; clock_t 32-bit wrap 2,147 s CPU; tz.c accepts absolute/../ TZ in set-user-ID programs (glibc ignores); dead host_timer(-1).
+Fine: firmware change cost ~0, fixes starvation, no kgen/kdue bug; dispatch +1-2 ns; 64-bit time OK, saturation; static tables small, timers freed on delete/exec/exit; permissions EPERM; CPU clocks include current stretch.

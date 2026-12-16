@@ -1,0 +1,7 @@
+function t(n, f) { try { console.log(n, JSON.stringify(f())); } catch (e) { console.log(n, 'threw', e && e.name, e && e.message); } }
+t('apply hole reads proto (expect "P")', function () { Array.prototype[1] = 'P'; try { return (function () { return arguments[1]; }).apply(null, [0, , 2]); } finally { delete Array.prototype[1]; } });
+t('Reflect.apply hole reads proto (expect "P")', function () { Array.prototype[1] = 'P'; try { return Reflect.apply(function () { return arguments[1]; }, null, [0, , 2]); } finally { delete Array.prototype[1]; } });
+t('eval var vs caller const (expect SyntaxError)', function () { const cc = 1; try { eval("var cc = 2"); } catch (e) { return e.name; } return cc; });
+t('concat wrap length', function () { var s = []; s.length = 4294967294; try { var r = s.concat([1, 2, 3]); return ['no throw', r.length, Object.keys(r)]; } catch (e) { return e.name; } });
+t('arr.length after named 4294967295 via push internal', function () { var r = [].concat(Object.assign([], { length: 4294967295 }), ['z']); return [r.length, Object.keys(r), r[0]]; });
+(async function () { var l = []; var it = { [Symbol.asyncIterator]() { return { next() { return Promise.resolve({ done: false, value: 1 }); }, return() { l.push('ret'); return Promise.resolve({ done: true }); } }; } }; try { for await (var x of it) throw new Error('AW2'); } catch (e) { l.unshift(e.message); } console.log('for await async iter (expect [AW2,ret])', JSON.stringify(l)); })();

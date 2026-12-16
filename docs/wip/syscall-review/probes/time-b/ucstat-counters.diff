@@ -1,0 +1,46 @@
+diff --git a/boot/host.mjs b/boot/host.mjs
+index d89c48e..7205bd9 100644
+--- a/boot/host.mjs
++++ b/boot/host.mjs
+@@ -141,6 +141,7 @@ export function checkSupport() {
+ // onSelection(text): text selected in UC.OS, for the computer's primary selection.
+ export async function boot({ kernel, initrd, cmdline = '', screen = null, log = () => {}, onIdle = () => {}, onFrame = () => {}, onPointerLock = () => {}, onClipboard = () => {}, onSelection = () => {}, debug = false, extend = null, store = null, storeFlags = 0, sound = {}, net = {}, remote = (url) => fetch(url) }) {
+   const dec = new TextDecoder();
++  const S = globalThis.__ucstat = { kfire: 0, ktimerset: 0, kover: 0, parkTimed: 0, parkYield: 0, parkOther: 0 };
+   // Arenas: memories for the contents of large files, made and dropped when the kernel asks.
+   // The Node tools can set the kernel's parameter from the environment: UCOS_ARENA=0 turns
+   // arenas off, UCOS_ARENA=MIN,CHUNK,CAP,MAX,CMIN,GROW,SPARE sets them (kernel/arena.c).
+@@ -277,11 +278,12 @@ export async function boot({ kernel, initrd, cmdline = '', screen = null, log =
+     // A process that keeps yielding would starve a setTimeout (see sleepers), so each yield
+     // also fires the kernel's timer when it is due.
+     timer(ms) {
++      S.ktimerset++; if (ms > 2147483647) S.kover++;
+       clearTimeout(ktimer);
+       const g = ++kgen;
+       kdue = -1;
+       if (ms < 0) return;
+-      const fire = () => { if (g === kgen) { kgen++; kdue = -1; clearTimeout(ktimer); k.timer_fire(); } };
++      const fire = () => { if (g === kgen) { kgen++; kdue = -1; clearTimeout(ktimer); S.kfire++; k.timer_fire(); } };
+       if (ms === 0) yieldTask(fire);
+       else { kdue = performance.now() + ms; kfire = fire; ktimer = setTimeout(() => { turn(); fire(); }, ms); }
+     },
+@@ -421,6 +423,7 @@ export async function boot({ kernel, initrd, cmdline = '', screen = null, log =
+       if (!alive()) throw EXIT;
+       k.proc_account(pid, performance.now() - P.t0);
+       const ms = k.block_timeout(pid);
++      if (ms > 0) S.parkTimed++; else if (ms === 0) S.parkYield++; else S.parkOther++;
+       if (ms !== -2) await new Promise((resolve) => { // -2: do not wait (a signal handler is to run)
+         P.wake = resolve;
+         const fire = () => { if (P.wake === resolve) { P.wake = null; resolve(); } };
+diff --git a/tools/run.mjs b/tools/run.mjs
+index da9348f..73ef258 100644
+--- a/tools/run.mjs
++++ b/tools/run.mjs
+@@ -20,6 +20,7 @@ const missing = checkSupport();
+ if (missing.length) { console.error('missing: ' + missing.join(', ')); process.exit(2); }
+ // --store=FILE keeps the file system in FILE across runs (boot/store.mjs); --store-crash=N stops after N storage writes
+ const store = opt('store', null) && await openStore({ kind: 'file', fs, path: opt('store'), crashAfter: Number(opt('store-crash', 0)), quota: Number(opt('quota', 0)), reportQuota: Number(opt('quota-report', 0)), log: (s) => process.stdout.write(s) });
++if (process.env.UCSTAT) process.on('exit', () => console.error('UCSTAT ' + JSON.stringify(globalThis.__ucstat)));
+ const sys = await boot({
+   kernel: fs.readFileSync(root + opt('build', 'build') + '/kernel.wasm'),
+   initrd: fs.readFileSync(root + opt('build', 'build') + '/initrd.tar'),

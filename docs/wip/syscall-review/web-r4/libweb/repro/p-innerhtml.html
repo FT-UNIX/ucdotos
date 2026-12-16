@@ -1,0 +1,7 @@
+<body><div id=g><div id=p><span id=t>x</span></div></div>
+<script>
+var t = document.getElementById('t');
+t.addEventListener('click', function () { document.body.appendChild(t); document.getElementById('g').innerHTML = ''; });
+t.click();
+console.log('done');
+</script>

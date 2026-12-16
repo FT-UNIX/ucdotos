@@ -1,0 +1,7 @@
+<script>
+var urls = ['file://sysrev-work/web4-a/repro/secret.txt','FILE://sysrev-work/web4-a/repro/secret.txt','file:sysrev-work/web4-a/repro/secret.txt','fIlE:/sysrev-work/web4-a/repro/secret.txt','file:%2fsysrev-work/web4-a/repro/secret.txt'.replace('%2f/','%2f'),
+ 'sysrev-work/web4-a/repro/secret.txt','secret.txt','./secret.txt','//sysrev-work/web4-a/repro/secret.txt',' file://sysrev-work/web4-a/repro/secret.txt','\\tfile://sysrev-work/web4-a/repro/secret.txt','\\\\secret.txt',
+ 'file://localhostsysrev-work/web4-a/repro/secret.txt','data:text/plain,hello','about:blank','file://sysrev-work/web4-a/repro/','x-file://sysrev-work/web4-a/repro/secret.txt','file://sysrev-work/web4-a/repro/secret.txt?x#y', '\\u0000file://sysrev-work/web4-a/repro/secret.txt', 'blob:file://sysrev-work/web4-a/repro/secret.txt', 'view-source:file://sysrev-work/web4-a/repro/secret.txt', 'jar:file://sysrev-work/web4-a/repro/secret.txt'];
+for (var u of urls) { var r = __fetch(u); console.log(JSON.stringify(u) + ' -> ' + r.status + ' ' + JSON.stringify(r.body.slice(0,40)) + ' err=' + r.error); }
+fetch('secret.txt').then(r=>r.text()).then(t=>console.log('promise ' + t), e=>console.log('rej ' + e));
+</script>

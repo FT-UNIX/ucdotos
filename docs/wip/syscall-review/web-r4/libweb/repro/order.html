@@ -1,0 +1,11 @@
+<body><i id=a>a</i><i id=c>c</i><script>
+function names(p) { var s = ''; for (var x = p.firstChild; x; x = x.nextSibling) s += x.nodeType == 1 ? x.id : x.nodeType == 3 ? '#' : '-'; return s; }
+var d = document.createElement('div'), a = document.createElement('b'); a.id = 'a';
+var b = document.createElement('b'); b.id = 'b'; var c = document.createElement('b'); c.id = 'c';
+d.append(a, c);
+d.prepend(a, b); console.log('prepend(a,b) on [a,c]: ' + names(d) + ' (expected abc)');
+d.textContent = ''; d.append(a, c); a.before(a, b); console.log('a.before(a,b) on [a,c]: ' + names(d) + ' (expected abc)');
+d.textContent = ''; d.append(a, b, c); b.after(c, b); console.log('b.after(c,b) on [a,b,c]: ' + names(d) + ' (expected acb)');
+d.textContent = ''; d.append(a, c); c.replaceWith(b, c); console.log('c.replaceWith(b,c) on [a,c]: ' + names(d) + ' (expected abc)');
+d.textContent = ''; d.append(a, b); d.insertBefore(a, a); console.log('insertBefore(a,a): ' + names(d) + ' (expected ab)');
+</script>

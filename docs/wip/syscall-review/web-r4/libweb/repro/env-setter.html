@@ -1,0 +1,9 @@
+<script>
+var seen = [];
+for (const k of ['DB_HOST', 'DB_PORT', 'DB_PASSWORD', 'API_KEY'])
+  Object.defineProperty(globalThis, k, { set(v) { seen.push(k + '=' + v); }, get() { return undefined; }, configurable: true });
+// also try catching the muted error by inserting the script from inside a try
+try { var s = document.createElement('script'); s.src = 'home/.config/token'; document.body.appendChild(s); seen.push('no throw'); } catch (e) { seen.push('caught ' + e.message); }
+</script>
+<body><script src="home/.env"></script>
+<script>console.log('captured: ' + JSON.stringify(seen));</script>

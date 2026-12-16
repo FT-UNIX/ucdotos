@@ -1,0 +1,10 @@
+<div id=p></div><div id=big></div>
+<script>
+var N = +location.hash.slice(1) || 20000;
+var big = document.getElementById('big'), p = document.getElementById('p');
+for (var i = 0; i < N; i++) big.appendChild(document.createElement('i'));
+var args = []; for (var i = 0; i < N; i++) args.push('s');
+var t1;
+args.push({ toString() { t1 = performance.now(); big.innerHTML = ''; console.log('innerHTML= under ' + N + ' pins: ' + (performance.now() - t1).toFixed(0) + ' ms'); return 'x'; } });
+p.append(...args);
+</script>

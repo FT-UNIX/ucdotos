@@ -1,0 +1,12 @@
+<div id=d><b id=t>x</b></div>
+<script>
+document.getElementById('t').addEventListener('click', function (e) {
+  e.target.remove();
+  Object.defineProperty(e, 'target', {value: null}); Object.defineProperty(e, 'currentTarget', {value: null});
+  e.target = null; e.currentTarget = null;
+  var g; for (var i = 0; i < 300000; i++) g = {a: [i]};
+});
+document.getElementById('t').addEventListener('click', function (e) { console.log('second'); });
+document.getElementById('t').click();
+console.log('end');
+</script>

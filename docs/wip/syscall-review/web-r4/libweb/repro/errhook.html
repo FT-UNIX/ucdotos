@@ -1,0 +1,12 @@
+<script>
+var seen=[];
+var RE = ReferenceError;
+for (const P of [Error.prototype, ReferenceError.prototype, Object.prototype]) {
+  for (const k of ['message','stack','name','fileName','lineNumber']) {
+    try { Object.defineProperty(P, k, { set(v){ seen.push(k+'='+v); }, get(){ return 'x'; }, configurable: true }); } catch (e) { console.log('def fail ' + e); }
+  }
+}
+globalThis.ReferenceError = function(m){ seen.push('ctor:'+m); return new RE(m); };
+</script>
+<script src="home/.config/token"></script>
+<script>console.log('captured: ' + JSON.stringify(seen));</script>

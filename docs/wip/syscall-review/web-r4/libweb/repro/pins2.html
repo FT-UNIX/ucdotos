@@ -1,0 +1,10 @@
+<div id=p></div><div id=big></div>
+<script>
+var N = +location.hash.slice(1) || 20000;
+var big = document.getElementById('big'), p = document.getElementById('p');
+big.innerHTML = '<i></i>'.repeat(N);
+var kids = Array.from(big.childNodes);
+var args = []; for (var i = 0; i < N; i++) args.push('s');
+args.push({ toString() { var t1 = performance.now(); for (var k of kids) k.textContent = ''; console.log(N + ' textContent= calls under ' + N + ' pins: ' + (performance.now() - t1).toFixed(0) + ' ms'); return 'x'; } });
+p.append(...args);
+</script>

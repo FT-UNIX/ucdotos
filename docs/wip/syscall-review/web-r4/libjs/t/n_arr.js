@@ -1,0 +1,21 @@
+function t(n, f) { try { console.log(n, JSON.stringify(f())); } catch (e) { console.log(n, 'threw', e.name, e.message); } }
+t('concat wrap (expect RangeError)', function () { var s = []; s.length = 4294967294; var r = s.concat([1,2,3]); return [r.length, Object.keys(r)]; });
+t('concat wrap2', function () { var s = []; s.length = 4294967295; var r = [].concat(s, [7]); return [r.length, Object.keys(r).slice(0,5)]; });
+t('push at max (expect RangeError)', function () { var a = []; a.length = 4294967295; a.push(1); return a.length; });
+t('splice big', function () { var a = []; a[4294967294] = 1; var r = a.splice(4294967290, 10, 'x', 'y'); return [a.length, r.length, Object.keys(a)]; });
+t('unshift big', function () { var a = []; a[4294967293] = 1; try { a.unshift(1, 2, 3); } catch (e) { return [e.name, a.length, Object.keys(a)]; } return a.length; });
+t('reverse sparse', function () { var a = []; a[0] = 'a'; a[1e9] = 'b'; a.reverse(); return [a[0], a[1e9], Object.keys(a)]; });
+t('copyWithin sparse', function () { var a = []; a[5] = 1; a[1e9] = 2; a.copyWithin(1e9 - 10, 0, 20); return Object.keys(a); });
+t('sort sparse', function () { var a = []; a[3e9] = 1; a[5] = 2; a[1e5] = 0; a.sort(); return [Object.keys(a), a.length]; });
+t('lastIndexOf sparse', function () { var a = []; a[4e9] = 7; a[3] = 7; return [a.lastIndexOf(7), a.indexOf(7), a.includes(undefined)]; });
+t('proto index skip', function () { var a = []; a.length = 1e9; Array.prototype[5e8] = 'P'; var r = a.indexOf('P'); var j = []; a.forEach(function (v, i) { j.push(i); }); delete Array.prototype[5e8]; return [r, j]; });
+t('callback adds ahead', function () { var a = []; a.length = 1e9; a[10] = 1; var seen = []; a.forEach(function (v, i) { seen.push(i); if (i == 10) a[5e8] = 2; }); return seen; });
+t('callback adds proto ahead', function () { var a = []; a.length = 1e9; a[10] = 1; var seen = []; a.forEach(function (v, i) { seen.push(i); if (i == 10) Object.prototype[6e8] = 3; }); delete Object.prototype[6e8]; return seen; });
+t('getter adds ahead', function () { var a = []; a.length = 1e9; Object.defineProperty(a, 10, { get() { a[7e8] = 9; return 1; }, configurable: true }); return a.join('').length > 0 ? a.indexOf(9) : -2; });
+t('frozen len', function () { var a = [1,2,3]; Object.defineProperty(a, 'length', {writable:false}); try { a[5] = 1; } catch (e) { return e.name; } return [a.length, a[5]]; });
+t('length RO strict push', function () { 'use strict'; var a = [1]; Object.defineProperty(a, 'length', {writable:false}); try { a.push(2); } catch (e) { return [e.name, a.length, a[1]]; } return 'no'; });
+t('setter on proto index', function () { var got; Object.defineProperty(Array.prototype, 3, { set(v) { got = v; }, configurable: true }); var a = [0,1,2]; a[3] = 'S'; delete Array.prototype[3]; return [got, a.length, 3 in a]; });
+t('literal ignores proto setter', function () { var got; Object.defineProperty(Array.prototype, 0, { set(v) { got = v; }, configurable: true }); var a = [5]; var m = [1].map(x => x); delete Array.prototype[0]; return [got, a[0], m[0]]; });
+t('del then pack', function () { var o = {}; for (var i = 0; i < 100; i++) o['k' + i] = i; for (var i = 0; i < 90; i++) delete o['k' + i]; o.z = 1; return [Object.keys(o).length, o.k95, o.z]; });
+t('delete in for-in', function () { var o = {}; for (var i = 0; i < 40; i++) o['k' + i] = i; var s = []; for (var k in o) { s.push(k); for (var j = 0; j < 40; j++) delete o['k' + j]; } return s; });
+t('arguments delete re-add', function () { function f(a, b) { delete arguments[0]; arguments[0] = 5; return [a, arguments[0], arguments.length]; } return f(1, 2); });

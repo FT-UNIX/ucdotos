@@ -1,0 +1,4 @@
+<body><p>x</p><script>
+document.body.append('a', { toString: function () { document.body.textContent = ''; return 'b'; } });
+console.log('survived ' + document.body.childNodes.length);
+</script>

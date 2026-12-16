@@ -1,0 +1,11 @@
+<script>
+var seen=[];
+for (const C of [ReferenceError, SyntaxError, TypeError, RangeError, Error])
+  Object.defineProperty(C.prototype, 'name', { get(){ seen.push(C.name + ': ' + String(this.message) + ' | stack=' + String(this.stack)); return 'E'; }, configurable: true });
+</script>
+<script src="home/passwd"></script>
+<script src="home/env"></script>
+<script src="home/ini"></script>
+<script>
+for (var s of seen) console.log('captured: ' + s);
+</script>

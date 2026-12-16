@@ -1,0 +1,8 @@
+<div id=d><b id=t>x</b></div>
+<script>
+var t = document.getElementById('t'), depth = 0;
+t.addEventListener('click', function (e) { depth++; if (depth < 90) t.click(); var g; for (var i = 0; i < 2000; i++) g = {a: [i]}; });
+t.addEventListener('click', function (e) { e.seen = (e.seen || 0) + 1; var g; for (var i = 0; i < 2000; i++) g = {a: [i]}; });
+t.click();
+console.log('depth ' + depth);
+</script>
