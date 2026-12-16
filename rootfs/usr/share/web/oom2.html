@@ -1,0 +1,8 @@
+<!doctype html><title>oom2</title><body><p id=p>attributes outside the counted heap</p><script>
+var s = 'x'; while (s.length < (1 << 24)) s += s;
+var n = 0;
+try {
+  for (; n < 124;) { var e = document.createElement('div'); e.setAttribute('data-x', s); document.body.appendChild(e); n++; console.log('attribute copies: ' + n + ' (' + n * 16 + ' MiB)'); }
+} catch (err) { console.log('caught: ' + err); }
+</script>
+<script>console.log("loop ended without a failure at " + n + " copies");</script>
