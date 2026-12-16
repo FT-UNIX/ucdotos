@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 /* sh: start-up, the read-eval loop, variables, functions, aliases, history. */
 #include "sh.h"
+#include <signal.h>
 
 char *shell_name = "sh";
 static struct frame top_frame;
@@ -392,6 +393,11 @@ static void source_if_exists(const char *path) {
 }
 
 int main(int argc, char **argv) {
+  { /* builtins write in this process: a closed pipe must not kill the shell (child_sigs in builtin.c) */
+    struct sigaction old;
+    if (!sigaction(SIGPIPE, NULL, &old) && old.sa_handler == SIG_IGN) sigpipe_ign_at_start = 1;
+    signal(SIGPIPE, SIG_IGN);
+  }
   extern char **environ;
   for (char **e = environ; e && *e; e++) {
     char *eq = strchr(*e, '=');

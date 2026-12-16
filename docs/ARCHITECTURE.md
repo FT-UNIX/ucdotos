@@ -37,7 +37,8 @@ Design choices behind this (all made by the owners, see DECISIONS.md):
 - one thread, direct wasm-to-wasm system calls, JSPI for blocking ("hybrid": a Worker
   path for CPU-heavy programs is planned and not built);
 - a separate memory per process, bridged by a wasm copy shim;
-- `spawn` instead of `fork`, with fork kept possible for later;
+- `spawn` as the way to start programs; `fork` through a build-time stack transform, for
+  the programs that are built with it (section 5);
 - Linux-shaped system calls;
 - the window manager is an ordinary program, the kernel only exposes devices.
 
@@ -56,6 +57,9 @@ Design choices behind this (all made by the owners, see DECISIONS.md):
    |---|---|
    | `log(ptr, len)` | console output (kprintf, and writes to /dev/console) |
    | `spawn(pid, ptr, len, cacheable)` | instantiate the wasm program stored at ptr..ptr+len in kernel memory as process pid |
+   | `exec(pid, ptr, len, cacheable)` | `execve`: replace the instance of process pid with the program at ptr..ptr+len; the old stack is dropped when it next waits (section 5) |
+   | `clone(ppid, cpid)` | `pclone`: make process cpid as a copy of ppid's instance (memory and exported mutable globals), inside the parent's system call; it later starts at `__fork_child` |
+   | `migrate(pid, ptr, n)` | `pmigrate`: the same pid goes on in a new instance holding only the n (start, length) ranges listed at ptr; it starts at `__migrate_resume` |
    | `wake(pid)` | resume a process parked in `block()` |
    | `reap(pid)` | the process slot was freed; drop its instance |
    | `now()` | monotonic milliseconds (`performance.now()`) |
@@ -68,6 +72,7 @@ Design choices behind this (all made by the owners, see DECISIONS.md):
    | `pointer_lock(on)` | the window manager captured (1) or released (0) the mouse (`EVIOCGRAB`); the page locks or unlocks the browser's pointer (section 10) |
    | `timer(ms)` | call the kernel export `timer_fire` in ms milliseconds (0: on the next turn of the event loop; below 0: cancel). One timeout at a time; each call replaces the last |
    | `hn_caps hn_open hn_send hn_done hn_more hn_close` | the host half of `/dev/hostnet` (`boot/hostnet.mjs`): DNS, HTTP through `fetch()`, and under Node real TCP. See NETWORKING.md |
+   | `store_kick store_fetch store_wipe` | the host half of persistence (`boot/store.mjs`): the kernel has changes to drain, needs the contents of a stored file, or was told to wipe the store. Without a store they do nothing (section 7) |
    | `clip_out(p, n, flags)` | a piece of text from `/dev/hostclip` for the computer's clipboard (flags: 1 first piece, 2 last, 4 cancel); the host joins the pieces and calls the `onClipboard(text)` option of `boot()` (section 11) |
 
 3. Copies the initrd (a ustar archive) and the command line into kernel memory with the
@@ -271,14 +276,101 @@ The host tells the kernel how long a process ran each time it parks
   -pgid, and `WNOHANG`; other option bits are ignored and `rusage` is not filled.
   Status encoding as on Linux: `(code & 0xff) << 8` for an exit, the signal number for a
   kill or crash.
-- **No signals.** `kill(pid, sig)` terminates the target (status = sig). Signal 0 only
-  tests. A signal number outside 0..64 is `EINVAL`. `pid` must be positive: process
-  groups (`kill(0)`, `kill(-pgid)`) are not supported and give `ESRCH`. The libc's
-  `signal()` records handlers that are never called.
-- **Job control, minimal**: `setpgid`, `getpgid`, `setsid`, and the tty's foreground
-  group (section 8). When the last process of a group is freed, any terminal whose
-  foreground group it was forgets it (foreground group 0).
-- There are no users or permissions. `getuid` returns 1000.
+- **Signals** (`kernel/signal.c`, `libc/src/signal.c`). Nothing can interrupt running
+  WebAssembly, so a signal reaches a program only when it enters the kernel. Default
+  actions (terminate, stop, continue, ignore) happen in the kernel at once, when the
+  signal is sent, unless it is blocked. A signal with a handler is made pending and the
+  target is "kicked": its system call counter is moved so that its next call takes the
+  out-of-line time-slice check, which sees the kick. The hot path of `syscall_pid` is
+  unchanged. That call (or a blocking call, from `block()`) returns `-ERESTARTSYS` with
+  "do not wait"; the libc's wrapper asks for the signal with the private call `sigtake`
+  (521), runs the handler on the program's own stack, restores the mask and makes the call
+  again. A call that was blocked when the signal came then fails with `EINTR`, unless every
+  handler that ran had `SA_RESTART` (and the call is not a sleep). A loop with no system
+  call never sees a signal.
+  Calls: `rt_sigaction`, `rt_sigprocmask`, `rt_sigpending`, `rt_sigsuspend`, `kill`
+  (pid > 0, 0 for the caller's group, -1 for everyone but init and the caller, < -1 for a
+  group), `tgkill`, `setitimer`/`getitimer` (`ITIMER_REAL` only, checked when the process
+  blocks and at the time-slice check, so a pure compute loop never sees it). A child's exit
+  sends `SIGCHLD` to its parent (with `SA_NOCLDWAIT` or an ignored `SIGCHLD` the child is
+  freed at once). Stopped processes (`SIGSTOP`, `SIGTSTP`) are reported by `wait4` with
+  `WUNTRACED`, continued ones with `WCONTINUED`. execve resets handlers to the default and
+  keeps ignored signals, the mask and pending signals.
+- **Job control**: `setpgid`, `getpgid`, `setsid`, the tty's foreground group (section 8),
+  stop and continue. When the last process of a group is freed, any terminal whose
+  foreground group it was forgets it (foreground group 0). The kernel does not generate
+  `SIGTTIN` and `SIGTTOU`.
+- Credentials: real, effective, saved and file-system uid and gid, supplementary groups,
+  umask and the chroot directory, inherited by `spawn` and by a clone. The first process
+  starts as root (uid 0); the set*id calls follow Linux's rules. See "Users" below.
+
+### Users, groups and the session (`bin/init.c`, `libc/src/pwd.c`, `bin/su.c`, `bin/sudo.c`)
+
+- `/etc/passwd` has `root` (0), `user` (1000) and `nobody`; `/etc/group` has `root`, `tty`
+  (5), `audio` (29), `video` (44), `users` (100), `input` (101), `user` and `nogroup`. The
+  desktop user is in audio, video, users and input. The libc reads them (`getpwnam`,
+  `getpwuid`, `getgrnam`, `getgrouplist`, `initgroups`, ...).
+- `init` runs as root. It starts `routerd` as root (a system service), then makes
+  `/run/user/UID` for the desktop user and starts the sound server and every stage of the
+  desktop as that user (groups, group, then user, through `fork_call`), with
+  `XDG_RUNTIME_DIR` set, the way a display manager does on Linux. `init PROGRAM ARGS` runs
+  one program as the desktop user (for tests), `init --root PROGRAM ARGS` as root.
+- Per-user services put their sockets in `$XDG_RUNTIME_DIR` (`/run` when the variable is
+  not set, as for a test run as pid 1): `audiod.sock`, `clip.sock`, `wm.sock`.
+- **Entitled sessions.** UC.OS has no passwords. Whether this session may become root is
+  decided at boot: the boot parameter `ucos.admin=1` (the page passes it only when the
+  server that serves the page says so, with `<meta name="ucos-admin" content="1">`; the
+  address bar cannot set it). The kernel honours the set-user-ID and set-group-ID bits of
+  a program only in an entitled session. `su` and `sudo` are installed set-user-ID root:
+  entitled, they switch without asking; not entitled, they run as the caller and refuse.
+  Root may always switch to anyone.
+
+### Fork, exec and migration (`kernel/fork.c`, `libc/src/fork.c`, `tools/wasmfork.c`)
+
+A WebAssembly call stack lives inside the engine and cannot be read or copied. Fork is
+built from three pieces:
+
+- **The clone primitive**, the private call `pclone` (520, flags 0). The kernel copies the
+  process entry: the same open file descriptions with their close-on-exec flags, cwd,
+  process group, session, name, argument blob, signal dispositions and mask; no pending
+  signals and no timer. Inside the same call the host (`boot/host.mjs`) makes a new
+  instance of the caller's module with a copy of the caller's memory (same size) and the
+  caller's values in every exported mutable global (the build exports `__stack_pointer`
+  for this), then later calls the child's export `__fork_child`. Nothing else runs in
+  between, so a parent cannot die halfway. The parent gets the child's pid.
+- **The stack transform**, `tools/wasmfork.c`, run by the build after linking on every
+  program whose directory holds a file named `USE_FORK` (today only `bin/forktest/`).
+  It finds the functions that can be on the stack when fork happens, wraps each body in a
+  `try_table` that saves its locals and the call site into a frame in linear memory when
+  the "fork" exception passes, and adds a second copy of each that rewinds: it reloads its
+  locals and jumps back to the saved call site. When fork is not called, only a store of
+  the call site number per call runs. It stops with a message on SIMD, atomics, tail
+  calls and a few other features that clang -O2 does not produce for this tree.
+- **The libc** (`libc/src/fork.c`): `fork()` throws, which unwinds the stack to
+  `__fork_catch` (where `crt0` runs `main` when fork is linked) while every frame is
+  saved, calls `pclone`, and both processes rewind from the saved frames: the parent with
+  the child's pid, the child with 0. `vfork()` is `fork()` (a copy, not shared memory).
+  In a program built without the transform both fail with `ENOSYS`. `fork_call(fn, arg)`
+  works in every program: the child starts fresh and runs `fn(arg)`, then exits.
+
+**execve** (221): same pid, a new program. Descriptors without close-on-exec stay; the
+host drops the old instance, so the call never returns to it (it returns `-ERESTARTSYS`
+and the old stack is thrown away when it asks to wait). The path must be a regular file
+starting with the wasm magic (`ENOEXEC`). The libc has the `exec*` family and
+`posix_spawn` (built on `spawn`; file actions open, close and dup2; attributes
+SETPGROUP, SETSIGMASK, SETSIGDEF).
+
+**Migration**, the private call `pmigrate` (522, ranges, n, flags 0): the process goes on in
+a new instance of its module whose memory has the same size but holds only the listed
+ranges of the old one, at the same addresses, so every pointer stays valid; the rest is
+zero and costs the browser nothing until written. Same pid and kernel state, no
+`SIGCHLD`. All or nothing: on failure the old instance goes on. On success the new instance
+starts at the export `__migrate_resume`. It exists to give back memory that wasm cannot
+shrink (`__migrate_ranges` and `__malloc_holes` in the libc list the live ranges).
+
+Measured under Node on 2026-11-26 (this machine, quiet): `clonetest bench` with a
+1.1 MiB memory, clone 120 us best and 192 us median, clone plus wait 139 / 240 us; a
+migration keeping 2 MiB of an 11 MiB memory paused the program for about 2 ms.
 
 ## 6. Memory
 
@@ -306,33 +398,75 @@ The host tells the kernel how long a process ran each time it parks
 - There is no shared memory between processes. Pixels and data move by copying through
   sockets and pipes.
 
-## 7. Files and devices (`kernel/vfs.c`, `kernel/dev.c`)
+## 7. Files and devices (`kernel/vfs.c`, `kernel/fs_sys.c`, `kernel/procfs.c`, `kernel/store.c`, `kernel/dev.c`)
 
-- One in-memory tree of `struct inode` (name up to 63 bytes, children as a linked list).
-  Paths up to 255 bytes. No symlinks, no hard links, no permissions, no mount points.
-  Creating a name longer than 63 bytes is `ENAMETOOLONG`. An empty path names nothing
-  (`ENOENT`), as on Linux; a relative path with a directory descriptor that is not a
-  directory is `ENOTDIR`.
+The full reference for the file system is `docs/VFS-NOTES.md`; persistence is
+`docs/PERSISTENCE.md`. In short:
+
+- One in-memory tree of `struct inode`. Names up to 255 bytes, paths up to 4096 bytes
+  for file system calls (255 for the program path of `spawn` and `execve`). Symbolic
+  links (at most 40 per walk, then `ELOOP`), hard links (not for directories), FIFO and
+  socket nodes (a FIFO cannot be opened yet: `ENXIO`), `chroot`, no mount points. An empty
+  path names nothing (`ENOENT`), as on Linux; a relative path with a directory descriptor
+  that is not a directory is `ENOTDIR`.
+- **Modes, owners, times.** All 12 mode bits, uid and gid are stored and reported. New
+  files get the caller's fsuid and fsgid, the mode minus the umask (022 by default,
+  inherited), and the directory's group under set-group-ID. Times have nanoseconds (packed
+  into 8 bytes inside the kernel), from the host clock, strictly increasing; atime follows
+  "relatime" without the 24-hour rule. Files from the image keep the tar's mode, owner and
+  mtime. `utimensat` sets the times it is given.
+- **Permissions are enforced.** One switch, `VFS_ENFORCE_DEFAULT` in `kernel/kernel.h`,
+  is 2: full owner, group and other checks on open, create, unlink, search, exec,
+  utimensat, chmod and chown, with the sticky bit; root (uid 0) passes, as on Linux.
+  Level 1 only refuses to run a file with no execute bit; level 0 refuses nothing. The
+  image belongs to root and only root may write to it, except `/home/user` (uid and gid
+  1000); `/root` is 0700, `/var/tmp` 1777; `/tmp` is 1777. Devices: `/dev/fb0` root:video
+  0660, `/dev/input/event0` root:input 0660, `/dev/dsp` root:audio 0660, `/dev/console`
+  root:tty 0622, `/dev/hostnet` root 0600 (only the router uses it), `/dev/hostclip` 0666
+  (an open question for the owners: any user can read the browser's clipboard through
+  it).
+- **Locks**, advisory: `flock` (owned by the open file), POSIX record locks with byte ranges
+  (owned by the process; a wait that would close a circle of waiting processes is
+  `EDEADLK`), OFD locks.
+- **`/proc`** (`kernel/procfs.c`): `/proc/self`, `/proc/PID/` (`fd/N` magic links, `exe`,
+  `cwd`, `cmdline`, `comm`, `status`, `mounts`), `cpuinfo`, `meminfo`, `mounts`, `uptime`,
+  `version`, `filesystems`, and `/proc/ucos-store` (the store's state; PERSISTENCE.md).
+  `/dev/fd`, `/dev/stdin`, `/dev/stdout`, `/dev/stderr`, `/dev/tty`, `/dev/random`,
+  `/dev/shm` exist.
 - **Inode lifetime.** An inode has a name (`nlink`) and references (`refs`: open files,
   working directories, a bound socket). Unlinking takes the name away; the inode and its
   data are freed when both are gone. An unlinked file stays readable through open
   descriptors. An unlinked directory becomes its own parent: `..` inside it stays put,
   nothing can be created in it (`ENOENT`), `getcwd` there is `ENOENT`, and removing or
   renaming it again is `ENOENT`.
-- Directories are linked lists: looking up, creating and listing cost time linear in
-  the number of entries, so filling one directory with n entries costs n^2. Measured on
-  2026-11-26 under Node: creating one file in a directory of 2,500 entries takes about
-  80 us, in one of 40,000 about 1.6 ms; listing 40,000 entries with 1 KiB `getdents64`
-  buffers takes 0.76 s (each call walks the list from the start).
+- Each directory has a hash table; directories of up to 16 entries are searched by length
+  and bytes without hashing. Lookups and creates stay flat: about 1.3 us per create at
+  50,000 entries (VFS-NOTES.md). The path walk has a fast loop for plain components and
+  hands anything else (".", "..", a link, `/proc`, a trailing slash) to the full walk.
 - At boot the kernel walks the initrd (ustar) and creates inodes whose data pointers
   point into the archive. A file is copied to the heap the first time it is written.
   The loader stops at the first entry whose size runs past the end of the archive, and
-  ignores `.` and `..` path components.
+  ignores `.` and `..` path components. Symbolic links, hard links, modes, owners and
+  times in the tar arrive as such (the build makes every file uid 0, gid 0).
 - File sizes and offsets are 32-bit. `lseek` refuses results above 2^31 - 1 (`EINVAL`),
   and the heap refuses any single block above 2 GiB, so a write or `ftruncate` that
   would need more fails with `ENOSPC`. Up to that, a file takes as much kernel memory as
   its size (sparse regions are real zeros), and kernel memory never shrinks.
-- **Nothing persists.** A reload starts from the same image.
+- **Persistence** (`kernel/store.c`, `boot/store.mjs`, design (a) of PERSISTENCE.md).
+  The kernel keeps the truth in memory and notes what changed; the host drains the
+  changes in batches into the browser's IndexedDB (under Node, one append-only log file:
+  `tools/run.mjs --store=FILE`). The stored layer lies over the image: at boot only the
+  metadata is read, contents arrive on first open, and a newer image updates every file
+  the user has not changed. Write-behind delay 0.5 s; `fsync`, `fdatasync`, `syncfs` and
+  `sync` wait until the data is stored (park-and-retry). When the browser refuses a batch
+  for lack of room, nothing is lost (the changes are queued again), writes to stored files
+  fail with `ENOSPC`, and deleting files frees room; the bar shows "disk N%" from
+  `/proc/ucos-store`. One tab at a time: a tab boots only while it holds the Web Lock
+  `ucos-store`; a second tab waits and says why, and boots when the first one closes
+  (`?nostore` boots at once, without storage). A store written before users existed gets
+  the image's owners for image files once (record `O` marks a store written with users). `?reset` on the page wipes the store, `?nostore` boots without it.
+  Remote files are never stored (they come back from the server); files dropped on the
+  page are stored like any other user file.
 - `struct file` has reference counts, flags, an offset and a `struct fops`
   (`read write poll close ioctl`). Regular files, directories (`getdents64`), devices,
   pipes, sockets and ptys all go through it. `poll(file, add_waiter)` returns the ready
@@ -355,7 +489,8 @@ The host tells the kernel how long a process ran each time it parks
 | `/dev/dsp` | sound output, in the shape of OSS (section 15) |
 | `/dev/hostnet` | the router's way out of the machine, through the host (section 16) |
 | `/dev/hostclip` | the clipboard's link to the computer's clipboard (section 11), at most 1 MiB each way. In: text pasted into the page with Ctrl+V; `ioctl(FIONREAD)` gives the waiting paste's size, one read takes it whole (`EINVAL` with less room), then it is gone; a newer paste replaces an unread one; the host fills it with `hostclip_buf` and `hostclip_ready`. Out: one write is one item, handed to the host 1 KiB at a time through the import `host_clip_out`; the page puts it on the computer's clipboard. |
-| `/tmp`, `/run`, `/proc` | empty directories created at boot; `/proc` has nothing in it |
+| `/tmp`, `/run` | empty directories created at boot |
+| `/proc` | process and system information (above) |
 
 **Remote files** (`kernel/remote.c`). Large files the image does not carry (Doom's game
 data) are listed in `/etc/remote-files`, one per line: `PATH SIZE SHA256 URL [gz]`, read
@@ -388,26 +523,30 @@ TIOCGPGRP TIOCSPGRP TIOCGPTN TCFLSH`.
 `ESRCH` otherwise. It does not check that the group is in the caller's session, as
 Linux does.
 
-Ctrl-C (and Ctrl-\\): every process in the tty's foreground group is killed, except a
-session leader, which instead gets a pending flag it reads with `intr()`. That is how a
-shell survives Ctrl-C and can stop its own loops. A pty starts with foreground group 0,
+Ctrl-C (and Ctrl-\\): `SIGINT` (`SIGQUIT`) to every process in the tty's foreground
+group. A session leader whose action for it is the default is not killed: it gets a
+pending flag it reads with `intr()`. That is how a shell survives Ctrl-C and can stop its
+own loops. Ctrl-Z sends `SIGTSTP` when a program set `VSUSP` (off by default; the shell sets
+it for the commands it runs), and never stops a session leader. A pty starts with foreground group 0,
 so whoever starts the shell must `setpgid` the child and `TIOCSPGRP` it (`term` does).
 
-Hangup: when the master closes, every process in the foreground job's session is
-killed, the shell included. When the last slave closes, the master reads end-of-file
+Hangup: when the master closes, every process in the foreground job's session gets
+`SIGHUP`, the shell included. When the last slave closes, the master reads end-of-file
 and polls `POLLHUP`; a terminal emulator closes its window then.
 
-There is no `SIGWINCH`: programs re-read the size when they redraw.
+`TIOCSWINSZ` with a new size sends `SIGWINCH` to the foreground group, as on Linux.
 
 ## 9. Sockets (`kernel/sock.c`)
 
 `AF_UNIX`, `SOCK_STREAM` only: `socket bind listen accept connect`, then `read`,
-`write`, `ppoll`. 512 KiB buffer per direction, backlog 16, short writes, `-EPIPE` when
+`write`, `ppoll`, and `sendto`, `recvfrom`, `sendmsg`, `recvmsg` with flags (`MSG_NOSIGNAL`:
+a send to a peer that is gone gives `EPIPE` without `SIGPIPE`; otherwise such a send
+raises `SIGPIPE`, as on Linux). `connect` does not check write permission on the
+socket file (Linux does). 512 KiB buffer per direction, backlog 16, short writes, `-EPIPE` when
 the peer is gone, `-ECONNREFUSED` with no listener (and when the backlog is full). A bound
 socket keeps its inode alive: unlinking the path while the socket is open is safe. No
 datagrams, no `socketpair`, no `accept4` (set close-on-exec with `fcntl` after `accept`).
-`send` and `recv` on a unix socket are `write` and `read`; `accept` reports the peer as an
-unnamed `AF_UNIX` address.
+`accept` reports the peer as an unnamed `AF_UNIX` address.
 
 `AF_INET` and `AF_PACKET` sockets go to `kernel/inet.c`: `sys_socket`, `sys_bind`,
 `sys_listen`, `sys_connect` and `sys_accept` hand over any descriptor that is not a unix
@@ -471,7 +610,7 @@ manager, or `term --fb` when there is none.
 ## 11. The desktop stack
 
 ```
-init -> wm (owns /dev/fb0 and /dev/input/event0, listens on /run/wm.sock)
+init -> wm (owns /dev/fb0 and /dev/input/event0, listens on $XDG_RUNTIME_DIR/wm.sock)
           +- bar        (role UI_BAR)       workspaces, title, clock, mem / procs / syscalls per second
           +- launcher   (role UI_FLOATING)  on Alt+d
           +- term ...   (role UI_NORMAL)    each owns a pty and a shell
@@ -558,7 +697,7 @@ Every program links `libuconf.a`; `bin/uconftest.c` checks the parser (in `make 
 | `~/.config/wm/wm.uconf` | wm | at start and on `reload` |
 | `~/.config/term/term.uconf` | term: `[font]` size regular bold, `[window]` padding, `[scrollback]` lines, `[cursor]` style, `[zoom]` step min max | at start, and on `reload` or a theme change, which resend every window its size (scrollback: start only) |
 | `~/.config/fetch/fetch.uconf` (or `$FETCH_CONFIG`) | fetch: `[fetch]` logo font, `[info]` `line = NAME[, LABEL]` (which lines, order, labels), `palette` | every run |
-| `~/.config/bar/bar.uconf` | bar: `[bar]` height, `[workspaces]` `[title]` `[clock]` show, `[clock]` format (strftime, UTC), `[stats]` show = mem, procs, sys | at start, and on `reload` or a theme change (height: start only) |
+| `~/.config/bar/bar.uconf` | bar: `[bar]` height, `[workspaces]` `[title]` `[clock]` show, `[clock]` format (strftime, UTC), `[stats]` show = mem, procs, sys; with a persistent store, `disk N%` (how full the browser's quota is, from `/proc/ucos-store`) follows the configured stats, yellow from 80%, red from 95%, and a notice takes the title's place for ten seconds when the level rises | at start, and on `reload` or a theme change (height: start only) |
 | `~/.config/launcher/launcher.uconf` | launcher: `[launcher]` width rows | every time it opens |
 | `/usr/share/themes/NAME.uconf` | every graphical program, through `ui_theme_load()` | on every theme change |
 
@@ -570,14 +709,16 @@ aliases through a journal, positional parameters, options, traps, `$!`, and the 
 directory and descriptors, saved only when the subshell is about to change them).
 `exit`, `break`, `continue` and `return` in a subshell end only the subshell. `umask` is
 kept by the shell and passed to the kernel when the kernel has the call. `exec CMD` calls
-`execve`; on a kernel without it (`ENOSYS`, today's `main`) and inside a subshell, `CMD`
+`execve`; on a kernel without it (`ENOSYS`) and inside a subshell, `CMD`
 runs as a child and the shell exits with its status (`exec_cmd()` in `bin/sh/exec.c`).
 `trap` installs a handler that only marks the signal; the action runs between commands. Job
 control is detected once with `rt_sigprocmask` (`jobs_init()` in `bin/sh/exec.c`): with
-kernel support, an interactive shell turns on `set -m`, sets VSUSP to Ctrl-Z for the
+kernel support (the kernel has it since fork and signals were added), an interactive shell turns on `set -m`, sets VSUSP to Ctrl-Z for the
 commands it runs, gives every pipeline its own process group, hands the terminal to the
-foreground group and waits with `WUNTRACED`. Without it (today's `main`), `set -m` is
-refused with a message and the rest behaves as before.
+foreground group and waits with `WUNTRACED`. Without it (an older kernel), `set -m` is
+refused with a message and the rest behaves as before. The shell itself is not built
+with the stack transform: it still starts programs with `spawn` and runs subshells in its
+own process.
 
 **Themes** (`libui/theme.h`). The active name is the first word of
 `~/.config/ucos/theme`, a one-word file the window manager writes when the theme changes
@@ -652,7 +793,7 @@ inside `ESC [200~ ... ESC [201~` when bracketed paste is on), 1 KiB every 4 ms.
 
 **The clipboard** is its own program, not part of the window manager or the kernel.
 `clipd` (`bin/clipd.c`) keeps up to 20 entries (1 MiB each, 4 MiB in all) and answers on
-the socket `/run/clip.sock`, one request per connection (`PUT GET LIST SELECT REMOVE
+the socket `$XDG_RUNTIME_DIR/clip.sock` (`/run/clip.sock` without the variable), one request per connection (`PUT GET LIST SELECT REMOVE
 CLEAR`, format in `libclip/clip.h`). `libclip` is the client; the first call that finds no
 `clipd` starts one. `clip` (`bin/clip/`) is the shell side (`ls | clip`, `clip -o`,
 `clip -l`, `clip -s N`, `clip -d N`, `clip -c`), and `clipboard` (`bin/clipboard/`) a
@@ -693,8 +834,10 @@ time unistd` and `sys/{ioctl,select,stat,syscall,sysinfo,time,types,utsname,wait
   `/bin/sh -c`), a full `math.h` written here (within 1 to 3 ulp of glibc), `qsort`,
   `strtod`, `getopt`, termios wrappers, `select` on top of `ppoll`.
 - `spawn()` and `spawnp()` in `unistd.h` are the process-creation API.
-- **Missing on purpose:** `setjmp`/`longjmp` (impossible in plain C on wasm), `fork`,
-  `exec*`, threads. **Missing:** `long double` arithmetic and `%Lf`, `getopt_long`,
+- `fork()` and `vfork()` work in programs built with the stack transform (section 5) and
+  fail with `ENOSYS` elsewhere; `fork_call()`, the `exec*` family, `posix_spawn`,
+  `sigaction`, `sigprocmask`, `alarm`, `pause` and `killpg` work everywhere.
+- **Missing on purpose:** `setjmp`/`longjmp` (impossible in plain C on wasm), threads. **Missing:** `long double` arithmetic and `%Lf`, `getopt_long`,
   `erf`/`gamma`, wide characters, locales other than "C", time zones (all times are UTC).
 - `make` (section 13) uses only what is here; it needed no new libc function.
 - `libc/crt/crt0.c` is built twice (`crt0_2.o`, `crt0_3.o`) because `main` may take two
@@ -734,14 +877,13 @@ it, so its first block of declarations does not change (only additions below it)
 
 The tools built on it are `gzip` (also `gunzip zcat xz unxz xzcat zstd unzstd zstdcat`
 through `bin/gzip/ALIASES`), `tar`, `ar`, `sha256sum` (also `sha512sum md5sum`).
-`libc/src/arc_compat.c` adds the POSIX calls tar needs to restore files (`symlink`,
-`link`, `readlink`, `fchmodat`, `fchownat`, `utimensat`, `mknod`, `mkfifo`, ...) as thin
-system call wrappers; `chmod`, `chown` and their relatives come from
-`libc/src/tools_compat.c`. The kernel answers `ENOSYS` for most of them today and tar
-reports that once per kind. Each alias name in a `bin/NAME/ALIASES` file is a small
+The POSIX calls tar needs to restore files (`symlink`, `link`, `readlink`, `chmod`,
+`fchmodat`, `chown`, `fchownat`, `utimensat`, `mknod`, `mkfifo`, ...) are in
+`libc/src/fs_posix.c`, and the kernel carries them out (section 7). Device nodes are
+refused (`EPERM`): only the kernel makes them. Each alias name in a `bin/NAME/ALIASES` file is a small
 starter program (`tools/alias/stub.c`, about 2.8 KB) that starts `NAME` with the same
-arguments and name, waits, and passes on its status: one extra process per call, until the
-kernel has links.
+arguments and name, waits, and passes on its status: one extra process per call. The
+kernel now has links, so the names could become links instead; that is not done.
 
 ## 13. The toolchain
 
@@ -860,7 +1002,8 @@ How it maps onto UC.OS:
 | processes | 64 | `NPROC`, tied to the 64-bit wait queue mask |
 | descriptors per process | 64 | `NFD` |
 | descriptors per `ppoll` | 64 | |
-| path / file name | 255 / 63 bytes | `PATH_MAX`, `struct inode` |
+| path / file name | 4096 / 255 bytes (255 for the program path of `spawn` and `execve`) | `VFS_PATH_MAX`, `VFS_NAME_MAX`, `PATH_MAX` |
+| symbolic links followed in one walk | 40 | `ELOOP` beyond |
 | file size, file offset | just under 2 GiB, 2^31 - 1 | `kmalloc`, `sys_lseek` |
 | one `getrandom` call | 33,554,431 bytes (Linux's figure) | `sys_getrandom` |
 | argv + environment | 64 KiB | `sys_spawn` |
@@ -879,9 +1022,8 @@ How it maps onto UC.OS:
 | tar extended header (pax, GNU long name) | 1 MiB; names up to 4095 bytes | `libarc/tar.c` |
 
 Not built: the Worker half of the hybrid process model (true preemption, multi-core),
-`fork`, signals, threads, shared memory, persistence, networking beyond the machine
-itself (section 16), sound input (recording), `/proc`
-contents, users and permissions, time zones, a clipboard, dynamic linking for UC.OS
+threads, shared memory, networking beyond the machine
+itself (section 16), sound input (recording), passwords and logins, time zones, a clipboard, dynamic linking for UC.OS
 programs. Unmodified Linux binaries run through an ordinary program,
 `bin/lx/` (a riscv64 user-mode engine: interpreter, ELF loader, Linux system call layer
 on top of this kernel); its design is in `docs/LINUX-BINARIES.md`. It needs nothing from
@@ -918,7 +1060,7 @@ rule). Under Node, or without Web Audio, a stand-in consumes each stream in real
 (`--audio-capture=FILE` in `tools/run.mjs` and `tools/shot.mjs`).
 
 **audiod**, the sound server for everything but games, a user program started by `init`.
-It listens on `/run/audiod.sock`. A client sends a 20-byte header (`"UCAU"`, rate, channels,
+It listens on `$XDG_RUNTIME_DIR/audiod.sock` (`/run/audiod.sock` without the variable), as the desktop user. A client sends a 20-byte header (`"UCAU"`, rate, channels,
 bits, volume 0 to 100, total bytes or 0) and samples: 8-bit unsigned or 16-bit, mono or
 stereo, 4 to 192 kHz. Each client is converted with linear interpolation in integers
 (16.16 positions, 15-bit fractions; a client at the device rate skips interpolation),
@@ -1026,8 +1168,8 @@ must be numeric ports.
 half-close when input ends), `netstat`
 (`-e` shows congestion window, RTT, RTO and retransmits; `-i` the interfaces), `ifconfig`
 (also sets `loss` and `delay`), `tcpdump` (a packet socket; filters `tcp udp icmp port N
-host A`). `bin/nettest.c` is the test suite. UC.OS has no signals, so Ctrl-C ends `ping`
-and `tcpdump` without their closing summary; give them `-c` to get it.
+host A`). `bin/nettest.c` is the test suite. `ping` and `tcpdump` install no `SIGINT`
+handler, so Ctrl-C ends them without their closing summary; give them `-c` to get it.
 
 ## 17. The package manager (`libpkg/`, `libarc/`, `bin/dpkg*`, `bin/apt*`)
 
@@ -1087,8 +1229,9 @@ libarc/            archives and compression (section 12, "libarc"); USE_PKG also
   `triggers/File` and `triggers/NAME`, run as `postinst triggered` at the end of a run.
   Awaiting is not implemented: every trigger behaves as `-noawait`.
 - **Unsupported system calls.** `chmod`, `chown`, `symlink`, `link`, `fsync` and
-  `utimensat` are tried; `ENOSYS` (or `EINVAL`) prints one warning per operation and the
-  work continues (`pkg_unsupported`). Hard links fall back to copies; symbolic links to
+  `utimensat` are tried; where a kernel answers `ENOSYS` (or `EINVAL`), one warning per
+  operation is printed and the work continues (`pkg_unsupported`). With the file system
+  layer the kernel carries them all out. Hard links fall back to copies; symbolic links to
   a copy of the target when it is a regular file in the same package.
 - **apt update** fetches `InRelease` (else `Release`), checks `Valid-Until`, then each
   `Packages` index the Release lists (`.xz`, `.gz`, `.zst`, then plain, or

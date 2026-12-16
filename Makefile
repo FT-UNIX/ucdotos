@@ -14,7 +14,8 @@ LIBC_SRC := $(wildcard libc/src/*.c) lib/string.c lib/fmt.c
 LIBC_OBJ := $(patsubst %.c,$(B)/obj/%.o,$(LIBC_SRC)) $(B)/obj/lib/mem.o
 LIBC_HDR := $(wildcard libc/include/*.h libc/include/sys/*.h) abi/abi.h
 UCFLAGS := $(CFLAGS) -Ilibc/include -Ilibgfx -Ilibui -Ilibclip -Ilibuconf -Ilibarc
-ULDFLAGS := -Wl,--entry=_start -Wl,-z,stack-size=1048576 -Wl,--stack-first -Wl,--fatal-warnings
+ULDFLAGS := -Wl,--entry=_start -Wl,-z,stack-size=1048576 -Wl,--stack-first -Wl,--fatal-warnings -Wl,--export=__stack_pointer
+# (the stack pointer is exported so that the clone primitive can copy it into a forked child)
 CRT     := $(B)/obj/crt0_2.o $(B)/obj/crt0_3.o
 
 # A program is bin/NAME.c (single file) or bin/NAME/*.c (a directory; an optional
@@ -107,18 +108,28 @@ gfx_lib = $(if $(wildcard bin/$(1)/USE_CLIP),$(B)/libclip.a) $(if $(wildcard bin
 pkg_lib = $(if $(wildcard bin/$(1)/USE_PKG),$(B)/libpkg.a $(B)/libsig.a)
 arc_lib = $(if $(wildcard bin/$(1)/USE_ARC bin/$(1)/USE_PKG),$(B)/libarc.a)
 arc_hdr = $(if $(wildcard bin/$(1)/USE_ARC bin/$(1)/USE_PKG),$(ARC_HDR))
+# A program directory containing a file named USE_FORK goes through the stack transform
+# after linking, which makes fork() work in it (tools/wasmfork.c, ARCHITECTURE.md section 5).
+fork_tool = $(if $(wildcard bin/$(1)/USE_FORK),$(B)/wasmfork)
 define LINK
 	@mkdir -p $(B)/bin
 	@echo "  LINK  $(1)"
 	@$(CC) $(UCFLAGS) $(3) $(ULDFLAGS) -o $(B)/bin/$(1) $(B)/obj/crt0_2.o $(2) $(call pkg_lib,$(1)) $(call arc_lib,$(1)) $(call gfx_lib,$(1)) $(B)/libc.a 2>/dev/null || \
 	 $(CC) $(UCFLAGS) $(3) $(ULDFLAGS) -o $(B)/bin/$(1) $(B)/obj/crt0_3.o $(2) $(call pkg_lib,$(1)) $(call arc_lib,$(1)) $(call gfx_lib,$(1)) $(B)/libc.a
+	$(if $(call fork_tool,$(1)),@echo "  FORK  $(1)" && $(B)/wasmfork $(B)/bin/$(1) $(B)/bin/$(1))
 endef
+# The transform runs on the build machine; it is plain C and needs only a C compiler.
+HOSTCC  ?= cc
+$(B)/wasmfork: tools/wasmfork.c
+	@mkdir -p $(B)
+	@echo "  HOSTCC wasmfork"
+	@$(HOSTCC) -O2 -o $@ $<
 define SINGLE_RULE
 $(B)/bin/$(1): bin/$(1).c $(B)/libc.a $(CRT) $(call gfx_lib,$(1))
 	$(call LINK,$(1),bin/$(1).c,)
 endef
 define DIR_RULE
-$(B)/bin/$(1): $(wildcard bin/$(1)/*.c bin/$(1)/*.h bin/$(1)/CFLAGS) $(B)/libc.a $(CRT) $(call gfx_lib,$(1)) $(call pkg_lib,$(1)) $(call arc_lib,$(1)) $(call arc_hdr,$(1))
+$(B)/bin/$(1): $(wildcard bin/$(1)/*.c bin/$(1)/*.h bin/$(1)/CFLAGS bin/$(1)/USE_FORK) $(B)/libc.a $(CRT) $(call gfx_lib,$(1)) $(call pkg_lib,$(1)) $(call arc_lib,$(1)) $(call arc_hdr,$(1)) $(call fork_tool,$(1))
 	$(call LINK,$(1),$(wildcard bin/$(1)/*.c),$(shell cat bin/$(1)/CFLAGS 2>/dev/null))
 endef
 $(foreach p,$(PROG_SINGLE),$(eval $(call SINGLE_RULE,$(p))))
@@ -149,7 +160,12 @@ $(B)/root/etc/remote-files: FORCE
 	@sh tools/remote-files.sh $(B) $(WADS)
 FORCE:
 
-# initrd: rootfs/ plus the programs, as a plain ustar archive
+# initrd: rootfs/ plus the programs, as a plain ustar archive. Owners and modes as on a
+# Linux system: everything belongs to root (uid 0) and nobody else may write to it, except
+# /home/user (the desktop user, uid and gid 1000, from rootfs/etc/passwd); /root is private,
+# /var/tmp is sticky and open to all; su and sudo are set-user-ID root (the kernel honours
+# that only in a session entitled to administration). /tmp, /run, /dev and /proc are made
+# by the kernel at boot.
 # Alias names (bin/NAME/ALIASES, one per line): each is a small program,
 # tools/alias/stub.c built with TARGET=/bin/NAME, that starts NAME with the same
 # argv[0] and arguments (the kernel has no links yet; with links they can become links).
@@ -158,15 +174,22 @@ $(B)/alias/%: tools/alias/stub.c $(B)/libc.a $(CRT)
 	@mkdir -p $(dir $@)
 	@echo "  ALIAS $*"
 	@$(CC) $(UCFLAGS) $(ULDFLAGS) -DTARGET='"/bin/$*"' -o $@ $(B)/obj/crt0_3.o $< $(B)/libc.a
-
+SETUID_PROGS := su sudo
 $(B)/initrd.tar: $(addprefix $(B)/bin/,$(PROGS)) $(shell find rootfs -type f 2>/dev/null) $(CC_SYSROOT) $(B)/root/etc/remote-files $(wildcard bin/*/ALIASES) $(addprefix $(B)/alias/,$(ALIASED)) $(KEYRING_FILES)
-	@mkdir -p $(B)/root/bin
+	@mkdir -p $(B)/root/bin $(B)/root/root $(B)/root/var/tmp $(B)/root/var/lib $(B)/root/var/cache $(B)/root/var/log
 	@cp -r rootfs/. $(B)/root/
 	@if [ -n "$(KEYRING_FILES)" ]; then mkdir -p $(B)/root/debian/etc/apt/trusted.gpg.d && cp $(KEYRING_FILES) $(B)/root/debian/etc/apt/trusted.gpg.d/ && echo "  KEYS  $(notdir $(KEYRING_FILES))"; fi
 	@cp $(addprefix $(B)/bin/,$(PROGS)) $(B)/root/bin/
 	@for p in $(ALIASED); do for a in `cat bin/$$p/ALIASES`; do cp $(B)/alias/$$p $(B)/root/bin/$$a; done; done
+	@chmod -R u+rwX,go+rX,go-w $(B)/root
+	@chmod 0700 $(B)/root/root
+	@chmod 1777 $(B)/root/var/tmp
+	@for p in $(SETUID_PROGS); do if [ -f $(B)/root/bin/$$p ]; then chmod 4755 $(B)/root/bin/$$p; fi; done
 	@echo "  TAR   initrd.tar"
-	@tar --format=ustar --owner=0 --group=0 -C $(B)/root -cf $@ .
+	@tar --format=ustar --owner=root:0 --group=root:0 --exclude=./home/user -C $(B)/root -cf $@ .
+	@tar --format=ustar --owner=user:1000 --group=user:1000 -C $(B)/root -rf $@ ./home/user
+
+test: all
 
 # Run the kernel, C library, shell, sound, network and router suites against this build. Fails if any check fails.
 test: all
@@ -183,7 +206,7 @@ $(B)/initrd.tar.gz: $(B)/initrd.tar
 # A directory ready to be served by any static web server.
 dist: all $(B)/initrd.tar.gz
 	@mkdir -p $(B)/dist
-	@cp boot/index.html boot/page.mjs boot/host.mjs boot/audio.mjs boot/audio-worklet.js boot/hostnet.mjs boot/keys.mjs $(B)/kernel.wasm $(B)/initrd.tar $(B)/initrd.tar.gz $(B)/dist/
+	@cp boot/index.html boot/page.mjs boot/host.mjs boot/audio.mjs boot/audio-worklet.js boot/hostnet.mjs boot/keys.mjs boot/store.mjs $(B)/kernel.wasm $(B)/initrd.tar $(B)/initrd.tar.gz $(B)/dist/
 	@cp -r $(B)/files $(B)/dist/
 	@echo "  DIST  $(B)/dist"
 .PHONY: dist
