@@ -115,8 +115,91 @@ export function checkSupport() {
 // remote(url): how remote files are fetched (kernel/remote.c); a Promise of a fetch Response.
 // The page passes fetch relative to its own folder; the Node tools read the build directory.
 // onClipboard(text): the clipboard (clipd) has text for the computer's clipboard.
-export async function boot({ kernel, initrd, cmdline = '', screen = null, log = () => {}, onIdle = () => {}, onFrame = () => {}, onPointerLock = () => {}, onClipboard = () => {}, debug = false, extend = null, store = null, storeFlags = 0, sound = {}, net = {}, remote = (url) => fetch(url) }) {
+export async function boot({ kernel, initrd, cmdline = '', screen = null, log = () => {}, onIdle = () => {}, onFrame = () => {}, onPointerLock = () => {}, onClipboard = () => {}, debug = false, extend = null, store = null, storeFlags = 0, sound = {}, net = {}, remote = (url) => fetch(url), ext = null }) {
   const dec = new TextDecoder();
+  // EXT prototype (measurement only): contents of large files held here, outside the kernel's
+  // memory. Switched on by the environment (Node tools) or by boot({ ext: { kb, chunkKb } }).
+  // kb: a file that grows past this many KiB moves out (kernel boot parameter ucos.ext=KIB).
+  // chunkKb: size of one chunk, a power of two.
+  const env = (globalThis.process && globalThis.process.env) || {};
+  const extKb = ext ? ext.kb | 0 : env.UCOS_EXT ? (+env.UCOS_EXT > 1 ? +env.UCOS_EXT : 256) : 0;
+  const extChunkKb = (ext && ext.chunkKb) || +env.UCOS_EXT_CHUNK || 256;
+  const XSHIFT = 10 + Math.log2(extChunkKb), XCH = 1 << XSHIFT, XMASK = XCH - 1;
+  if (!Number.isInteger(XSHIFT)) throw new Error('ext chunk size must be a power of two (KiB)');
+  if (extKb) cmdline = 'ucos.ext=' + extKb + ' ' + cmdline;
+  const extFiles = new Map();     // handle (inode number) -> array of chunks (Uint8Array or a hole)
+  let extChunks = 0, kview = null;
+  const extStat = { calls: 0, made: 0, freed: 0 };
+  // A view of the memory of pid (0: the kernel). Kept until that memory grows (its buffer is
+  // then detached and the view's length reads 0).
+  function extMem(pid) {
+    if (pid === 0) { if (!kview || kview.length === 0) kview = new Uint8Array(k.memory.buffer); return kview; }
+    const P = procs.get(pid);
+    if (!P || !P.inst) return null;
+    let v = P.u8;
+    if (!v || v.length === 0) v = P.u8 = new Uint8Array(P.inst.exports.memory.buffer);
+    return v;
+  }
+  function extRead(h, off, pid, ptr, len) {
+    off >>>= 0; ptr >>>= 0; len >>>= 0;
+    const m = extMem(pid);
+    if (!m || (len && ptr === 0) || ptr + len > m.length) return -14;
+    const a = extFiles.get(h);
+    while (len) {
+      const o = off & XMASK, n = len < XCH - o ? len : XCH - o;
+      const b = a ? a[off >>> XSHIFT] : undefined;
+      if (!b) m.fill(0, ptr, ptr + n);
+      else if (n <= 96) for (let j = 0; j < n; j++) m[ptr + j] = b[o + j];
+      else m.set(n === XCH ? b : b.subarray(o, o + n), ptr);
+      off += n; ptr += n; len -= n;
+    }
+    return 0;
+  }
+  function extWrite(h, off, pid, ptr, len) {
+    off >>>= 0; ptr >>>= 0; len >>>= 0;
+    const m = extMem(pid);
+    if (!m || (len && ptr === 0) || ptr + len > m.length) return -14;
+    let a = extFiles.get(h);
+    if (!a) extFiles.set(h, a = []);
+    while (len) {
+      const c = off >>> XSHIFT, o = off & XMASK, n = len < XCH - o ? len : XCH - o;
+      let b = a[c];
+      if (!b) {
+        try { b = a[c] = new Uint8Array(XCH); } catch { return -28; }
+        extChunks++; extStat.made++;
+      }
+      if (n <= 96) for (let j = 0; j < n; j++) b[o + j] = m[ptr + j];
+      else b.set(m.subarray(ptr, ptr + n), o);
+      off += n; ptr += n; len -= n;
+    }
+    return 0;
+  }
+  function extTrunc(h, size) {
+    size >>>= 0;
+    const a = extFiles.get(h);
+    if (!a) return;
+    const keep = Math.ceil(size / XCH);
+    if (a.length > keep) {
+      a.forEach((b, c) => { if (c >= keep && b) { extChunks--; extStat.freed++; } }); // forEach skips holes
+      a.length = keep;
+    }
+    if (!size) { extFiles.delete(h); return; }
+    const last = a[keep - 1];
+    if (last && (size & XMASK)) last.fill(0, size & XMASK);
+  }
+  function extBlocks(h) {
+    if (h === 0) return extChunks * (XCH / 512);
+    const a = extFiles.get(h);
+    let n = 0;
+    if (a) a.forEach((b) => { if (b) n++; });
+    return n * (XCH / 512);
+  }
+  // A program that lives outside: its bytes in one piece, for the compiler.
+  function extBytes(h, len) {
+    const out = new Uint8Array(len), a = extFiles.get(h) || [];
+    for (let off = 0; off < len; off += XCH) { const b = a[off >>> XSHIFT]; if (b) out.set(len - off < XCH ? b.subarray(0, len - off) : b, off); }
+    return out;
+  }
   let clipParts = null, clipLast = null; // pieces of the text on its way out, and the last whole one
   // What the device reports, for sysinfo. Browsers that do not say get a 4 GiB default.
   const deviceMemory = ((globalThis.navigator && globalThis.navigator.deviceMemory) || 4) * 2 ** 30;
@@ -171,6 +254,7 @@ export async function boot({ kernel, initrd, cmdline = '', screen = null, log = 
     epoch: () => Date.now(),
     random() { crypto.getRandomValues(rnd); return rnd[0]; },
     memory: () => deviceMemory,
+    ext_read: extRead, ext_write: extWrite, ext_trunc: extTrunc, ext_blocks: extBlocks,
     fb_dirty() { onFrame(); },
     // /dev/dsp: samples go to the browser's audio thread, or a stand-in (boot/audio.mjs)
     ...audio(() => k, { log, ...sound }),
@@ -298,10 +382,10 @@ export async function boot({ kernel, initrd, cmdline = '', screen = null, log = 
   };
   function load(P, ptr, len, cacheable) {
     const key = ptr + ':' + len;
-    let compiled = cacheable ? modules.get(key) : undefined;
+    let compiled = cacheable === 1 ? modules.get(key) : undefined;
     if (!compiled) {
-      compiled = WebAssembly.compile(mem().slice(ptr, ptr + len));
-      if (cacheable) modules.set(key, compiled);
+      compiled = WebAssembly.compile(cacheable === 2 ? extBytes(ptr, len) : mem().slice(ptr, ptr + len)); // 2: EXT, ptr is the handle
+      if (cacheable === 1) modules.set(key, compiled);
     }
     compiled.then((mod) => start(P, mod), (e) => { if (debug) log(`[host] pid ${P.pid}: ${e.message}\n`); if (!P.dead) k.proc_crashed(P.pid, 4); });
   }
@@ -465,6 +549,7 @@ export async function boot({ kernel, initrd, cmdline = '', screen = null, log = 
   if (store) store.started();
   return {
     k, rc, procs,
+    ext: { files: extFiles, stat: extStat, get chunks() { return extChunks; }, chunkBytes: XCH, kb: extKb },
     memory: k.memory,
     // Screen: the kernel owns the pixels; the host only shows them.
     frame() { return { addr: k.fb_addr(), width: k.fb_width(), height: k.fb_height() }; },

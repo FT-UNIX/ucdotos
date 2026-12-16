@@ -82,7 +82,7 @@ struct inode {
   u32 ino, mode, uid, gid, nlink, size, cap;
   u32 refs;     /* open files, cwds, bound sockets; freed when this and nlink are both 0 */
   u8 *data;     /* file contents, or a symbolic link's target */
-  u8 owned;     /* data was kmalloc'ed (not a slice of the initrd) */
+  u8 owned;     /* 1: data was kmalloc'ed (not a slice of the initrd); 2: EXT prototype, contents are held by the host, data is NULL */
   u8 kind;      /* 0, or a /proc or magic-link kind (procfs.c) */
   u8 sflags;    /* persistence state (store.c) */
   u8 spare;
@@ -165,6 +165,18 @@ struct inode *vfs_cred_root(void);
 s64 vfs_now(void);
 int path_from_user(char *kdst, u32 usrc); /* copies at most VFS_PATH_MAX, 256 bytes at a time */
 int reg_truncate(struct inode *i, u32 size);
+/* EXT prototype (measurement only): a regular file that grows past ext_min bytes keeps its
+ * contents outside kernel memory, in chunks the host holds, named by the inode number.
+ * ext_min 0 (the default) turns it off. Boot parameter ucos.ext=KIB. */
+extern u32 ext_min;
+#define IS_EXT(i) ((i)->owned == 2)
+HOST(ext_read) int host_ext_read(u32 h, u32 off, int pid, u32 ptr, u32 len);   /* pid 0: ptr is in kernel memory. 0 or -errno */
+HOST(ext_write) int host_ext_write(u32 h, u32 off, int pid, u32 ptr, u32 len);
+HOST(ext_trunc) void host_ext_trunc(u32 h, u32 size);                         /* size 0: forget the file */
+HOST(ext_blocks) u32 host_ext_blocks(u32 h);                                  /* 512-byte blocks held for h; h 0: for all files */
+void reg_drop(struct inode *i);       /* free the contents wherever they are; the file is empty storage-wise */
+void reg_maybe_ext(struct inode *i);  /* contents just arrived in kernel memory (store, remote): move them out if large */
+int reg_kread(struct inode *i, u32 off, void *dst, u32 len); /* contents into kernel memory; 0 or -errno */
 void vfs_touch(struct inode *i, int what); /* 1 atime, 2 mtime, 4 ctime: set to now */
 void vfs_changed(struct inode *i);         /* metadata changed: tell the store */
 long fs_syscall(long nr, long a, long b, long c, long d, long e); /* -ENOSYS if not a file system call */

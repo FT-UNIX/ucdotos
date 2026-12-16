@@ -334,7 +334,14 @@ EXPORT(store_drain) u32 store_drain(u32 budget) {
       for (; b * BLK < hi && data < budget; b++) {
         u8 k[12];
         u32 off = b * BLK, len = i->size - off < BLK ? i->size - off : BLK;
-        emit(&batch, &blen, &bcap, &bops, OP_PUT, k, key_b(k, i->sid, b), i->data + off, len);
+        const u8 *src = i->data + off;
+        if (IS_EXT(i)) { /* EXT: the block comes back into kernel memory for the batch */
+          static u8 *xb;
+          if (!xb && !(xb = kmalloc(BLK))) break;
+          if (reg_kread(i, off, xb, len)) break;
+          src = xb;
+        }
+        emit(&batch, &blen, &bcap, &bops, OP_PUT, k, key_b(k, i->sid, b), src, len);
         data += len;
       }
       dhi = b * BLK; dlo = dlo / BLK * BLK;
@@ -484,10 +491,11 @@ EXPORT(store_filled) void store_filled(u32 sid, int ok) {
   if (i && (i->sflags & S_LAZY)) {
     if (!ok) { /* the store lost it: an empty file, said loudly, rather than a hang */
       kprintf("[store] contents of inode %u could not be read; the file is now empty\n", i->ino);
-      if (i->owned) kfree(i->data);
-      i->data = NULL; i->size = i->cap = 0; i->owned = 0;
+      reg_drop(i);
+      i->size = 0;
     } else fetch_bytes += i->size;
     i->sflags &= ~(S_LAZY | S_FETCH);
+    if (ok) reg_maybe_ext(i);
   }
   wq_wake(&fetch_wq);
 }
@@ -562,8 +570,8 @@ static void apply_meta(struct inode *i, const u8 *v, u32 vl) {
   i->mode = mode; i->uid = uid; i->gid = gid;
   memcpy(&i->atime, v + 20, 8); memcpy(&i->mtime, v + 28, 8); memcpy(&i->ctime, v + 36, 8);
   if (S_ISREG(mode) && (fl & MF_DATA)) {
-    if (i->owned) kfree(i->data);
-    i->data = NULL; i->owned = 0; i->cap = 0; i->size = size;
+    reg_drop(i);
+    i->size = size;
     i->sflags |= S_DATAOK;
     if (size) i->sflags |= S_LAZY;
   }

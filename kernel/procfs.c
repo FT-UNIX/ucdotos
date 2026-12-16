@@ -208,6 +208,7 @@ struct file *procfs_open(struct inode *i, int flags) {
     mem_figures(&total, &free);
     ADD("MemTotal:       %8llu kB\nMemFree:        %8llu kB\nMemAvailable:   %8llu kB\nBuffers:        %8u kB\nCached:                0 kB\nSwapTotal:             0 kB\nSwapFree:              0 kB\n",
         total >> 10, free >> 10, free >> 10, kmem_used() >> 10);
+    if (ext_min) ADD("KernelMemory:   %8u kB\nExtFiles:       %8u kB\n", (u32)__builtin_wasm_memory_size(0) * 64, host_ext_blocks(0) / 2);
     break;
   }
   case G_MOUNTS: ADD("ucosfs / ucosfs rw,relatime 0 0\nproc /proc proc rw 0 0\n"); break;

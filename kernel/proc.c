@@ -100,7 +100,7 @@ int proc_spawn(struct proc *parent, const char *path, u8 *args, u32 args_len, co
   if (!exe) return lerr;
   if ((exe->mode & S_IFMT) != S_IFREG) return -EACCES;
   { int e = vfs_may_exec(exe); if (e) return e; } /* file system: no execute bit, or contents still loading (kernel/vfs.c) */
-  if (exe->size < 8 || memcmp(exe->data, "\0asm", 4)) return -ENOEXEC;
+  { u8 magic[4]; if (exe->size < 8 || reg_kread(exe, 0, magic, 4) || memcmp(magic, "\0asm", 4)) return -ENOEXEC; }
   int pid = pid_alloc();
   if (!pid) return -EAGAIN;
   struct proc *p = &procs[pid];
@@ -130,7 +130,8 @@ int proc_spawn(struct proc *parent, const char *path, u8 *args, u32 args_len, co
     sig_fork_copy(p, parent);
     sig_exec_reset(p);
   }
-  host_spawn(pid, exe->data, exe->size, !exe->owned);
+  if (IS_EXT(exe)) host_spawn(pid, (const u8 *)(usize)exe->ino, exe->size, 2); /* EXT: the host reads the program from its chunks */
+  else host_spawn(pid, exe->data, exe->size, !exe->owned);
   return pid;
 }
 static void proc_free(struct proc *p) {

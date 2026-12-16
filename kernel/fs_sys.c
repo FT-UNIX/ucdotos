@@ -150,6 +150,7 @@ static u32 dir_size(struct inode *i) { return i->dir ? 40 + 20 * i->dir->count :
 static void put_ts(struct timespec *t, s64 kt) { t->tv_sec = KT_SEC(kt); t->tv_nsec = KT_NSEC(kt); }
 static u64 blocks(struct inode *i) {
   if (S_ISREG(i->mode) && i->priv) return remote_blocks(i); /* a remote file: what has arrived so far */
+  if (IS_EXT(i)) return host_ext_blocks(i->ino); /* what the host holds: a sparse file reports less than its size */
   return S_ISREG(i->mode) ? ((u64)i->size + 511) / 512 : S_ISDIR(i->mode) ? 8 : 0;
 }
 static void fill_stat(struct stat *st, struct inode *i) {

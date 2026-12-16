@@ -26,6 +26,11 @@ EXPORT(kmain) int kmain(u8 *initrd, u32 initrd_len, const char *cmdline) {
   for (const char *c = cmdline; c && *c; c++) {
     if (!strncmp(c, " -- ", 4)) break; /* init's own arguments follow */
     if (!strncmp(c, "ucos.admin=", 11) && (c == cmdline || c[-1] == ' ')) vfs_admin = c[11] == '1';
+    if (!strncmp(c, "ucos.ext=", 9) && (c == cmdline || c[-1] == ' ')) { /* EXT prototype: threshold in KiB, 0 = off */
+      u32 kb = 0;
+      for (const char *d = c + 9; *d >= '0' && *d <= '9'; d++) kb = kb * 10 + (*d - '0');
+      ext_min = kb << 10;
+    }
   }
   for (const char *c = cmdline; c && *c; c++) /* kernel command line: init=/path */
     if (!strncmp(c, "init=", 5) && (c == cmdline || c[-1] == ' ')) {

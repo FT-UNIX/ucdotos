@@ -96,7 +96,7 @@ long sys_execve(u32 upath, u32 uargv, u32 uenvp) {
   if (!exe) return lerr;
   if ((exe->mode & S_IFMT) != S_IFREG) return -EACCES;
   { long e = vfs_may_exec(exe); if (e) return e; } /* file system: execute bit by the enforcement level, or contents still loading from the store (-ERESTARTSYS) */
-  if (exe->size < 8 || memcmp(exe->data, "\0asm", 4)) return -ENOEXEC;
+  { u8 magic[4]; if (exe->size < 8 || reg_kread(exe, 0, magic, 4) || memcmp(magic, "\0asm", 4)) return -ENOEXEC; }
   u8 *args;
   u32 len;
   if ((err = args_from_user(uargv, uenvp, &args, &len)) < 0) return err;
@@ -121,7 +121,8 @@ long sys_execve(u32 upath, u32 uargv, u32 uenvp) {
   cur->in_sigsuspend = 0;
   cur->sleep_until = 0;
   cur->block_ms = -1;
-  host_exec(cur->pid, exe->data, exe->size, !exe->owned);
+  if (IS_EXT(exe)) host_exec(cur->pid, (const u8 *)(usize)exe->ino, exe->size, 2); /* EXT: the host reads the program from its chunks */
+  else host_exec(cur->pid, exe->data, exe->size, !exe->owned);
   inode_put(exe);
   return -ERESTARTSYS;
 }

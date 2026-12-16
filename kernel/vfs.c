@@ -134,7 +134,7 @@ static struct inode *inode_alloc(u32 mode) {
 static void inode_free(struct inode *i) {
   vfs_ninodes--;
   store_forget(i);
-  if (i->owned) kfree(i->data);
+  reg_drop(i);
   if (i->dir) kfree(i->dir->tab); /* the dirdata itself is part of the inode block */
   locks_free(i); /* also forgets the inode in the lock bookkeeping */
   kfree(i);
@@ -750,11 +750,34 @@ void vfs_init(void) {
 }
 
 /* ---- regular files ---- */
+/* EXT prototype: see kernel.h */
+u32 ext_min;
+void reg_drop(struct inode *i) {
+  if (IS_EXT(i)) host_ext_trunc(i->ino, 0);
+  else if (i->owned) kfree(i->data);
+  i->data = NULL; i->cap = 0; i->owned = 0;
+}
+static int reg_to_ext(struct inode *i) {
+  if (IS_EXT(i)) return 0;
+  if (!S_ISREG(i->mode) || i->kind || i->priv || (i->sflags & S_LAZY_BIT)) return -EINVAL; /* not loaded yet, or not a plain file */
+  if (i->size && host_ext_write(i->ino, 0, 0, (u32)(usize)i->data, i->size)) { host_ext_trunc(i->ino, 0); return -ENOSPC; }
+  if (i->owned) kfree(i->data);
+  i->data = NULL; i->cap = 0; i->owned = 2;
+  return 0;
+}
+void reg_maybe_ext(struct inode *i) { if (ext_min && i->size > ext_min) reg_to_ext(i); }
+int reg_kread(struct inode *i, u32 off, void *dst, u32 len) {
+  if ((u64)off + len > i->size) return -EINVAL;
+  if (IS_EXT(i)) return host_ext_read(i->ino, off, 0, (u32)(usize)dst, len);
+  memcpy(dst, i->data + off, len);
+  return 0;
+}
 static long reg_read(struct file *f, u32 ubuf, u32 len) {
   struct inode *i = f->ino;
   if (f->off >= i->size) return 0;
   if (len > i->size - f->off) len = i->size - f->off;
-  if (copy_to_user(ubuf, i->data + f->off, len)) return -EFAULT;
+  if (IS_EXT(i)) { if (host_ext_read(i->ino, f->off, cur->pid, ubuf, len)) return -EFAULT; }
+  else if (copy_to_user(ubuf, i->data + f->off, len)) return -EFAULT;
   f->off += len;
   /* access time, "relatime" without the 24-hour rule: only when the file changed since
    * it was last read, so a read of an unchanged file never reads the clock */
@@ -781,10 +804,21 @@ static long reg_write(struct file *f, u32 ubuf, u32 len) {
   if (!user_ok(ubuf, len)) return -EFAULT; /* before growing the file for nothing */
   if ((u64)f->off + len > 0xffffffffu) return -ENOSPC;
   if (i->sflags & S_PERSIST_BIT) { long e = store_room(i, f->off + len); if (e) return e; } /* the browser's storage is full */
-  if (reg_reserve(i, f->off + len)) return -ENOSPC;
   u32 lo = f->off;
+  if (ext_min && !IS_EXT(i) && f->off + len > ext_min) reg_to_ext(i); /* if it cannot move, it stays inside */
+  if (IS_EXT(i)) {
+    /* bytes past the size are zero in every chunk (truncate keeps it so), so a hole needs no work */
+    if (f->off > i->size) lo = i->size;
+    int e = host_ext_write(i->ino, f->off, cur->pid, ubuf, len);
+    if (e) { /* a chunk could not be made part of the way: nothing past the size may stay behind */
+      if (e != -EFAULT && f->off + len > i->size) host_ext_trunc(i->ino, i->size);
+      return e == -EFAULT ? -EFAULT : -ENOSPC;
+    }
+  } else {
+  if (reg_reserve(i, f->off + len)) return -ENOSPC;
   if (f->off > i->size) { lo = i->size; memset(i->data + i->size, 0, f->off - i->size); }
   if (copy_from_user(i->data + f->off, ubuf, len)) return -EFAULT;
+  }
   f->off += len;
   if (f->off > i->size) i->size = f->off;
   i->mtime = i->ctime = vfs_now();
@@ -803,6 +837,11 @@ const struct fops dir_fops = {NULL, NULL, always_ready, dir_close, NULL};
 int reg_truncate(struct inode *i, u32 size) {
   u32 old = i->size;
   if (size > i->size && (i->sflags & S_PERSIST_BIT)) { long e = store_room(i, size); if (e) return e; }
+  if (ext_min && !IS_EXT(i) && size > ext_min) reg_to_ext(i);
+  if (IS_EXT(i)) {
+    if (size < i->size) host_ext_trunc(i->ino, size); /* frees whole chunks past the end, zeroes the rest of the last one */
+    if (!size) i->owned = 0; /* empty: an ordinary file again (data is NULL, cap 0) */
+  } else
   if (size > i->size) { if (reg_reserve(i, size)) return -ENOSPC; memset(i->data + i->size, 0, size - i->size); }
   i->size = size;
   i->mtime = i->ctime = vfs_now();

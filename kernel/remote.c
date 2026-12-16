@@ -134,8 +134,9 @@ u32 remote_blocks(struct inode *i) {
 static void finish(struct remote *r, int ok) {
   struct inode *i = r->ino;
   if (ok) {
-    if (i->owned) kfree(i->data);
+    reg_drop(i);
     i->data = r->buf; i->size = i->cap = r->size; i->owned = 1;
+    reg_maybe_ext(i);
     i->priv = NULL; /* an ordinary file from now on */
     r->failed = 0;
   } else {
