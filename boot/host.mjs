@@ -7,6 +7,7 @@
 // the kernel's wasm export directly.
 import { audio } from './audio.mjs';
 import { hostnet } from './hostnet.mjs';
+import { memImage, indexFiles } from './image.mjs';
 
 const EXIT = Symbol('exit');
 const P_RUN = 1;
@@ -115,8 +116,32 @@ export function checkSupport() {
 // remote(url): how remote files are fetched (kernel/remote.c); a Promise of a fetch Response.
 // The page passes fetch relative to its own folder; the Node tools read the build directory.
 // onClipboard(text): the clipboard (clipd) has text for the computer's clipboard.
-export async function boot({ kernel, initrd, cmdline = '', screen = null, log = () => {}, onIdle = () => {}, onFrame = () => {}, onPointerLock = () => {}, onClipboard = () => {}, debug = false, extend = null, store = null, storeFlags = 0, sound = {}, net = {}, remote = (url) => fetch(url) }) {
+// image: a source of the boot image (boot/image.mjs) instead of initrd, the archive's bytes.
+// How the image is used is a boot parameter, ucos.image=whole (the archive is copied into
+// kernel memory, as always) or ucos.image=lazy (kernel/image.c); under Node the environment
+// variable UCOS_IMAGE says the same. Prototype, for measurements.
+export async function boot({ kernel, initrd = null, image = null, cmdline = '', screen = null, log = () => {}, onIdle = () => {}, onFrame = () => {}, onPointerLock = () => {}, onClipboard = () => {}, debug = false, extend = null, store = null, storeFlags = 0, sound = {}, net = {}, remote = (url) => fetch(url) }) {
   const dec = new TextDecoder();
+  const env = (globalThis.process && globalThis.process.env) || {};
+  const bootParam = (name, envName) => { const m = new RegExp('(?:^|\\s)ucos\\.' + name + '=(\\S+)').exec(cmdline.split(' -- ')[0]); return m ? m[1] : env[envName] || ''; };
+  const lazy = bootParam('image', 'UCOS_IMAGE') === 'lazy';
+  const imageSync = lazy && env.UCOS_IMAGE_SYNC === '1'; // Node only: fill a file inside the kernel's request, no parking
+  if (lazy) {
+    if (!image) image = await memImage(initrd);
+    const extra = ['image=lazy', bootParam('progs', 'UCOS_PROGS') && 'progs=' + bootParam('progs', 'UCOS_PROGS'), bootParam('evict', 'UCOS_EVICT') && 'evict=' + bootParam('evict', 'UCOS_EVICT')]
+      .filter((w) => w && !new RegExp('(?:^|\\s)ucos\\.' + w.split('=')[0] + '=').test(cmdline.split(' -- ')[0]));
+    if (extra.length) cmdline = extra.map((w) => 'ucos.' + w).join(' ') + (cmdline ? ' ' + cmdline : '');
+  } else if (!initrd) initrd = await image.read(0, image.size);
+  // What the kernel and the host took from the image, for measurements: bytes by kind.
+  const imageUse = { kernel: { programs: 0, fonts: 0, rest: 0 }, host: { programs: 0, fonts: 0, rest: 0 }, fetches: 0, compiles: 0, fetchMs: 0, files: new Map() };
+  const imageKind = lazy ? new Map(indexFiles(image.index).map((f) => [f.off, f])) : null;
+  const noteUse = (who, off, len) => {
+    const f = imageKind.get(off) || { name: '?', kind: 'rest' };
+    imageUse[who][f.kind] += len;
+    const u = imageUse.files.get(f.name) || { kind: f.kind, size: len, kernel: 0, host: 0 };
+    u[who]++;
+    imageUse.files.set(f.name, u);
+  };
   let clipParts = null, clipLast = null; // pieces of the text on its way out, and the last whole one
   // What the device reports, for sysinfo. Browsers that do not say get a 4 GiB default.
   const deviceMemory = ((globalThis.navigator && globalThis.navigator.deviceMemory) || 4) * 2 ** 30;
@@ -224,6 +249,36 @@ export async function boot({ kernel, initrd, cmdline = '', screen = null, log = 
       const P = { pid, dead: false, wake: null, timer: 0, slot: undefined };
       procs.set(pid, P);
       load(P, ptr, len, cacheable);
+    },
+    // Lazy image (kernel/image.c). image_fetch: read len bytes at off of the archive into
+    // kernel memory at dst, then image_filled(id, ok). Returns 1 if the bytes are there already.
+    image_fetch(id, off, len, dst) {
+      noteUse('kernel', off, len);
+      imageUse.fetches++;
+      if (imageSync && image.readSync) { image.readSync(mem(), dst, off, len); return 1; }
+      const t0 = performance.now();
+      image.read(off, len).then((b) => { mem().set(b, dst); imageUse.fetchMs += performance.now() - t0; k.image_filled(id, 1); },
+        (e) => { log(`[host] image: ${e && e.message || e}\n`); k.image_filled(id, 0); });
+      return 0;
+    },
+    // spawn or execve of an unchanged image file. ptr 0: the bytes are not in kernel memory,
+    // the host reads them from its source. Either way the compiled program is cached by the
+    // file's offset in the archive (an address in kernel memory would not do: the data moves).
+    spawn_img(pid, ptr, off, len, exec) {
+      const old = exec ? procs.get(pid) : null;
+      const P = { pid, dead: false, wake: null, timer: 0, slot: undefined };
+      if (old) { P.slot = old.slot; old.slot = undefined; stop(old); }
+      procs.set(pid, P);
+      const key = 'i' + off;
+      let compiled = modules.get(key);
+      if (!compiled) {
+        imageUse.compiles++;
+        if (ptr) compiled = WebAssembly.compile(mem().slice(ptr, ptr + len));
+        else { noteUse('host', off, len); compiled = image.read(off, len).then((b) => WebAssembly.compile(b)); }
+        modules.set(key, compiled);
+        compiled.catch(() => modules.delete(key)); // a failed fetch must not stay cached
+      }
+      compiled.then((mod) => start(P, mod), (e) => { log(`[host] pid ${P.pid}: ${e && e.message || e}\n`); if (!P.dead) k.proc_crashed(P.pid, 4); });
     },
     // execve: the same pid gets a new program. The old instance is inside this very system
     // call; the kernel returns -ERESTARTSYS to it, and its block() finds it dead and throws
@@ -457,14 +512,22 @@ export async function boot({ kernel, initrd, cmdline = '', screen = null, log = 
   k = instance.exports;
   table = k.__indirect_function_table;
   const put = (bytes) => { const p = k.boot_alloc(bytes.length); mem().set(bytes, p); return p; };
-  const initrdPtr = put(initrd);
+  const bootImage = lazy ? image.index : initrd; // lazy: the kernel gets the index, and frees it after reading it
+  const initrdPtr = put(bootImage);
   const cmdPtr = put(new TextEncoder().encode(cmdline + '\0'));
   if (screen) k.fb_resize(screen.width, screen.height);
   if (store) store.preboot(k, put, storeFlags); // the stored layer goes over the image inside kmain, before init starts
-  const rc = k.kmain(initrdPtr, initrd.length, cmdPtr);
+  const rc = k.kmain(initrdPtr, bootImage.length, cmdPtr);
   if (store) store.started();
+  const IMAGE_STATS = ['lazy', 'files', 'bytes', 'loaded', 'fetches', 'fetchBytes', 'refetches', 'refetchBytes', 'evictions', 'evictBytes', 'kused', 'kpages', 'failed', 'inlineBytes', 'hostSpawns', 'indexBytes'];
   return {
     k, rc, procs,
+    // Lazy image, for measurements: the kernel's counters and what was taken from the source.
+    imageStats() {
+      const v = new Uint32Array(k.memory.buffer, k.image_stats(), IMAGE_STATS.length);
+      return { ...Object.fromEntries(IMAGE_STATS.map((n, i) => [n, v[i]])), memory: k.memory.buffer.byteLength, use: imageUse, modules: modules.size };
+    },
+    imageEvict() { return k.image_evict(); },
     memory: k.memory,
     // Screen: the kernel owns the pixels; the host only shows them.
     frame() { return { addr: k.fb_addr(), width: k.fb_width(), height: k.fb_height() }; },

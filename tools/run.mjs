@@ -12,6 +12,7 @@
 import fs from 'node:fs';
 import { boot, checkSupport } from '../boot/host.mjs';
 import { openStore } from '../boot/store.mjs';
+import { fileImage } from '../boot/image.mjs';
 import { nodeRemote } from './remote-node.mjs';
 const root = new URL('..', import.meta.url).pathname;
 const args = process.argv.slice(2);
@@ -22,7 +23,8 @@ if (missing.length) { console.error('missing: ' + missing.join(', ')); process.e
 const store = opt('store', null) && await openStore({ kind: 'file', fs, path: opt('store'), crashAfter: Number(opt('store-crash', 0)), quota: Number(opt('quota', 0)), reportQuota: Number(opt('quota-report', 0)), log: (s) => process.stdout.write(s) });
 const sys = await boot({
   kernel: fs.readFileSync(root + opt('build', 'build') + '/kernel.wasm'),
-  initrd: fs.readFileSync(root + opt('build', 'build') + '/initrd.tar'),
+  // UCOS_IMAGE=lazy: the kernel gets the image's index and files come from the archive on first use (prototype; boot/image.mjs)
+  ...(process.env.UCOS_IMAGE === 'lazy' ? { image: await fileImage(fs, root + opt('build', 'build') + '/initrd.tar') } : { initrd: fs.readFileSync(root + opt('build', 'build') + '/initrd.tar') }),
   cmdline: 'init=' + opt('init', '/bin/init') + (args.includes('--admin') ? ' ucos.admin=1' : '') + (opt('args', '') ? ' -- ' + opt('args', '') : ''),
   screen: { width: 640, height: 400 },
   log: (s) => process.stdout.write(s),

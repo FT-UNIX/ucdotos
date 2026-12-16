@@ -94,6 +94,7 @@ struct inode {
   struct lock *locks;
   u32 sid;      /* id in the persistent store, 0 = none */
   struct sdirty *sd; /* changes not yet handed to the store (store.c), or NULL */
+  u32 iid;      /* lazy image (image.c): entry number + 1 while this is an unchanged image file, else 0 */
 };
 extern struct inode *vfs_root;
 void vfs_init(void);
@@ -180,6 +181,18 @@ int procfs_list(struct inode *dir, u32 idx, char *name, u32 *ino, u8 *type); /* 
 struct file *procfs_open(struct inode *i, int flags);
 void procfs_init(void);
 void store_apply(void);              /* kmain: after the image, before init */
+/* lazy image (image.c) */
+extern int image_lazy;
+void image_init(const char *cmdline);
+void image_note(u32 index_bytes, u32 inline_bytes);
+int image_add(struct inode *i, u32 off, int wasm);
+void image_forget(struct inode *i);
+int image_is_lazy(struct inode *i);
+long image_need_data(struct inode *i);
+void image_last_put(struct inode *i);
+int image_direct(struct inode *i);
+int image_exec_bad(struct inode *exe);
+int image_spawn(int pid, struct inode *exe, int exec);
 void store_statfs(u64 *total, u64 *free);
 long store_need_data(struct inode *i);
 void store_replaced_data(struct inode *i);

@@ -48,6 +48,14 @@ const server = http.createServer((req, res) => {
   const name = decodeURIComponent(new URL(req.url, 'http://x').pathname);
   const file = path.join(dist, name === '/' ? 'index.html' : name);
   if (!file.startsWith(dist) || !fs.existsSync(file)) { res.writeHead(404); res.end('not found'); return; }
+  // Range requests, for the lazy image (boot/image.mjs); --no-range answers them with the whole file, as some servers do
+  const range = /^bytes=(\d+)-(\d+)$/.exec(req.headers.range || '');
+  if (range && !args.includes('--no-range')) {
+    const size = fs.statSync(file).size, a = Number(range[1]), b = Math.min(Number(range[2]), size - 1);
+    res.writeHead(206, { 'content-type': 'application/octet-stream', 'cache-control': 'no-store', 'content-range': `bytes ${a}-${b}/${size}`, 'content-length': b - a + 1 });
+    fs.createReadStream(file, { start: a, end: b }).pipe(res);
+    return;
+  }
   res.writeHead(200, { 'content-type': types[path.extname(file)] || 'application/octet-stream', 'cache-control': 'no-store' });
   fs.createReadStream(file).pipe(res);
 });

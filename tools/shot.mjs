@@ -28,6 +28,7 @@ import fs from 'node:fs';
 import zlib from 'node:zlib';
 import { boot, checkSupport } from '../boot/host.mjs';
 import { nodeRemote } from './remote-node.mjs';
+import { fileImage } from '../boot/image.mjs';
 import * as K from '../boot/keys.mjs';
 
 const root = new URL('..', import.meta.url).pathname;
@@ -46,7 +47,8 @@ let audioStats = null;
 let pointerLocked = false;
 const sys = await boot({
   kernel: fs.readFileSync(root + build + '/kernel.wasm'),
-  initrd: fs.readFileSync(root + build + '/initrd.tar'),
+  // UCOS_IMAGE=lazy: see tools/run.mjs
+  ...(process.env.UCOS_IMAGE === 'lazy' ? { image: await fileImage(fs, root + build + '/initrd.tar') } : { initrd: fs.readFileSync(root + build + '/initrd.tar') }),
   cmdline: 'init=' + opt('init', '/bin/init') + (args.includes('--admin') ? ' ucos.admin=1' : '') + (opt('args', '') ? ' -- ' + opt('args', '') : ''),
   screen: { width: W, height: H },
   log: (s) => { logText += s; if (!quiet) process.stdout.write(s); },

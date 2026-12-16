@@ -109,7 +109,7 @@ __attribute__((noinline)) int vfs_may(struct inode *i, int mask) {
   return (m & mask & 7) == (u32)(mask & 7) ? 0 : -EACCES;
 }
 int vfs_may_exec(struct inode *i) {
-  long l = store_need_data(i); /* -ERESTARTSYS while the contents load from the store */
+  long l = image_direct(i) ? 0 : store_need_data(i); /* -ERESTARTSYS while the contents load from the store or the image */
   if (l) return l;
   if (S_ISREG(i->mode) && i->priv && (l = remote_open(i, O_RDONLY))) return l; /* a remote program: fetch it first (spawn reads its bytes) */
   if (vfs_enforce >= 2) return vfs_may(i, 1);
@@ -133,6 +133,7 @@ static struct inode *inode_alloc(u32 mode) {
 }
 static void inode_free(struct inode *i) {
   vfs_ninodes--;
+  image_forget(i);
   store_forget(i);
   if (i->owned) kfree(i->data);
   if (i->dir) kfree(i->dir->tab); /* the dirdata itself is part of the inode block */
@@ -146,6 +147,7 @@ void inode_put(struct inode *i) {
   if (--i->refs) return;
   if (!i->nlink) inode_free(i);
   else if (i->kind) procfs_release(i); /* a /proc entry of a process that is gone */
+  else if (i->iid) image_last_put(i); /* lazy image: its data may go until the next use */
 }
 void vfs_touch(struct inode *i, int what) {
   s64 t = vfs_now();
@@ -655,6 +657,7 @@ int vfs_load_tar(u8 *tar, u32 len) {
   int files = 0;
   static char lname[VFS_PATH_MAX], llink[VFS_PATH_MAX]; /* from GNU 'L'/'K' or pax entries */
   lname[0] = llink[0] = 0;
+  u32 real = 0, inl_bytes = 0; /* lazy image: tar is the index; real is the offset in the archive itself */
   for (u32 off = 0; off + 512 <= len;) {
     u8 *h = tar + off;
     if (!h[0]) break;
@@ -670,8 +673,14 @@ int vfs_load_tar(u8 *tar, u32 len) {
     s64 mtime = KT_MAKE(octal64(h + 136, 12), 0);
     u8 type = h[156];
     u8 *data = h + 512;
-    if (size > len - off - 512) break; /* a truncated or corrupt archive: keep what came before */
-    off += 512 + ((size + 511) & ~511u);
+    /* lazy image: only long names, pax headers and marked entries (bit 0 of byte 511) have their data here */
+    int inl = !image_lazy || type == 'L' || type == 'K' || type == 'x' || type == 'g' || (h[511] & 1);
+    u32 data_off = real + 512;
+    real += 512 + ((size + 511) & ~511u);
+    if (inl) {
+      if (size > len - off - 512) break; /* a truncated or corrupt archive: keep what came before */
+      off += 512 + ((size + 511) & ~511u);
+    } else off += 512;
     if (off > len) off = len;
     if (type == 'L' || type == 'K') { /* GNU long name or long link target for the next entry */
       char *dst = type == 'L' ? lname : llink;
@@ -718,7 +727,12 @@ int vfs_load_tar(u8 *tar, u32 len) {
     } else if (type == '0' || type == 0 || type == '7') {
       f = inode_alloc(S_IFREG | (mode & 07777));
       if (!f) break;
-      f->data = data; f->size = f->cap = size; f->owned = 0;
+      f->size = size;
+      if (!image_lazy) { f->data = data; f->cap = size; f->owned = 0; }
+      else if (inl && size) { /* a copy of its own: the index is freed after boot */
+        if (!(f->data = kmalloc(size))) { inode_free(f); break; }
+        memcpy(f->data, data, size); f->cap = size; f->owned = 1; inl_bytes += size;
+      } else if (size && image_add(f, data_off, h[511] & 2)) { inode_free(f); break; }
     } else if (type == '6') {
       f = inode_alloc(S_IFIFO | (mode & 07777));
       if (!f) break;
@@ -728,6 +742,7 @@ int vfs_load_tar(u8 *tar, u32 len) {
     f->nlink = 1;
     files++;
   }
+  if (image_lazy) image_note(len, inl_bytes);
   return files;
 }
 void vfs_init(void) {
@@ -780,6 +795,7 @@ static long reg_write(struct file *f, u32 ubuf, u32 len) {
   if (f->flags & O_APPEND) f->off = i->size;
   if (!user_ok(ubuf, len)) return -EFAULT; /* before growing the file for nothing */
   if ((u64)f->off + len > 0xffffffffu) return -ENOSPC;
+  if (i->iid) image_forget(i); /* lazy image: no longer the image's file */
   if (i->sflags & S_PERSIST_BIT) { long e = store_room(i, f->off + len); if (e) return e; } /* the browser's storage is full */
   if (reg_reserve(i, f->off + len)) return -ENOSPC;
   u32 lo = f->off;
@@ -802,6 +818,7 @@ const struct fops reg_lk_fops = {reg_read, reg_write, always_ready, reg_close, N
 const struct fops dir_fops = {NULL, NULL, always_ready, dir_close, NULL};
 int reg_truncate(struct inode *i, u32 size) {
   u32 old = i->size;
+  if (i->iid) image_forget(i);
   if (size > i->size && (i->sflags & S_PERSIST_BIT)) { long e = store_room(i, size); if (e) return e; }
   if (size > i->size) { if (reg_reserve(i, size)) return -ENOSPC; memset(i->data + i->size, 0, size - i->size); }
   i->size = size;
@@ -856,6 +873,7 @@ EXPORT(settings_read) int settings_read(u32 slot) {
   if (i->size > SETTINGS_LIMIT) return -EFBIG;
   settings_info[0] = i->size;
   settings_info[1] = (u32)(usize)i->data;
+  if (image_is_lazy(i)) return -EAGAIN; /* lazy image: not in memory (the index carries the settings files whole, so not at boot) */
   settings_info[2] = (i->sflags & S_LAZY_BIT) ? i->sid : 0;
   return 0;
 }
@@ -898,6 +916,7 @@ EXPORT(settings_write) int settings_write(u32 mask, u32 s0, u32 s1, u32 s2, u32 
       dir_changed(dirs[n]);
       store_ns(1, dirs[n], added[n]->name, added[n]->nlen, i);
     }
+    image_forget(i);
     if (i->owned) kfree(i->data);
     i->data = buffers[n]; buffers[n] = NULL;
     i->size = i->cap = sizes[n]; i->owned = 1;
