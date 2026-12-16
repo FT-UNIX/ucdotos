@@ -88,6 +88,7 @@ void sig_send(struct proc *p, int sig, int code, int from_pid, int status) {
 int sig_kicked(long nr) {
   struct proc *p = cur;
   p->sig_kick = 0;
+  p->img_state = 0; /* lazy image, direct mode: a read answered or on its way is asked again (image.c) */
   p->nsys -= p->kick_skew;
   p->kick_skew = 0;
   /* the libc's own delivery call is never intercepted: the kick waits for the next call */

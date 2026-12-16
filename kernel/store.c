@@ -477,6 +477,7 @@ EXPORT(store_saved) int store_saved(u32 target) {
 }
 long store_need_data(struct inode *i) {
   if (!(i->sflags & S_LAZY)) return 0;
+  if (i->iid) return image_need_data(i); /* contents still in the boot image (image.c) */
   if (!(i->sflags & S_FETCH)) { i->sflags |= S_FETCH; fetches++; host_store_fetch(i->sid, i->size); }
   wq_add(&fetch_wq);
   return block(-1);
@@ -572,6 +573,7 @@ static void apply_meta(struct inode *i, const u8 *v, u32 vl) {
   i->mode = mode; i->uid = uid; i->gid = gid;
   memcpy(&i->atime, v + 20, 8); memcpy(&i->mtime, v + 28, 8); memcpy(&i->ctime, v + 36, 8);
   if (S_ISREG(mode) && (fl & MF_DATA)) {
+    image_forget(i); i->sflags &= ~S_LAZY; /* the stored contents replace the image's */
     if (i->owned) kfree(i->data);
     i->data = NULL; i->owned = 0; i->cap = 0; i->size = size;
     i->sflags |= S_DATAOK;

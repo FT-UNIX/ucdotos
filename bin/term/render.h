@@ -30,6 +30,7 @@ typedef struct {
   int cursor_default;       /* DECSCUSR style used while the program has not set one (0 = block) */
 } render;
 
+extern int render_fallback_glyphs;
 int render_init(render *r, const ttf_font *reg, const ttf_font *bold, const ttf_font *fallback, float px);
 void render_free(render *r);
 /* fg, bg, cursor: libgfx colours; color16: the theme's 16 terminal colours */

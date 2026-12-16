@@ -46,11 +46,51 @@ typedef struct ttf_font {
     int ascender, descender, line_gap;
     int x_min, y_min, x_max, y_max;    /* head bounding box */
     int advance_m;                     /* advance width of 'M' in font units */
+
+    /* Prototype (outlines read per glyph). io != NULL: `data` holds only a
+     * packed copy of the small tables, and glyf offsets are file offsets
+     * that go through io. owned: a block ttf_close frees (ttf_open_file). */
+    struct ttf_io *io;
+    void *owned;
 } ttf_font;
 
 /* Parse the font. 0 on success, negative TTF_ERR_* on error.
  * A TrueType collection (ttcf) opens its first font. */
 int ttf_open(ttf_font *f, const unsigned char *data, unsigned len);
+
+/* Prototype: open a font without holding the file in memory. `read` copies n
+ * bytes at file offset off into buf and returns how many it copied (fewer
+ * than n, or a negative number, is a failed read). Only the table directory
+ * and head, hhea, maxp, hmtx, loca, cmap and OS/2 are read now and kept. A
+ * glyph's outline is read when it is rasterized, into a buffer that is used
+ * again for the next glyph. `close` (may be NULL) is called by ttf_close.
+ * A failed read while rendering gives TTF_ERR_GLYPH for that glyph. */
+typedef int (*ttf_read_fn)(void *ctx, unsigned off, void *buf, unsigned n);
+int ttf_open_io(ttf_font *f, ttf_read_fn read, void (*close)(void *ctx), void *ctx, unsigned size);
+/* Release what ttf_open_io or ttf_open_file took. Harmless on a font from
+ * ttf_open (the caller still owns that buffer). Free the caches first. */
+void ttf_close(ttf_font *f);
+/* Counters for the measurements: reads made for outlines, their bytes, the
+ * bytes of tables kept in memory by ttf_open_io (all fonts of the process). */
+typedef struct { unsigned glyph_reads, glyph_bytes, table_reads, table_bytes, renders; } ttf_io_stats;
+extern ttf_io_stats ttf_stats;
+/* Prototype switch: 0 (default) reads one outline per call. N > 0 reads at
+ * least N bytes of glyf from the glyph's offset and serves later glyphs that
+ * lie in that stretch from memory. ttf_open_file sets it from the boot
+ * parameter ucos.glyfra=N. */
+extern unsigned ttf_glyf_readahead;
+/* The number after NAME (for example "ucos.fbcache=") on the kernel command line, or dflt. */
+int ttf_boot_param(const char *name, int dflt);
+
+/* ttf_fd.c (needs open, pread, fstat, close: not part of the freestanding core).
+ * ttf_open_fd: the font behind a file descriptor, outlines read with pread.
+ * The descriptor belongs to the font from then on, also when it fails.
+ * ttf_open_file: by path. Reads per glyph unless the machine was booted with
+ * ucos.font=whole (or the environment has UCOS_FONT=whole), which reads the
+ * whole file as before, so one build measures both sides. */
+int ttf_open_fd(ttf_font *f, int fd);
+int ttf_open_file(ttf_font *f, const char *path);
+int ttf_file_whole(void);   /* 1 = ttf_open_file reads whole files */
 
 /* Map a Unicode code point to a glyph index. 0 = missing glyph (.notdef). */
 int ttf_glyph_index(const ttf_font *f, unsigned codepoint);

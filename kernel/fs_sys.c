@@ -109,7 +109,7 @@ static __attribute__((noinline)) long open_nd(struct nameidata *nd, int flags, i
         if (!(f = procfs_open(i, flags))) return -ENOENT;
       } else {
         if (i->priv && (err = remote_open(i, flags))) return err; /* a remote file not fetched yet (remote.c) */
-        if ((i->sflags & S_LAZY_BIT) && (err = store_need_data(i))) return err; /* contents still in the store: wait for them */
+        if ((i->sflags & S_LAZY_BIT) && !image_keep_lazy(i, flags) && (err = store_need_data(i))) return err; /* contents still in the store: wait for them */
         if ((flags & O_TRUNC) && acc != O_RDONLY && (err = reg_truncate(i, 0))) return err;
         f = file_new(&reg_fops, i, flags, NULL);
       }

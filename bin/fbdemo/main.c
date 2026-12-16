@@ -14,18 +14,6 @@
 
 struct input_event { long long sec, usec; unsigned short type, code; int value; };
 
-static unsigned char *read_file(const char *path, unsigned *len) {
-  int fd = open(path, O_RDONLY);
-  if (fd < 0) return 0;
-  long size = lseek(fd, 0, SEEK_END);
-  lseek(fd, 0, SEEK_SET);
-  unsigned char *p = malloc(size);
-  if (read(fd, p, size) != size) { close(fd); free(p); return 0; }
-  close(fd);
-  *len = size;
-  return p;
-}
-
 int main(void) {
   int fb = open("/dev/fb0", O_RDWR), ev = open("/dev/input/event0", O_RDONLY);
   unsigned info[40] = {0};
@@ -34,11 +22,9 @@ int main(void) {
   unsigned *px = malloc(w * h * 4);
   gfx_surface s;
   gfx_init(&s, px, w, h, w);
-  unsigned flen = 0;
-  unsigned char *fdata = read_file("/usr/share/fonts/FiraCode-Regular.ttf", &flen);
   ttf_font font;
   ttf_cache *big = 0, *small = 0;
-  if (fdata && ttf_open(&font, fdata, flen) == 0) { big = ttf_cache_new(&font, 48, 256); small = ttf_cache_new(&font, 18, 512); }
+  if (ttf_open_file(&font, "/usr/share/fonts/FiraCode-Regular.ttf") == 0) { big = ttf_cache_new(&font, 48, 256); small = ttf_cache_new(&font, 18, 512); }
 
   char line[6][96] = {{0}};
   int mx = w / 2, my = h / 2, nline = 0, frames = 0;

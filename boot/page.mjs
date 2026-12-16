@@ -4,6 +4,7 @@
 // canvas and forwards raw input events. Everything you see is drawn in C.
 import { boot, checkSupport } from './host.mjs';
 import { openStore } from './store.mjs';
+import { blobImage, rangeImage } from './image.mjs';
 import { settingsDialog } from './settings.mjs';
 import * as K from './keys.mjs';
 
@@ -121,7 +122,31 @@ async function main() {
   };
   // nobody signed in: the question comes as soon as the platform has answered
   const asked = whoami().then(async (who) => { window.ucosPlatform = who; if (who && !who.signed_in) await signInStop(); return who; });
-  const [kernel, initrd] = await Promise.all([get(`${base}/kernel.wasm`), image()]);
+  // Lazy image (prototype; boot/image.mjs, kernel/image.c). ?image=blob: the archive is
+  // fetched whole but kept as a Blob, which the browser may hold on disk, never as an array;
+  // ?image=range: only the index is fetched now and each file later by an HTTP Range request
+  // on initrd.tar. Anything else: the archive goes into kernel memory whole, as always.
+  const imageMode = params.get('image');
+  const lazyImage = async () => {
+    if (imageMode === 'range') return rangeImage(`${base}/initrd.tar`);
+    let r = await fetch(`${base}/initrd.tar.gz`);
+    let blob;
+    if (r.ok) {
+      const packed = await r.blob();
+      const head = new Uint8Array(await packed.slice(0, 2).arrayBuffer());
+      blob = head[0] === 0x1f && head[1] === 0x8b ? await new Response(packed.stream().pipeThrough(new DecompressionStream('gzip'))).blob() : packed;
+    } else {
+      r = await fetch(`${base}/initrd.tar`);
+      if (!r.ok) throw new Error(`${base}/initrd.tar: HTTP ${r.status}`);
+      blob = await r.blob();
+    }
+    const idx = await fetch(`${base}/initrd.tar.idx`).catch(() => null);
+    const img = await blobImage(blob, idx && idx.ok ? new Uint8Array(await idx.arrayBuffer()) : null);
+    say(`  image: ${(blob.size / 1024).toFixed(0)} KiB kept as a Blob, index ${(img.index.length / 1024).toFixed(0)} KiB\n`);
+    return img;
+  };
+  const lazy = imageMode === 'blob' || imageMode === 'range';
+  const [kernel, initrd] = await Promise.all([get(`${base}/kernel.wasm`), lazy ? lazyImage() : image()]);
   marks.fetched = performance.now();
   const me = await asked;
   if (me) say(me.signed_in ? `  platform: signed in as ${me.login}${me.member ? ', member' : ''}${me.admin ? ', administrator' : ''}\n` : '  platform: not signed in\n');
@@ -169,11 +194,11 @@ async function main() {
       if (on) lockPointer();
       else if (document.pointerLockElement === canvas) document.exitPointerLock();
     },
-    kernel, initrd,
+    kernel, ...(lazy ? { image: initrd } : { initrd }),
     // ucos.admin (may this session become root?) is not for the address bar: it comes from
     // the server that serves the page, as <meta name="ucos-admin" content="1">, or from the
     // platform on this origin saying that an administrator is signed in. Default: no.
-    cmdline: [(params.get('cmdline') || '').replace(/(^|\s)ucos\.admin=\S*/g, ' ').trim(),
+    cmdline: [lazy ? 'ucos.image=' + (['ranged', 'direct'].includes(params.get('fill')) ? params.get('fill') : 'lazy') : '', (params.get('cmdline') || '').replace(/(^|\s)ucos\.admin=\S*/g, ' ').trim(),
       document.querySelector('meta[name="ucos-admin"]')?.content === '1' || (me && me.signed_in && me.admin === true) ? 'ucos.admin=1' : ''].filter(Boolean).join(' '),
     // the router's ways out through the platform (boot/hostnet.mjs): the proxy when signed in, the relay for members
     net: me && me.signed_in ? { platform: { signedIn: true, member: me.member === true } } : {},
@@ -195,7 +220,7 @@ async function main() {
   window.ucos = sys; // for the developer console
   marks.kernelUp = performance.now();
 
-  const showSettingsBackup = settingsDialog(sys, store, canvas, kernel, initrd);
+  const showSettingsBackup = settingsDialog(sys, store, canvas, kernel, lazy ? null : initrd) /* lazy image: the backup's build identity hashes the whole archive; not done in the prototype */;
 
   // ---- screen ----
   // Only the rectangle the kernel saw written since the last frame is copied to the canvas.
