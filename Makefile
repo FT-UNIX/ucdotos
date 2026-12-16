@@ -16,6 +16,15 @@ LIBC_HDR := $(wildcard libc/include/*.h libc/include/sys/*.h) abi/abi.h
 UCFLAGS := $(CFLAGS) -Ilibc/include -Ilibgfx -Ilibui -Ilibclip -Ilibuconf -Ilibarc
 ULDFLAGS := -Wl,--entry=_start -Wl,-z,stack-size=1048576 -Wl,--stack-first -Wl,--fatal-warnings -Wl,--export=__stack_pointer
 # (the stack pointer is exported so that the clone primitive can copy it into a forked child)
+# SEG=1 (measurement prototype, not for main): programs are position-independent executables
+# that import their memory, so that the host can place several processes in one memory
+# (boot/host.mjs, UCOS_SEG=1). The stack is no longer laid out by the linker.
+SEG     ?= 0
+ifeq ($(SEG),1)
+UCFLAGS += -fPIC
+ULDFLAGS := -Wl,--entry=_start -Wl,--experimental-pic -Wl,-pie -Wl,--import-memory -Wl,--fatal-warnings
+LIBC_OBJ += $(B)/obj/lib/seg.o
+endif
 CRT     := $(B)/obj/crt0_2.o $(B)/obj/crt0_3.o
 
 # A program is bin/NAME.c (single file) or bin/NAME/*.c (a directory; an optional
@@ -64,7 +73,10 @@ $(B)/obj/%.o: %.c $(LIBC_HDR)
 # object keeps the name mem.o so that it replaces the old member in an existing libc.a.
 $(B)/obj/lib/mem.o: lib/umem.s
 	@mkdir -p $(dir $@)
-	@$(CC) -c -o $@ $<
+	@$(CC) $(if $(filter 1,$(SEG)),-fPIC) -c -o $@ $<
+$(B)/obj/lib/seg.o: lib/seg.s
+	@mkdir -p $(dir $@)
+	@$(CC) -fPIC -c -o $@ $<
 $(B)/obj/crt0_2.o: libc/crt/crt0.c $(LIBC_HDR)
 	@mkdir -p $(dir $@)
 	@$(CC) $(UCFLAGS) -c -o $@ $<
@@ -132,8 +144,21 @@ define DIR_RULE
 $(B)/bin/$(1): $(wildcard bin/$(1)/*.c bin/$(1)/*.h bin/$(1)/CFLAGS bin/$(1)/USE_FORK) $(B)/libc.a $(CRT) $(call gfx_lib,$(1)) $(call pkg_lib,$(1)) $(call arc_lib,$(1)) $(call arc_hdr,$(1)) $(call fork_tool,$(1))
 	$(call LINK,$(1),$(wildcard bin/$(1)/*.c),$(shell cat bin/$(1)/CFLAGS 2>/dev/null))
 endef
-$(foreach p,$(PROG_SINGLE),$(eval $(call SINGLE_RULE,$(p))))
-$(foreach p,$(PROG_DIRS),$(eval $(call DIR_RULE,$(p))))
+# Prototype (SEG=1): the programs named in SEG_SKIP are not built position-independent; they
+# are copied as they are from a normal build of the same tree (SEG_FROM). A mixed image.
+SEG_SKIP ?=
+SEG_FROM ?= build-seg-base
+define COPY_RULE
+$(B)/bin/$(1): $(SEG_FROM)/bin/$(1)
+	@mkdir -p $(B)/bin
+	@echo "  COPY  $(1) (from $(SEG_FROM), not position-independent)"
+	@cp $(SEG_FROM)/bin/$(1) $(B)/bin/$(1)
+endef
+ifeq ($(SEG),1)
+$(foreach p,$(filter $(SEG_SKIP),$(PROGS)),$(eval $(call COPY_RULE,$(p))))
+endif
+$(foreach p,$(filter-out $(if $(filter 1,$(SEG)),$(SEG_SKIP)),$(PROG_SINGLE)),$(eval $(call SINGLE_RULE,$(p))))
+$(foreach p,$(filter-out $(if $(filter 1,$(SEG)),$(SEG_SKIP)),$(PROG_DIRS)),$(eval $(call DIR_RULE,$(p))))
 
 # What the C compiler needs inside the image, when cc is one of the programs: the libc
 # headers in /usr/include (sys/syscall.h finds abi.h as <ucos/abi.h> there), libui and

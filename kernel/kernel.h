@@ -231,6 +231,9 @@ struct file *hostnet_open(struct inode *ino, int flags);
 /* processes */
 typedef int (*copy_fn)(u32 dst, u32 src, u32 len); /* 0, or -EFAULT when the process-side range is not in its memory */
 typedef u32 (*size_fn)(void);
+struct proc;
+u64 user_limit(struct proc *p); /* one past the last address the process may name */
+u32 proc_pages(struct proc *p); /* 64 KiB pages the process holds */
 enum { P_FREE, P_RUN, P_ZOMBIE };
 struct proc {
   int state, pid, ppid, exit_code;
@@ -240,6 +243,7 @@ struct proc {
   struct inode *cwd;
   copy_fn copy_in, copy_out; /* the process's multi-memory shim */
   size_fn mem_pages;
+  u32 seg_lo, seg_hi; /* prototype: the process's region of a shared memory; seg_hi 0 = it has its own memory */
   u8 *args;
   u32 args_len;
   double block_ms;   /* timeout for the next block; <0 = forever */

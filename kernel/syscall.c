@@ -191,7 +191,7 @@ static long sys_procinfo(int idx, u32 uinfo) {
     memset(&pi, 0, sizeof pi);
     pi.pid = p->pid; pi.ppid = p->ppid; pi.state = (p->state == P_RUN && p->sleeping) ? 3 : p->state; pi.syscalls = p->nsys;
     pi.cpu_us = (u64)(p->cpu_ms * 1000.0);
-    pi.mem_pages = (p->state == P_RUN && p->mem_pages) ? p->mem_pages() : 0;
+    pi.mem_pages = (p->state == P_RUN && p->mem_pages) ? proc_pages(p) : 0;
     strlcpy(pi.name, p->name, sizeof pi.name);
     return copy_to_user(uinfo, &pi, sizeof pi);
   }
@@ -208,7 +208,7 @@ static long sys_sysinfo(u32 uinfo) {
   for (int i = 1; i < NPROC; i++) {
     if (procs[i].state == P_FREE) continue;
     n++;
-    if (procs[i].state == P_RUN && procs[i].mem_pages) upages += procs[i].mem_pages();
+    if (procs[i].state == P_RUN && procs[i].mem_pages) upages += proc_pages(&procs[i]);
   }
   si.procs = n;
   /* total = what the device reports, capped at what one wasm32 memory can address;

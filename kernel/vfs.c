@@ -233,7 +233,7 @@ static int is_dot(const char *s, u32 n) { return (n == 1 && s[0] == '.') || (n =
 int path_from_user(char *k, u32 u) {
   int r = str_from_user(k, u, 256); /* almost every path: the same single copy as before */
   if (r != -ENAMETOOLONG) return r;
-  u64 limit = (u64)cur->mem_pages() << 16;
+  u64 limit = user_limit(cur);
   for (u32 off = 256; off < VFS_PATH_MAX; off += 256) { /* longer: on in pieces of 256 */
     u64 at = (u64)u + off;
     if (at >= limit) return -EFAULT;

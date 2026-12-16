@@ -5,22 +5,29 @@ struct proc procs[NPROC];
 struct proc *cur;
 
 /* ---- user memory access, through the process's multi-memory shim ---- */
+/* Prototype: a process may live in a region [seg_lo, seg_hi) of a memory it shares with
+ * others. Its pointers are addresses in that memory, so nothing is translated; but the shim
+ * only knows the size of the whole memory, so the kernel checks the region here. */
+u64 user_limit(struct proc *p) { return p->seg_hi ? p->seg_hi : (u64)p->mem_pages() << 16; }
+u32 proc_pages(struct proc *p) { return p->seg_hi ? (p->seg_hi - p->seg_lo) >> 16 : p->mem_pages(); }
 int user_ok(u32 addr, u32 len) {
   u64 end = (u64)addr + len;
-  return addr != 0 && end <= ((u64)cur->mem_pages() << 16);
+  return addr != 0 && addr >= cur->seg_lo && end <= user_limit(cur);
 }
 int copy_from_user(void *kdst, u32 usrc, u32 len) {
   if (!len) return 0;
+  if (cur->seg_hi && (usrc < cur->seg_lo || (u64)usrc + len > cur->seg_hi)) return -EFAULT;
   return cur->copy_in((u32)(usize)kdst, usrc, len); /* the shim checks the range */
 }
 int copy_to_user(u32 udst, const void *ksrc, u32 len) {
   if (!len) return 0;
+  if (cur->seg_hi && (udst < cur->seg_lo || (u64)udst + len > cur->seg_hi)) return -EFAULT;
   return cur->copy_out(udst, (u32)(usize)ksrc, len); /* the shim checks the range */
 }
 int str_from_user(char *kdst, u32 usrc, u32 cap) {
   if (!usrc) return -EFAULT;
-  u64 limit = (u64)cur->mem_pages() << 16;
-  if (usrc >= limit) return -EFAULT;
+  u64 limit = user_limit(cur);
+  if (usrc >= limit || usrc < cur->seg_lo) return -EFAULT;
   u32 n = cap;
   if (n > limit - usrc) n = limit - usrc;
   cur->copy_in((u32)(usize)kdst, usrc, n);
@@ -205,6 +212,7 @@ EXPORT(set_current) void set_current(int pid) { cur = &procs[pid]; }
 EXPORT(proc_attach) void proc_attach(int pid, copy_fn in, copy_fn out, size_fn pages) {
   procs[pid].copy_in = in; procs[pid].copy_out = out; procs[pid].mem_pages = pages;
 }
+EXPORT(proc_region) void proc_region(int pid, u32 lo, u32 hi) { procs[pid].seg_lo = lo; procs[pid].seg_hi = hi; }
 /* the host reports how long the process ran since it was last resumed */
 EXPORT(proc_account) void proc_account(int pid, double ms) { procs[pid].cpu_ms += ms; }
 EXPORT(proc_resumed) void proc_resumed(int pid, double now) { procs[pid].resumed_at = now; }

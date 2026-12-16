@@ -100,6 +100,39 @@ const ZCOPY = new Uint8Array([
   0x0a, ZCOPY_BODY.length + 2, 0x01, ZCOPY_BODY.length, ...ZCOPY_BODY,
 ]);
 
+// Region cleaner for the shared-memory prototype, hand-assembled. It imports the memory "m" and
+// exports z(p, end) -> count: every 4 KiB page of [p, end) that holds a non-zero byte is
+// filled with zero; pages that are already zero are not written (so never faulted in).
+const ZSCAN_BODY = [
+  0x01, 0x02, 0x7f,                                                 // locals q, n: i32
+  0x03, 0x40,                                                       // loop pages
+  0x02, 0x40,                                                       //  block skip
+  0x02, 0x40,                                                       //   block nonzero
+  0x20, 0x00, 0x21, 0x02,                                           //    q = p
+  0x03, 0x40,                                                       //    loop words
+  0x20, 0x02, 0x29, 0x03, 0x00, 0x20, 0x02, 0x29, 0x03, 0x08, 0x84, //     i64 at q | q+8
+  0x20, 0x02, 0x29, 0x03, 0x10, 0x84, 0x20, 0x02, 0x29, 0x03, 0x18, 0x84, // | q+16 | q+24
+  0x50, 0x45, 0x0d, 0x01,                                           //     non-zero: br nonzero
+  0x20, 0x02, 0x41, 0x20, 0x6a, 0x22, 0x02,                         //     q += 32
+  0x20, 0x00, 0x41, 0x80, 0x20, 0x6a, 0x49, 0x0d, 0x00,             //     q < p + 4096: again
+  0x0b, 0x0c, 0x01,                                                 //    all zero: br skip
+  0x0b,
+  0x20, 0x00, 0x41, 0x00, 0x41, 0x80, 0x20, 0xfc, 0x0b, 0x00,       //   memory.fill m[p] = 0, 4096
+  0x20, 0x03, 0x41, 0x01, 0x6a, 0x21, 0x03,                         //   n++
+  0x0b,
+  0x20, 0x00, 0x41, 0x80, 0x20, 0x6a, 0x22, 0x00,                   //  p += 4096
+  0x20, 0x01, 0x49, 0x0d, 0x00,                                     //  p < end: again
+  0x0b,
+  0x20, 0x03, 0x0b,                                                 // return n
+];
+const ZSCAN = new Uint8Array([
+  0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+  0x01, 0x07, 0x01, 0x60, 0x02, 0x7f, 0x7f, 0x01, 0x7f,                               // type (i32, i32) -> i32
+  0x02, 0x0a, 0x01, 0x01, 0x6d, 0x03, 0x6d, 0x65, 0x6d, 0x02, 0x00, 0x00,             // import m.mem
+  0x03, 0x02, 0x01, 0x00, 0x07, 0x05, 0x01, 0x01, 0x7a, 0x00, 0x00,                   // func z, exported
+  0x0a, ZSCAN_BODY.length + 2, 0x01, ZSCAN_BODY.length, ...ZSCAN_BODY,
+]);
+
 export function checkSupport() {
   const missing = [];
   if (typeof WebAssembly !== 'object') missing.push('WebAssembly');
@@ -151,10 +184,101 @@ export async function boot({ kernel, initrd, cmdline = '', screen = null, log = 
   const shimModule = await WebAssembly.compile(SHIM);
   const trampModule = await WebAssembly.compile(TRAMPOLINE);
   const zcopyModule = await WebAssembly.compile(ZCOPY);
+  const zscanModule = await WebAssembly.compile(ZSCAN);
   const procs = new Map();        // pid -> { pid, dead, wake, timer, slot }
   const modules = new Map();      // cache of compiled programs
   const freeSlots = [];
   let k, table;
+
+  // ---- prototype (measurement only, not for main): several processes in ONE memory ----
+  // A program linked as a position-independent executable (make SEG=1) imports its memory,
+  // __memory_base, __table_base and __stack_pointer. With UCOS_SEG=1 the host owns one large
+  // memory and gives each such process a fixed region of it:
+  //   [lo, lo + stack)  the stack, growing down from lo + stack
+  //   [lo + stack, ...) the program's data, then its heap up to hi = lo + region
+  // The program's pointers are addresses in the shared memory, so the kernel needs no
+  // translation: one copy shim serves every process of the memory, and the kernel checks each
+  // range against the region (proc_region). A region is zeroed and goes back to the free list
+  // once its process is gone AND its stack has ended. With UCOS_SEG unset, such a program gets
+  // a memory of its own of the same size, laid out the same way from address 0.
+  const penv = (globalThis.process && globalThis.process.env) || {};
+  const SEG = penv.UCOS_SEG === '1';
+  const SEG_REGION = Number(penv.UCOS_SEG_REGION || 2 * 1024 * 1024); // bytes per process, a multiple of 64 KiB
+  const SEG_STACK = Number(penv.UCOS_SEG_STACK || 1024 * 1024);
+  const SEG_HEAP = Number(penv.UCOS_SEG_HEAP || 512 * 1024);          // least heap a region leaves after stack and data
+  const SEG_MAX = Number(penv.UCOS_SEG_MAX || 256 * 1024 * 1024);
+  const SEG_ZERO = penv.UCOS_SEG_ZERO || 'fill';                      // fill | scan | none (none is unsafe: a test switch)
+  const seg = { mem: null, slot: -1, used: [], next: 1, live: 0, peak: 0, made: 0, reused: 0, released: 0, zeroed: 0 };
+  const stats = { memories: 0, tables: 0, pic: 0, plain: 0 };          // counted in the host, for the measurements
+  globalThis.__ucosSegStats = () => ({ ...stats, seg: { ...seg, mem: undefined, zscan: undefined, used: undefined, bytes: seg.mem ? seg.mem.buffer.byteLength : 0 } });
+  function segAlloc(units) {
+    if (!seg.mem) {
+      seg.mem = new WebAssembly.Memory({ initial: 0, maximum: SEG_MAX / 65536 });
+      stats.memories++;
+      const shim = new WebAssembly.Instance(shimModule, { k: { mem: k.memory }, p: { mem: seg.mem } });
+      seg.slot = table.grow(3);
+      table.set(seg.slot, shim.exports.i);
+      table.set(seg.slot + 1, shim.exports.o);
+      table.set(seg.slot + 2, shim.exports.s);
+      seg.zscan = new WebAssembly.Instance(zscanModule, { m: { mem: seg.mem } }).exports.z;
+    }
+    // First fit over the units. Unit 0 is never given out: address 0 stays invalid.
+    let u = 1, run = 0;
+    for (; u < SEG_MAX / SEG_REGION; u++) {
+      run = seg.used[u] ? 0 : run + 1;
+      if (run === units) break;
+    }
+    if (run !== units) throw new Error('no room left in the shared memory');
+    const first = u - units + 1, lo = first * SEG_REGION;
+    const need = lo + units * SEG_REGION - seg.mem.buffer.byteLength;
+    if (need > 0) seg.mem.grow(need >> 16);
+    for (let i = first; i <= u; i++) seg.used[i] = true;
+    if (u >= seg.next) { seg.next = u + 1; seg.made++; } else seg.reused++;
+    seg.live += units;
+    if (seg.live > seg.peak) seg.peak = seg.live;
+    return lo;
+  }
+  // The region goes back when both hold: nobody can name the process any more (reaped, or
+  // replaced by exec) and its stack has ended. Until its stack ends, the old instance of an
+  // exec or a killed process may still run a few instructions and the kernel may still copy.
+  function segRelease(P) {
+    if (P.seg === undefined || !P.ended || !P.gone) return;
+    const lo = P.seg, units = (P.hi - lo) / SEG_REGION;
+    P.seg = undefined;
+    if (SEG_ZERO === 'fill') new Uint8Array(seg.mem.buffer, lo, P.hi - lo).fill(0);
+    else if (SEG_ZERO === 'scan') seg.zeroed += seg.zscan(lo, P.hi);
+    for (let i = 0; i < units; i++) seg.used[lo / SEG_REGION + i] = false;
+    seg.live -= units; seg.released++;
+  }
+  // What a position-independent program needs, read once per module: the size of its data
+  // (the "dylink.0" section) and its imports. null for a program linked the usual way.
+  const picInfos = new WeakMap();
+  function picInfo(mod) {
+    let info = picInfos.get(mod);
+    if (info !== undefined) return info;
+    info = null;
+    const imps = WebAssembly.Module.imports(mod);
+    if (imps.some((i) => i.module === 'env' && i.name === '__memory_base')) {
+      info = { memsize: 0, memalign: 0, tablesize: 0, got: [], fns: [] };
+      const d = new Uint8Array(WebAssembly.Module.customSections(mod, 'dylink.0')[0] || []);
+      let o = 0;
+      const leb = () => { let v = 0, sh = 0, b; do { b = d[o++]; v |= (b & 127) << sh; sh += 7; } while (b & 128); return v >>> 0; };
+      while (o < d.length) {
+        const kind = leb(), len = leb(), end = o + len;
+        if (kind === 1) { info.memsize = leb(); info.memalign = leb(); info.tablesize = leb(); }
+        o = end;
+      }
+      // An undefined weak symbol (crt0's reference to __fork_main) becomes an import in such a
+      // link: the function gets a stub that traps, its address (GOT.func) is 0.
+      for (const i of imps) {
+        if (i.module === 'GOT.func' || i.module === 'GOT.mem') info.got.push([i.module, i.name]);
+        else if (i.module === 'env' && i.kind === 'function') info.fns.push(i.name);
+      }
+    }
+    picInfos.set(mod, info);
+    return info;
+  }
+  const missingFn = () => { throw new WebAssembly.RuntimeError('call of an undefined weak function'); };
   const mem = () => new Uint8Array(k.memory.buffer);
   const rnd = new Uint32Array(1);
   let ktimer = 0, kgen = 0;
@@ -218,7 +342,8 @@ export async function boot({ kernel, initrd, cmdline = '', screen = null, log = 
       procs.delete(pid);
       stop(P);
       if (P.slot !== undefined) freeSlots.push(P.slot);
-      if (procs.size === 0) queueMicrotask(() => { if (procs.size === 0) onIdle(); });
+      P.gone = true; segRelease(P);
+      if (procs.size === 0) queueMicrotask(() => { if (procs.size === 0) { if (penv.UCOS_SEG_STATS) console.error('[seg] ' + JSON.stringify(globalThis.__ucosSegStats())); onIdle(); } });
     },
     spawn(pid, ptr, len, cacheable) {
       const P = { pid, dead: false, wake: null, timer: 0, slot: undefined };
@@ -231,7 +356,7 @@ export async function boot({ kernel, initrd, cmdline = '', screen = null, log = 
     exec(pid, ptr, len, cacheable) {
       const old = procs.get(pid);
       const P = { pid, dead: false, wake: null, timer: 0, slot: undefined };
-      if (old) { P.slot = old.slot; old.slot = undefined; stop(old); }
+      if (old) { P.slot = old.slot; old.slot = undefined; stop(old); old.gone = true; segRelease(old); }
       procs.set(pid, P);
       load(P, ptr, len, cacheable);
     },
@@ -244,13 +369,21 @@ export async function boot({ kernel, initrd, cmdline = '', screen = null, log = 
       if (!PP || !PP.inst || typeof PP.inst.exports.__fork_child !== 'function') return -8;
       const P = { pid: cpid, dead: false, wake: null, timer: 0, slot: undefined };
       try {
-        instantiate(P, PP.mod, new WebAssembly.Instance(trampModule, { k: { sys: k.syscall_pid }, p: { pid: cpid } }));
-        const src = PP.inst.exports.memory, dst = P.inst.exports.memory;
+        instantiate(P, PP.mod, new WebAssembly.Instance(trampModule, { k: { sys: k.syscall_pid }, p: { pid: cpid } }), PP);
+        const src = PP.mem, dst = P.mem;
+        if (PP.pic) {
+          // Prototype: a copy of a position-independent process is full of addresses of the
+          // parent's region, so the child must sit at the SAME addresses. That cannot be in the
+          // same memory: the child gets a memory of its own, holding the region at its place.
+          new Uint8Array(dst.buffer).set(new Uint8Array(src.buffer, PP.lo, PP.hi - PP.lo), PP.lo);
+          P.sp.value = PP.sp.value;
+        } else {
         const grow = (src.buffer.byteLength - dst.buffer.byteLength) / 65536;
         if (grow > 0) dst.grow(grow);
         const bytes = src.buffer.byteLength;
         if (bytes <= 0xfffff000) new WebAssembly.Instance(zcopyModule, { s: { mem: src }, d: { mem: dst } }).exports.c(bytes);
         else new Uint8Array(dst.buffer).set(new Uint8Array(src.buffer)); // a full 4 GiB memory: c() takes a 32-bit size
+        }
         for (const name of mutableGlobals(PP)) P.inst.exports[name].value = PP.inst.exports[name].value;
         attach(P);
       } catch (e) {
@@ -272,17 +405,19 @@ export async function boot({ kernel, initrd, cmdline = '', screen = null, log = 
   host.migrate = (pid, ptr, n) => {
     const PP = procs.get(pid);
     if (!PP || !PP.inst || typeof PP.inst.exports.__migrate_resume !== 'function') return -8;
-    const src = PP.inst.exports.memory, bytes = src.buffer.byteLength;
+    const src = PP.mem, bytes = PP.pic ? PP.hi : src.buffer.byteLength;
     const r = new Uint32Array(src.buffer, ptr, n * 2).slice();
-    for (let i = 0; i < n; i++) if (r[2 * i] + r[2 * i + 1] > bytes) return -14;
+    for (let i = 0; i < n; i++) if (r[2 * i] + r[2 * i + 1] > bytes || r[2 * i] < (PP.pic ? PP.lo : 0)) return -14;
     const P = { pid, dead: false, wake: null, timer: 0, slot: undefined };
     try {
-      instantiate(P, PP.mod, new WebAssembly.Instance(trampModule, { k: { sys: k.syscall_pid }, p: { pid } }));
-      const dst = P.inst.exports.memory;
+      // (prototype: a position-independent process moves to a memory of its own, at the same addresses)
+      instantiate(P, PP.mod, new WebAssembly.Instance(trampModule, { k: { sys: k.syscall_pid }, p: { pid } }), PP);
+      const dst = P.mem;
       const grow = (bytes - dst.buffer.byteLength) / 65536;
       if (grow > 0) dst.grow(grow);
       const s8 = new Uint8Array(src.buffer), d8 = new Uint8Array(dst.buffer);
       for (let i = 0; i < n; i++) if (r[2 * i + 1]) d8.set(s8.subarray(r[2 * i], r[2 * i] + r[2 * i + 1]), r[2 * i]);
+      if (PP.pic) P.sp.value = PP.sp.value;
       for (const name of mutableGlobals(PP)) P.inst.exports[name].value = PP.inst.exports[name].value;
       P.slot = PP.slot;
       attach(P);
@@ -292,6 +427,7 @@ export async function boot({ kernel, initrd, cmdline = '', screen = null, log = 
     }
     PP.slot = undefined;
     stop(PP);
+    PP.gone = true; segRelease(PP);
     procs.set(pid, P);
     queueMicrotask(() => run(P, '__migrate_resume'));
     return 0;
@@ -346,19 +482,70 @@ export async function boot({ kernel, initrd, cmdline = '', screen = null, log = 
     });
   }
   // The program instance (synchronous: clone needs it within the parent's system call).
-  function instantiate(P, mod, tramp) {
+  // like: the process being copied (clone) or moved (migrate), when there is one.
+  function instantiate(P, mod, tramp, like) {
     P.mod = mod;
-    P.inst = new WebAssembly.Instance(mod, { host: { syscall: tramp.exports.c, block: makeBlock(P) } });
+    const host = { syscall: tramp.exports.c, block: makeBlock(P) };
+    const info = picInfo(mod);
+    if (!info) {
+      P.inst = new WebAssembly.Instance(mod, { host });
+      P.mem = P.inst.exports.memory;
+      stats.memories++; stats.plain++;
+      return;
+    }
+    // Position-independent: place it. In the shared memory, or (UCOS_SEG unset, or a copy that
+    // must keep its parent's addresses) in a memory of its own.
+    stats.pic++;
+    // How much: whole units of SEG_REGION that hold the stack, the data and at least SEG_HEAP
+    // of heap. Most programs fit in one. (A fixed size cannot grow later: see the notes.)
+    const units = Math.ceil((SEG_STACK + info.memsize + SEG_HEAP + 65536) / SEG_REGION);
+    if (like && like.pic) {
+      P.lo = like.lo; P.hi = like.hi;
+      P.mem = new WebAssembly.Memory({ initial: P.hi >> 16 });
+      stats.memories++;
+    } else if (SEG) {
+      P.lo = P.seg = segAlloc(units); P.hi = P.lo + units * SEG_REGION;
+      P.mem = seg.mem;
+    } else {
+      P.lo = 0; P.hi = units * SEG_REGION;
+      P.mem = new WebAssembly.Memory({ initial: P.hi >> 16 });
+      stats.memories++;
+    }
+    P.pic = true;
+    const align = (1 << info.memalign) - 1;
+    const base = (P.lo + SEG_STACK + align) & ~align;
+    if (base + info.memsize > P.hi) throw new Error('the program does not fit in a region');
+    P.sp = new WebAssembly.Global({ value: 'i32', mutable: true }, P.lo + SEG_STACK);
+    stats.tables++;
+    const env = {
+      memory: P.mem, __stack_pointer: P.sp, __memory_base: base, __seg_end: P.hi,
+      // table index 0 stays empty, so that no function has the address 0
+      __indirect_function_table: new WebAssembly.Table({ element: 'anyfunc', initial: info.tablesize + 1 }), __table_base: 1,
+    };
+    const imports = { host, env, 'GOT.func': {}, 'GOT.mem': {} };
+    for (const name of info.fns) env[name] = missingFn;
+    for (const [m, name] of info.got) imports[m][name] = new WebAssembly.Global({ value: 'i32', mutable: true }, 0);
+    try {
+      P.inst = new WebAssembly.Instance(mod, imports);
+      P.inst.exports.__wasm_apply_data_relocs(); // pointers in static data: the module's start function does not do it
+    } catch (e) { P.ended = P.gone = true; segRelease(P); throw e; }
   }
   // The copy shim, in the kernel's table (an exec reuses the slots of the program it replaces).
   function attach(P) {
-    const shim = new WebAssembly.Instance(shimModule, { k: { mem: k.memory }, p: { mem: P.inst.exports.memory } });
+    if (P.seg !== undefined) { // in the shared memory: its one shim, and the region's bounds for the kernel's checks
+      if (P.slot !== undefined) { freeSlots.push(P.slot); P.slot = undefined; } // an exec from a program with its own memory
+      k.proc_attach(P.pid, seg.slot, seg.slot + 1, seg.slot + 2);
+      k.proc_region(P.pid, P.lo, P.hi);
+      return;
+    }
+    const shim = new WebAssembly.Instance(shimModule, { k: { mem: k.memory }, p: { mem: P.mem } });
     const slot = P.slot !== undefined ? P.slot : freeSlots.length ? freeSlots.pop() : table.grow(3);
     P.slot = slot;
     table.set(slot, shim.exports.i);
     table.set(slot + 1, shim.exports.o);
     table.set(slot + 2, shim.exports.s);
     k.proc_attach(P.pid, slot, slot + 1, slot + 2);
+    k.proc_region(P.pid, P.pic ? P.lo : 0, P.pic ? P.hi : 0);
   }
   async function start(P, mod) {
     if (P.dead) return;
@@ -370,6 +557,7 @@ export async function boot({ kernel, initrd, cmdline = '', screen = null, log = 
       attach(P);
     } catch (e) {
       if (debug) log(`[host] pid ${pid} failed to load: ${e.message}\n`);
+      P.ended = true; segRelease(P);
       if (!P.dead) k.proc_crashed(pid, 4);
       return;
     }
@@ -377,7 +565,7 @@ export async function boot({ kernel, initrd, cmdline = '', screen = null, log = 
   }
   // Run the program from an entry point (_start, or __fork_child in a cloned process).
   async function run(P, entry) {
-    if (P.dead) return;
+    if (P.dead) { P.ended = true; segRelease(P); return; }
     const pid = P.pid;
     k.set_current(pid);
     P.t0 = performance.now();
@@ -392,6 +580,7 @@ export async function boot({ kernel, initrd, cmdline = '', screen = null, log = 
         if (!P.dead) k.proc_crashed(pid, 11);
       }
     }
+    P.ended = true; segRelease(P); // the stack has ended: nothing of this instance runs again
   }
 
   // ---- remote files and imports (kernel/remote.c) ----

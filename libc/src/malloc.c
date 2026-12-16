@@ -4,12 +4,32 @@
 #include <stddef.h>
 #include <string.h>
 #include <errno.h>
+#ifdef __PIC__
+/* Prototype (SEG=1): the process lives in a region of a memory it shares with others. The
+ * heap is what lies between the end of the data and the end of the region, handed out once.
+ * It never calls memory.grow (that would grow the shared memory, not this region). */
+extern unsigned char __data_end;
+unsigned __seg_heap_end(void);
+#else
 extern unsigned char __heap_base;
+#endif
 struct blk { unsigned size; struct blk *next_free; };
 #define HDR 8
 static struct blk *free_list;
 static unsigned char *heap_end;
 
+#ifdef __PIC__
+static struct blk *grow(unsigned need) {
+  if (heap_end) return 0; /* the region is all there is */
+  struct blk *b = (struct blk *)(((size_t)&__data_end + 15) & ~15u);
+  unsigned char *end = (unsigned char *)(size_t)(__seg_heap_end() & ~15u);
+  if ((unsigned char *)b + 32 > end) return 0;
+  heap_end = end;
+  b->size = heap_end - (unsigned char *)b;
+  (void)need; /* too small: malloc looks again, comes back here and gets 0 */
+  return b;
+}
+#else
 static struct blk *grow(unsigned need) {
   unsigned pages = (need + 65535) >> 16; /* no minimum above one page: memory never shrinks */
   unsigned old = __builtin_wasm_memory_grow(0, pages);
@@ -21,6 +41,7 @@ static struct blk *grow(unsigned need) {
   b->size = heap_end - (unsigned char *)b;
   return b;
 }
+#endif
 void free(void *p) {
   if (!p) return;
   struct blk *b = (struct blk *)((unsigned char *)p - HDR);

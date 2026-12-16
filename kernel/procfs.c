@@ -166,7 +166,7 @@ static const struct fops gen_fops = {gen_read, gen_write, ready, gen_close, NULL
 #define ADD(...) do { if (g->len < g->cap) { int w_ = snprintf(g->text + g->len, g->cap - g->len, __VA_ARGS__); g->len += w_ < (int)(g->cap - g->len) ? w_ : (int)(g->cap - g->len) - 1; } } while (0)
 void mem_figures(u64 *total, u64 *free) {
   u32 kpages = __builtin_wasm_memory_size(0), upages = 0;
-  for (int k = 1; k < NPROC; k++) if (procs[k].state == P_RUN && procs[k].mem_pages) upages += procs[k].mem_pages();
+  for (int k = 1; k < NPROC; k++) if (procs[k].state == P_RUN && procs[k].mem_pages) upages += proc_pages(&procs[k]);
   double dev = host_memory();
   u64 claimed = (u64)(kpages + upages) << 16;
   *total = dev >= 4294901760.0 ? 4294901760ull : (u64)dev;

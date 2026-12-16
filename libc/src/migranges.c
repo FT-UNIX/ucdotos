@@ -8,7 +8,12 @@ static unsigned holes[2 * MAXR];
 /* Fill out[] with the live ranges from `low` to the end of memory; returns how many. Holes
  * smaller than 64 KiB are kept: they could free at most a few pages. */
 int __migrate_ranges(unsigned *out, int cap, unsigned low) {
+#ifdef __PIC__
+  unsigned __seg_heap_end(void);
+  unsigned end = __seg_heap_end(), pos = low; /* prototype: the end of the region */
+#else
   unsigned end = __builtin_wasm_memory_size(0) << 16, pos = low;
+#endif
   int nh = __malloc_holes(holes, cap - 1 < MAXR ? cap - 1 : MAXR, 65536), n = 0;
   for (int i = 0; i < nh; i++) {
     unsigned a = holes[2 * i], b = a + holes[2 * i + 1];
