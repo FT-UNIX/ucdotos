@@ -134,7 +134,7 @@ static struct inode *inode_alloc(u32 mode) {
 static void inode_free(struct inode *i) {
   vfs_ninodes--;
   store_forget(i);
-  if (i->owned) kfree(i->data);
+  reg_drop(i);
   if (i->dir) kfree(i->dir->tab); /* the dirdata itself is part of the inode block */
   locks_free(i); /* also forgets the inode in the lock bookkeeping */
   kfree(i);
@@ -750,11 +750,65 @@ void vfs_init(void) {
 }
 
 /* ---- regular files ---- */
+/* ARENA prototype: see kernel.h and arena.c */
+void reg_drop(struct inode *i) {
+  if (IS_ARENA(i)) arena_trunc(i, 0);
+  else if (i->owned) kfree(i->data);
+  i->data = NULL; i->cap = 0; i->owned = 0;
+}
+static int reg_to_arena(struct inode *i) {
+  if (IS_ARENA(i)) return 0;
+  if (!S_ISREG(i->mode) || i->kind || i->priv || (i->sflags & S_LAZY_BIT)) return -EINVAL; /* not loaded yet, or not a plain file */
+  u8 *old = i->data, was = i->owned;
+  u32 cap = i->cap;
+  i->data = NULL; i->cap = 0; i->owned = 2; /* data is the chunk table from here on */
+  if (i->size && arena_write(i, 0, 0, (u32)(usize)old, i->size)) { /* no room: it stays inside */
+    arena_trunc(i, 0);
+    i->data = old; i->cap = cap; i->owned = was;
+    return -ENOSPC;
+  }
+  if (was) kfree(old);
+  return 0;
+}
+void reg_maybe_arena(struct inode *i) { if (arena_min && i->size > arena_min) reg_to_arena(i); }
+int reg_kread(struct inode *i, u32 off, void *dst, u32 len) {
+  if ((u64)off + len > i->size) return -EINVAL;
+  if (IS_ARENA(i)) return arena_read(i, off, 0, (u32)(usize)dst, len);
+  memcpy(dst, i->data + off, len);
+  return 0;
+}
+/* follow-up 2, FLAGS 32: a window of the file in kernel memory, per open file (f->priv), filled
+ * by one copy from the arena when small reads follow one another and served through the
+ * process's ordinary shim. Any change to any arena file makes it stale (arena_wgen).
+ * 1: served, 0: not this way, -EFAULT. */
+#define RA_SIZE 4096u
+struct ra { u32 off, len, gen, next; u8 buf[RA_SIZE]; };
+static int ra_read(struct file *f, u32 ubuf, u32 len) {
+  struct ra *w = f->priv;
+  struct inode *i = f->ino;
+  if (!w) { if (!(w = f->priv = kzalloc(sizeof *w))) return 0; w->next = ~0u; }
+  if (!(w->len && w->gen == arena_wgen && f->off >= w->off && f->off + len <= w->off + w->len)) {
+    if (f->off != w->next) { w->next = f->off + len; return 0; } /* not a sequential read: no window */
+    u32 n = i->size - f->off < RA_SIZE ? i->size - f->off : RA_SIZE;
+    if (arena_read(i, f->off, 0, (u32)(usize)w->buf, n)) return 0;
+    w->off = f->off; w->len = n; w->gen = arena_wgen;
+  }
+  w->next = f->off + len;
+  return copy_to_user(ubuf, w->buf + (f->off - w->off), len) ? -EFAULT : 1;
+}
 static long reg_read(struct file *f, u32 ubuf, u32 len) {
   struct inode *i = f->ino;
   if (f->off >= i->size) return 0;
   if (len > i->size - f->off) len = i->size - f->off;
-  if (copy_to_user(ubuf, i->data + f->off, len)) return -EFAULT;
+  if (IS_ARENA(i)) {
+    u32 o = f->off & ((1u << arena_shift) - 1);
+    int r = 0;
+    if (arena_hot.ino == i && arena_hot.c == f->off >> arena_shift && arena_hot.pid == cur->pid && o + len <= 1u << arena_shift) {
+      if (((copy_fn)(usize)(arena_hot.slot + 1))(ubuf, arena_hot.base + o, len)) return -EFAULT; /* the same chunk as last time: no lookup */
+    } else if ((arena_flags & 32) && len <= RA_SIZE / 4 && (r = ra_read(f, ubuf, len))) { if (r < 0) return -EFAULT; }
+    else if (arena_read(i, f->off, 1, ubuf, len)) return -EFAULT;
+  }
+  else if (copy_to_user(ubuf, i->data + f->off, len)) return -EFAULT;
   f->off += len;
   /* access time, "relatime" without the 24-hour rule: only when the file changed since
    * it was last read, so a read of an unchanged file never reads the clock */
@@ -781,10 +835,26 @@ static long reg_write(struct file *f, u32 ubuf, u32 len) {
   if (!user_ok(ubuf, len)) return -EFAULT; /* before growing the file for nothing */
   if ((u64)f->off + len > 0xffffffffu) return -ENOSPC;
   if (i->sflags & S_PERSIST_BIT) { long e = store_room(i, f->off + len); if (e) return e; } /* the browser's storage is full */
-  if (reg_reserve(i, f->off + len)) return -ENOSPC;
   u32 lo = f->off;
+  if (arena_min && !IS_ARENA(i) && (f->off + len > arena_min || i->spare == ARENA_ALWAYS)) reg_to_arena(i); /* if it cannot move, it stays inside */
+  if (IS_ARENA(i)) {
+    /* bytes past the size are zero in every chunk (truncate keeps it so), so a hole needs no work */
+    if (f->off > i->size) lo = i->size;
+    u32 o = f->off & ((1u << arena_shift) - 1);
+    int e;
+    if (arena_hot.ino == i && arena_hot.c == f->off >> arena_shift && arena_hot.pid == cur->pid && o + len <= 1u << arena_shift && f->off <= i->size) {
+      arena_wgen++;
+      e = ((copy_fn)(usize)arena_hot.slot)(arena_hot.base + o, ubuf, len); /* the chunk is there and there is no gap: no lookup */
+    } else e = arena_write(i, f->off, 1, ubuf, len);
+    if (e) { /* a chunk could not be had part of the way: nothing past the size may stay behind */
+      if (e != -EFAULT && f->off + len > i->size) { if (i->size) arena_trunc(i, i->size); else reg_drop(i); }
+      return e == -EFAULT ? -EFAULT : -ENOSPC;
+    }
+  } else {
+  if (reg_reserve(i, f->off + len)) return -ENOSPC;
   if (f->off > i->size) { lo = i->size; memset(i->data + i->size, 0, f->off - i->size); }
   if (copy_from_user(i->data + f->off, ubuf, len)) return -EFAULT;
+  }
   f->off += len;
   if (f->off > i->size) i->size = f->off;
   i->mtime = i->ctime = vfs_now();
@@ -803,6 +873,12 @@ const struct fops dir_fops = {NULL, NULL, always_ready, dir_close, NULL};
 int reg_truncate(struct inode *i, u32 size) {
   u32 old = i->size;
   if (size > i->size && (i->sflags & S_PERSIST_BIT)) { long e = store_room(i, size); if (e) return e; }
+  if (arena_min && !IS_ARENA(i) && (size > arena_min || (size && i->spare == ARENA_ALWAYS))) reg_to_arena(i);
+  if (IS_ARENA(i)) {
+    if (size < i->size) arena_trunc(i, size); /* frees whole chunks past the end, zeroes the rest of the last one */
+    else if (size > i->size) arena_expose(i, i->size, size);
+    if (!size) i->owned = 0; /* empty: an ordinary file again (data is NULL, cap 0) */
+  } else
   if (size > i->size) { if (reg_reserve(i, size)) return -ENOSPC; memset(i->data + i->size, 0, size - i->size); }
   i->size = size;
   i->mtime = i->ctime = vfs_now();

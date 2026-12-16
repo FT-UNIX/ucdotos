@@ -52,6 +52,7 @@ int lstat(const char *p, struct stat *st) { return __sysret(__syscall4(SYS_newfs
 int fstat(int fd, struct stat *st) { return __sysret(__syscall2(SYS_fstat, fd, st)); }
 int access(const char *p, int mode) { return __sysret(__syscall3(SYS_faccessat, AT_FDCWD, p, mode)); }
 int ftruncate(int fd, off_t n) { return __sysret(__syscall2(SYS_ftruncate, fd, n)); }
+int memfd_create(const char *name, unsigned flags) { return __sysret(__syscall2(SYS_memfd_create, name, flags)); }
 int isatty(int fd) { struct stat st; return fstat(fd, &st) == 0 && S_ISCHR(st.st_mode); }
 pid_t getpid(void) { return __syscall0(SYS_getpid); }
 pid_t getppid(void) { return __syscall0(SYS_getppid); }

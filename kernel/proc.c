@@ -56,6 +56,7 @@ long block(double timeout_ms) { return block_sig(timeout_ms, 0); }
 long block_nr(double timeout_ms) { return block_sig(timeout_ms, 1); }
 
 /* ---- files ---- */
+extern const struct fops reg_lk_fops;
 struct file *file_new(const struct fops *ops, struct inode *ino, int flags, void *priv) {
   struct file *f = kzalloc(sizeof *f);
   if (!f) return NULL;
@@ -66,6 +67,7 @@ struct file *file_new(const struct fops *ops, struct inode *ino, int flags, void
 void file_put(struct file *f) {
   if (--f->refs) return;
   if (f->ops->close) f->ops->close(f);
+  if (f->priv && (f->ops == &reg_fops || f->ops == &reg_lk_fops)) kfree(f->priv); /* ARENA follow-up 2: the read-ahead window */
   if (f->ino) inode_put(f->ino);
   kfree(f);
 }
@@ -100,9 +102,11 @@ int proc_spawn(struct proc *parent, const char *path, u8 *args, u32 args_len, co
   if (!exe) return lerr;
   if ((exe->mode & S_IFMT) != S_IFREG) return -EACCES;
   { int e = vfs_may_exec(exe); if (e) return e; } /* file system: no execute bit, or contents still loading (kernel/vfs.c) */
-  if (exe->size < 8 || memcmp(exe->data, "\0asm", 4)) return -ENOEXEC;
+  { u8 magic[4]; if (exe->size < 8 || reg_kread(exe, 0, magic, 4) || memcmp(magic, "\0asm", 4)) return -ENOEXEC; }
+  u8 *image = NULL; /* ARENA: the host compiles from kernel memory, so the program is copied in for the call */
+  if (IS_ARENA(exe) && (!(image = kmalloc(exe->size)) || reg_kread(exe, 0, image, exe->size))) { kfree(image); return -ENOMEM; }
   int pid = pid_alloc();
-  if (!pid) return -EAGAIN;
+  if (!pid) { kfree(image); return -EAGAIN; }
   struct proc *p = &procs[pid];
   memset(p, 0, sizeof *p);
   p->pid = pid;
@@ -130,7 +134,8 @@ int proc_spawn(struct proc *parent, const char *path, u8 *args, u32 args_len, co
     sig_fork_copy(p, parent);
     sig_exec_reset(p);
   }
-  host_spawn(pid, exe->data, exe->size, !exe->owned);
+  if (image) { host_spawn(pid, image, exe->size, 0); kfree(image); } /* the host has taken its copy by the time the call returns */
+  else host_spawn(pid, exe->data, exe->size, !exe->owned);
   return pid;
 }
 static void proc_free(struct proc *p) {
@@ -204,6 +209,7 @@ long proc_wait(int pid, u32 ustatus, int options) {
 EXPORT(set_current) void set_current(int pid) { cur = &procs[pid]; }
 EXPORT(proc_attach) void proc_attach(int pid, copy_fn in, copy_fn out, size_fn pages) {
   procs[pid].copy_in = in; procs[pid].copy_out = out; procs[pid].mem_pages = pages;
+  arena_proc_attach(pid);
 }
 /* the host reports how long the process ran since it was last resumed */
 EXPORT(proc_account) void proc_account(int pid, double ms) { procs[pid].cpu_ms += ms; }

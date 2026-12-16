@@ -119,6 +119,21 @@ static __attribute__((noinline)) long open_nd(struct nameidata *nd, int flags, i
   return install(f, flags);
 }
 
+/* ARENA follow-up 2: memfd_create(name, flags), Linux's number. A regular file with no name, gone
+ * with its last descriptor. Its contents go to an arena whatever the size (when the mode is
+ * on), so a program can keep a large buffer there and give it back with ftruncate. The name
+ * is not kept. flags: MFD_CLOEXEC (1) only. */
+struct inode *vfs_inode_new(u32 mode);
+static long fs_memfd_create(u32 uname, u32 flags) {
+  (void)uname;
+  if (flags & ~1u) return -EINVAL;
+  struct inode *i = vfs_inode_new(S_IFREG | 0600);
+  if (!i) return -ENOMEM;
+  i->owned = 1; i->spare = ARENA_ALWAYS;
+  struct file *f = file_new(&reg_fops, i, O_RDWR, NULL);
+  if (!f) { inode_drop(i); return -ENOMEM; }
+  return install(f, (flags & 1) ? O_CLOEXEC : 0);
+}
 long fs_openat(int dirfd, u32 upath, int flags, int mode) {
   char path[VFS_PATH_MAX] __attribute__((aligned(64)));
   long err = path_from_user(path, upath);
@@ -150,6 +165,7 @@ static u32 dir_size(struct inode *i) { return i->dir ? 40 + 20 * i->dir->count :
 static void put_ts(struct timespec *t, s64 kt) { t->tv_sec = KT_SEC(kt); t->tv_nsec = KT_NSEC(kt); }
 static u64 blocks(struct inode *i) {
   if (S_ISREG(i->mode) && i->priv) return remote_blocks(i); /* a remote file: what has arrived so far */
+  if (IS_ARENA(i)) return arena_blocks(i); /* the chunks held: a sparse file reports less than its size */
   return S_ISREG(i->mode) ? ((u64)i->size + 511) / 512 : S_ISDIR(i->mode) ? 8 : 0;
 }
 static void fill_stat(struct stat *st, struct inode *i) {
@@ -838,6 +854,7 @@ long fs_syscall(long nr, long a, long b, long c, long d, long e) {
   case SYS_symlinkat: return fs_symlinkat(a, b, c);
   case SYS_readlinkat: return fs_readlinkat(a, b, c, d);
   case SYS_ftruncate: return fs_ftruncate(a, b);
+  case SYS_memfd_create: return fs_memfd_create(a, b);
   case SYS_truncate: return fs_truncate(a, b);
   case SYS_fallocate: return fs_fallocate(a, b, c, d);
   case SYS_fchmod: return fs_fchmod(a, b);

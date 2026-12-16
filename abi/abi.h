@@ -25,6 +25,7 @@ typedef long ssize;
 #define SYS_unlinkat 35
 #define SYS_utimensat 88
 #define SYS_ftruncate 46
+#define SYS_memfd_create 279 /* ARENA prototype, follow-up 2: (name, flags) -> fd of an unnamed file */
 #define SYS_chdir 49
 #define SYS_openat 56
 #define SYS_close 57
