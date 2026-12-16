@@ -10,7 +10,13 @@ B       := build
 KSRC    := $(wildcard kernel/*.c) lib/string.c lib/fmt.c lib/mem.s
 KLDFLAGS := -Wl,--no-entry -Wl,--export-table -Wl,--growable-table -Wl,-z,stack-size=262144 -Wl,--stack-first
 
-LIBC_SRC := $(wildcard libc/src/*.c) lib/string.c lib/fmt.c
+# MALLOC=NAME builds the C library with libc/alloc/NAME.c in place of libc/src/malloc.c:
+# allocator candidates and the trace hook, for measuring (tools/bench/alloc/README).
+# Empty (the default) is today's allocator. Use one build directory per value.
+# MALLOCFLAGS are extra compiler flags for that one file (for example -DGROW_PAGES=1).
+MALLOC  :=
+MALLOCFLAGS :=
+LIBC_SRC := $(filter-out $(if $(MALLOC),libc/src/malloc.c),$(wildcard libc/src/*.c)) $(if $(MALLOC),libc/alloc/$(MALLOC).c) lib/string.c lib/fmt.c
 LIBC_OBJ := $(patsubst %.c,$(B)/obj/%.o,$(LIBC_SRC)) $(B)/obj/lib/mem.o
 LIBC_HDR := $(wildcard libc/include/*.h libc/include/sys/*.h) abi/abi.h
 UCFLAGS := $(CFLAGS) -Ilibc/include -Ilibgfx -Ilibui
@@ -37,6 +43,10 @@ $(B)/kernel.wasm: $(KSRC) kernel/kernel.h abi/abi.h
 $(B)/obj/%.o: %.c $(LIBC_HDR)
 	@mkdir -p $(dir $@)
 	@$(CC) $(UCFLAGS) -c -o $@ $<
+# The allocator candidates (MALLOC=NAME) are built from shared parts.
+$(B)/obj/libc/alloc/%.o: libc/alloc/%.c $(wildcard libc/alloc/*.h) libc/src/malloc.c $(LIBC_HDR)
+	@mkdir -p $(dir $@)
+	@$(CC) $(UCFLAGS) $(MALLOCFLAGS) -c -o $@ $<
 # The libc's memcpy/memmove/memset come from lib/umem.s (the kernel links lib/mem.s). The
 # object keeps the name mem.o so that it replaces the old member in an existing libc.a.
 $(B)/obj/lib/mem.o: lib/umem.s

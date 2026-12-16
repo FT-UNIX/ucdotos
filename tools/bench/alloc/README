@@ -1,0 +1,121 @@
+Allocator benchmark and candidates
+==================================
+
+Measurement material for the C library allocator (libc/src/malloc.c). Nothing here
+changes the default build: today's allocator is used unless make gets MALLOC=NAME.
+
+The pieces
+----------
+
+  libc/src/malloc.c            today's allocator, untouched
+  libc/alloc/NAME.c            what MALLOC=NAME links in its place:
+    trace       today's allocator plus a recorder of every call (for record.mjs)
+    basehooks   today's allocator plus __malloc_holes (the fork stream's function), so the
+                benchmark can ask it for its free blocks
+    bt          boundary tags, one doubly linked list of free blocks (first fit, newest first)
+    tlsf        boundary tags, two-level index of free blocks (bitmaps, no list walk)
+    sc          size classes (4 KiB slabs) for blocks up to 256 bytes, on top of bt
+    tlsc        the same size classes on top of tlsf
+    tlsf8, tlsc8   tlsf and tlsc with 8-byte instead of 16-byte alignment
+    basestep    a copy of today's allocator with the growth step as a parameter, plus __malloc_holes
+  MALLOCFLAGS=-DGROW_PAGES=N   smallest growth step in 64 KiB pages for the candidates and
+                               basestep (today's allocator and the candidates use 4)
+  libc/alloc/bt_core.h         the heap of blocks with boundary tags, shared by all candidates
+  libc/alloc/fl_list.h, fl_tlsf.h   the two indexes of free blocks
+  libc/alloc/plain.h, slab.h   malloc/free/realloc/calloc without and with size classes
+  bin/abench.c                 the benchmark program: replayer, synthetic workloads, stress test
+  tools/bench/alloc/record.mjs     records call traces of real programs (needs MALLOC=trace)
+  tools/bench/alloc/scenarios.mjs  what the desktop is made to do while recording
+  tools/bench/alloc/mkimage.sh     adds the trace files to an image
+  tools/bench/alloc/freefirst.mjs  derives a trace that frees a large buffer before allocating its replacement
+  tools/bench/alloc/mem.mjs        memory table (exact, any machine load)
+  tools/bench/alloc/time.mjs       timing table (alternating runs, quiet machine only)
+  tools/bench/alloc/native.sh      native builds: glibc for reference, ours as 32-bit programs
+
+Every candidate provides, besides the four C functions:
+  int  __malloc_holes(unsigned *out, int cap, unsigned min)   free ranges, address order
+       (the contract of the fork stream's migration code)
+  void __malloc_walk(void (*fn)(void *p, unsigned usable, void *arg), void *arg)   blocks in use
+  int  __malloc_check(void)                                   self check, 0 when consistent
+A program that does not call them does not carry their code.
+
+Use one build directory per MALLOC value: the library archive is only added to.
+
+Recording traces
+----------------
+
+  make B=build-alloc-trace MALLOC=trace
+  # for the cc scenario, the compiler's sources go into that image:
+  mkdir -p build-alloc-trace/root/src/cc && \cp bin/cc/*.c bin/cc/*.h build-alloc-trace/root/src/cc/
+  tar --format=ustar --owner=0 --group=0 -C build-alloc-trace/root -cf build-alloc-trace/initrd.tar .
+
+  node tools/bench/alloc/record.mjs --runner=run --build=build-alloc-trace --name=shtests \
+       --init=/bin/sh --input='sh /usr/share/tests/sh-tests.sh\nexit\n'
+  node tools/bench/alloc/record.mjs --runner=run --build=build-alloc-trace --name=cc --init=/bin/sh \
+       --input='cd /src/cc\ncc -c parse.c -o /tmp/parse.o\ncc -o /tmp/cc2 util.c lex.c pp.c type.c parse.c gen.c wasm.c listing.c main.c\nls -l /tmp\nexit\n'
+  for s in desktop scroll vi; do
+    SCENARIO=$s node tools/bench/alloc/record.mjs --runner=shot --build=build-alloc-trace --name=$s \
+       --script=tools/bench/alloc/scenarios.mjs --quiet --out=build-alloc-trace/shots
+  done
+
+Files land in build-alloc-traces/ as NAME.PROGRAM.N.atr, with NAME.summary.json. The set
+used for the tables is build-alloc-traces/set/ (copies under short names):
+  vi.atr            vi.vi.*           vi on a 500,000 line file: load, move, edit, undo, write
+  sh.atr            shtests.sh.1      the shell running the whole shell test script
+  term-scroll.atr   scroll.term.*     a terminal printing 60,000 lines, clearing twice
+  term-desktop.atr  desktop.term.3    the first terminal while the window manager resizes it
+  cc.atr            cc.cc.1           cc compiling parse.c
+  ld.atr            cc.ld.*           ld linking the compiler
+  wm.atr            desktop.wm.1      the window manager, 5 terminals opened and closed 3 times
+  term-desktop-ff.atr   derived from term-desktop.atr with freefirst.mjs (not a recording)
+The desktop scenarios are driven by timers, so two recordings need not be identical call
+for call (not checked). Each scenario was recorded once. Inside the cc recording, the two
+compiles of parse.c made the same number of calls with the same peak.
+
+Measuring
+---------
+
+  for n in base basehooks bt tlsf sc tlsc; do m=$n; [ $n = base ] && m=
+    make B=build-a-$n MALLOC=$m PROGS="abench ubench"
+    sh tools/bench/alloc/mkimage.sh build-a-$n build-ab-$n
+  done
+  # memory (exact):
+  node tools/bench/alloc/mem.mjs --builds=base:build-ab-basehooks,bt:build-ab-bt,tlsf:build-ab-tlsf,sc:build-ab-sc,tlsc:build-ab-tlsc
+  # time, Node and Chromium (load below 3; takes the quiet lock):
+  sh tools/bench/alloc/native.sh build-native
+  node tools/bench/alloc/time.mjs --builds=base:build-ab-base,bt:build-ab-bt,tlsf:build-ab-tlsf,sc:build-ab-sc,tlsc:build-ab-tlsc --native=build-native/abench-glibc
+  node tools/bench/alloc/time.mjs --mode=browser --builds=base:build-ab-base,bt:build-ab-bt,tlsf:build-ab-tlsf,sc:build-ab-sc,tlsc:build-ab-tlsc
+  # growth step (1 page instead of 4), then the same two tools with these build directories:
+  make B=build-a-tlsf-g1 MALLOC=tlsf MALLOCFLAGS=-DGROW_PAGES=1 PROGS="abench ubench"
+  make B=build-a-base-g1 MALLOC=basestep MALLOCFLAGS=-DGROW_PAGES=1 PROGS="abench ubench"
+  # what one memory.grow costs (fresh process per figure):
+  node tools/run.mjs --build=build-ab-base --init=/bin/abench --args="--growcost 1 4096 touch"
+  # one build by hand:
+  node tools/run.mjs --build=build-ab-bt --init=/bin/abench
+  node tools/run.mjs --build=build-ab-bt --init=/bin/abench --args="--mem --only t-vi"
+
+Correctness
+-----------
+
+  node tools/run.mjs --build=build-a-bt --init=/bin/abench --args="--stress 1 200000"
+  SAN=1 sh tools/bench/alloc/native.sh build-native-san bt tlsf sc tlsc
+  ./build-native-san/abench-bt --stress 3 300000
+
+The stress test keeps a model of every block (address, size, a byte pattern). It checks
+the pattern before every free and realloc, that calloc memory is zero, that no two blocks
+overlap, that the allocator's own walk reports exactly the model's blocks, and that no
+reported hole touches a live block. Then it overwrites every reported hole, as a migration
+that does not copy holes would, and goes on. Twice it frees everything, and every 16,384
+calls it grows the memory itself by a page, which the allocator must leave alone.
+
+Workloads
+---------
+
+  t-*           recorded traces (above)
+  s-churn       the ubench row: 200,000 blocks of 16 to 1039 bytes, 1,000 live, random slot
+  s-smallrand   30,000 blocks of 8 to 128 bytes, freed in random order, three times
+  s-fifo        300,000 blocks of 32 to 1024 bytes, 5,000 live, freed oldest first
+  s-grow        eight buffers grown by realloc in small steps to 512 KiB, small blocks in
+                between; then one buffer doubled from 64 KiB to 8 MiB
+  s-survivors   150,000 blocks of 16 bytes to 32 KiB; one in twenty is never freed
+  s-holes       20,000 blocks, every second freed, then larger blocks that fit no hole

@@ -1,0 +1,21 @@
+workload        alloc        live      heap      high       gap       end      copy frees max      mean heap/live     grows
+t-term-desktop  base         8702     12427     12147      7050      6970      7011        10         5      1.43         9
+t-term-desktop  base-g1      8702     12299     12147      6922      6970      7011        10         5      1.41        12
+t-term-desktop  bt           8702      8971      8970      3594      6970      7056       121        44      1.03         9
+t-term-desktop  bt-g1        8702      8971      8970      3594      6970      7056       121        44      1.03        14
+t-term-desktop  tlsf         8702     12169     12148      6793      6970      6973        77        19      1.40        10
+t-term-desktop  tlsf-g1      8702     12169     12148      6793      6970      6973        77        19      1.40        14
+t-term-desktop  sc           8702      8771      8760      3394      6970      7028        70        13      1.01         8
+t-term-desktop  sc-g1        8702      8771      8760      3394      6970      7028        70        13      1.01        12
+t-term-desktop  tlsc         8702     11969     11948      6593      6970      7028        71        14      1.38         9
+t-term-desktop  tlsc-g1      8702     11969     11948      6593      6970      7028        71        14      1.38        13
+t-term-desktop-ffbase         6972     10635     10415      6953      6970      7011         9         5      1.53         8
+t-term-desktop-ffbase-g1      6972     10507     10415      6825      6970      7011         9         5      1.51        11
+t-term-desktop-ffbt           6972      7243      7238      3561      6970      7061       121        44      1.04         8
+t-term-desktop-ffbt-g1        6972      7243      7238      3561      6970      7061       121        44      1.04        13
+t-term-desktop-fftlsf         6972     10441     10416      6759      6970      6999        77        19      1.50         9
+t-term-desktop-fftlsf-g1      6972     10441     10416      6759      6970      6999        77        19      1.50        13
+t-term-desktop-ffsc           6972      7043      7029      3361      6970      7043        70        13      1.01         7
+t-term-desktop-ffsc-g1        6972      7043      7029      3361      6970      7043        70        13      1.01        11
+t-term-desktop-fftlsc         6972     10241     10216      6559      6970      7052        70        14      1.47         8
+t-term-desktop-fftlsc-g1      6972     10241     10216      6559      6970      7052        70        14      1.47        12

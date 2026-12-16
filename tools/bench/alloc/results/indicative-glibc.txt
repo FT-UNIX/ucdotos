@@ -1,0 +1,14 @@
+  s-churn                 399000 ops  best      4.56 ms     11.4 ns/op
+  s-fifo                  595000 ops  best      8.92 ms     15.0 ns/op
+  s-grow                   39423 ops  best     10.24 ms    259.7 ns/op
+  s-holes                  55000 ops  best      1.87 ms     33.9 ns/op
+  s-smallrand             180000 ops  best     12.13 ms     67.4 ns/op
+  s-survivors             292898 ops  best     23.00 ms     78.5 ns/op
+  t-cc                      7561 ops  best      0.76 ms    101.2 ns/op
+  t-ld                     15048 ops  best      0.80 ms     53.1 ns/op
+  t-sh                   1810871 ops  best     22.13 ms     12.2 ns/op
+  t-term-desktop            1393 ops  best      0.77 ms    554.6 ns/op
+  t-term-desktop-ff         1393 ops  best      1.01 ms    724.8 ns/op
+  t-term-scroll            20940 ops  best      1.14 ms     54.3 ns/op
+  t-vi                   1001748 ops  best     26.35 ms     26.3 ns/op
+  t-wm                       267 ops  best      2.97 ms  11129.9 ns/op
