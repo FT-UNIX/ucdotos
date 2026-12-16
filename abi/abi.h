@@ -224,4 +224,49 @@ struct sysinfo {
 #define CLOCK_PROCESS_CPUTIME_ID 2 /* time this process has spent running */
 #define WNOHANG 1
 
+/* --- added for the package manager (file metadata, links, durability); the
+ * kernel may answer ENOSYS until it implements them --- */
+#ifndef SYS_symlinkat
+#define SYS_symlinkat 36
+#endif
+#ifndef SYS_linkat
+#define SYS_linkat 37
+#endif
+#ifndef SYS_fchmod
+#define SYS_fchmod 52
+#endif
+#ifndef SYS_fchmodat
+#define SYS_fchmodat 53
+#endif
+#ifndef SYS_fchownat
+#define SYS_fchownat 54
+#endif
+#ifndef SYS_fchown
+#define SYS_fchown 55
+#endif
+#ifndef SYS_readlinkat
+#define SYS_readlinkat 78
+#endif
+#ifndef SYS_fsync
+#define SYS_fsync 82
+#endif
+#ifndef SYS_fdatasync
+#define SYS_fdatasync 83
+#endif
+#ifndef SYS_umask
+#define SYS_umask 166
+#endif
+#ifndef AT_SYMLINK_NOFOLLOW
+#define AT_SYMLINK_NOFOLLOW 0x100
+#endif
+#ifndef S_IFLNK
+#define S_IFLNK 0120000
+#endif
+#ifndef EOPNOTSUPP
+#define EOPNOTSUPP 95
+#endif
+#ifndef ENOTSUP
+#define ENOTSUP EOPNOTSUPP
+#endif
+
 #endif

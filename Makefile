@@ -26,6 +26,10 @@ PROGS       := $(PROG_SINGLE) $(PROG_DIRS)
 # and libgfx (font rasterizer + 2D drawing).
 UI_SRC      := $(wildcard libui/*.c)
 GFX_SRC     := $(wildcard libgfx/*.c)
+# A program directory containing a file named USE_PKG links libpkg (the package
+# manager's logic) and libarc (archives and compression).
+PKG_SRC     := $(wildcard libpkg/*.c)
+ARC_SRC     := $(wildcard libarc/*.c)
 
 all: $(B)/kernel.wasm $(B)/initrd.tar
 
@@ -55,9 +59,16 @@ $(B)/libui.a: $(patsubst %.c,$(B)/obj/%.o,$(UI_SRC))
 $(B)/libgfx.a: $(patsubst %.c,$(B)/obj/%.o,$(GFX_SRC))
 	@echo "  AR    libgfx.a"
 	@$(AR) rcs $@ $^
+$(patsubst %.c,$(B)/obj/%.o,$(PKG_SRC) $(ARC_SRC)): libpkg/pkg.h libarc/arc.h
+$(B)/libpkg.a: $(patsubst %.c,$(B)/obj/%.o,$(PKG_SRC))
+	@echo "  AR    libpkg.a"
+	@$(AR) rcs $@ $^
+$(B)/libarc.a: $(patsubst %.c,$(B)/obj/%.o,$(ARC_SRC))
+	@echo "  AR    libarc.a"
+	@$(AR) rcs $@ $^
 
 # Link with the crt0 that matches main's signature: try (argc, argv) first, then (argc, argv, envp).
-gfx_lib = $(if $(wildcard bin/$(1)/USE_GFX),$(B)/libui.a $(B)/libgfx.a)
+gfx_lib = $(if $(wildcard bin/$(1)/USE_GFX),$(B)/libui.a $(B)/libgfx.a)$(if $(wildcard bin/$(1)/USE_PKG), $(B)/libpkg.a $(B)/libarc.a)
 define LINK
 	@mkdir -p $(B)/bin
 	@echo "  LINK  $(1)"

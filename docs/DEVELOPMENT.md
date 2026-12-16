@@ -28,7 +28,7 @@ make B=build-NAME dist               # also assemble build-NAME/dist for a web s
   cannot corrupt each other.
 - `PROGS=` exists because every `bin/*.c` and `bin/*/` is a program, and someone else's
   half-written program would otherwise break your build.
-- Outputs: `kernel.wasm`, `libc.a`, `libgfx.a`, `libui.a`, `bin/NAME` (wasm files with no
+- Outputs: `kernel.wasm`, `libc.a`, `libgfx.a`, `libui.a`, `libpkg.a`, `libarc.a`, `bin/NAME` (wasm files with no
   extension), `root/` (the staged filesystem), `initrd.tar`, and with `dist`: `dist/`.
 - There is no `clean` target on purpose. Use a new `B=` name. Do not `rm -rf`.
 - The initrd is `rootfs/` plus the programs under `/bin`, as a plain ustar archive.
@@ -43,6 +43,7 @@ make B=build-NAME dist               # also assemble build-NAME/dist for a web s
 | `bin/NAME/*.c` | every `.c` directly in the directory is compiled and linked. Subdirectories are not picked up (put tests there) |
 | `bin/NAME/CFLAGS` | optional file: extra compiler and linker flags for that program |
 | `bin/NAME/USE_GFX` | optional empty file: also link `libui.a` and `libgfx.a` |
+| `bin/NAME/USE_PKG` | optional empty file: also link `libpkg.a` and `libarc.a` (the package tools use it) |
 
 `main` may be `main(void)`, `main(int, char **)` or `main(int, char **, char **)`.
 The link tries `crt0_2.o` first and falls back to `crt0_3.o`.
@@ -120,6 +121,12 @@ Component suites:
 | Doom | `bin/doom/tests/*.mjs`, `mkimage.sh` | `shot.mjs`; needs a WAD (not in git) | play, demo, window tests pass |
 | vi, htop, fetch | native builds driven through a pty from Python | scripts were kept in a scratch directory and are NOT in the repo | vi 129, htop 72, fetch 64 |
 
+| package manager | `libpkg/tests/run.sh` | native, no network: `sh libpkg/tests/run.sh [OUTDIR]` (builds with ASan and UBSan, makes .deb fixtures from text with tar and ar) | 272 checks (235 unit checks inside) |
+| package manager in the OS | `libpkg/tests/os-test.sh`, `os/pkg-os.sh` | `sh libpkg/tests/os-test.sh build-NAME` (builds an image, stages fixtures, boots under Node) | 37 checks |
+| package manager on real repositories | `libpkg/tests/real-repos.sh`, `check-plan.py` | optional, DOWNLOADS about 75 MB of Debian and Ubuntu indexes; resolves packages per distribution and architecture | 48 resolutions; plans checked by `check-plan.py` |
+| maintainer script survey | `libpkg/tests/survey-scripts.py` | optional, DOWNLOADS the first few KiB of about 50 .debs | |
+| full index inside the OS | `libpkg/tests/os-bigindex.sh` | optional, needs a real Packages file | |
+
 Gap to know about: the vi/htop/fetch test scripts are not in the repository.
 
 ### Writing a kernel test
@@ -150,6 +157,16 @@ from `dev_open()` in `kernel/main.c`, and implement `struct fops`.
 
 **Change a default dotfile.** They are in `rootfs/etc/` and `rootfs/home/user/`. They are
 written to teach: keep every line commented.
+
+**Work on the package manager.** The logic is plain C in `libpkg/` and builds for the
+host: `sh libpkg/tests/build-native.sh OUTDIR` gives `OUTDIR/bin/dpkg`, `apt` and the
+rest. A host build refuses to touch `/`: always pass `--root=DIR` (dpkg) or `-o Dir=DIR`
+(apt), or set `DPKG_ROOT`. `UCOS_PKG_CONFDIR` points dpkg at another `dpkg.cfg`
+directory (tests use an empty one). Maintainer scripts in another root need
+`--force-script-chrootless`. `libarc/arc_standin.c` is a TEMPORARY stand-in for the
+archive library: on the host it decompresses through `xz`, `gzip` and `zstd`; inside
+UC.OS it reads only uncompressed archives. When the real `libarc` is merged, delete the
+stand-in (two definitions of the same functions will not link).
 
 **Start a process from C.** `spawn(path, argv, envp, fdmap)` or `spawnp(file, argv,
 fdmap)`. For a pipeline: create pipes with `pipe2(p, O_CLOEXEC)`, spawn each stage with

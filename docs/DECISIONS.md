@@ -65,6 +65,13 @@ Notes that go with these:
 | Source files carry SPDX tags and **no copyright holder line**. | Whose name goes there is the owners' call. | Add a line to the headers and README. |
 | `.gitignore` excludes build output and `bin/doom/wads/`. | Game data licence is undecided. | Edit `.gitignore`. |
 | The club's source documents (guidelines, PDF, PowerPoint, `unix-club-logo/`) are **not in git**. | They contain phone numbers and e-mail addresses. | An owner can add redacted versions. |
+| Package tools are named **`dpkg`, `dpkg-deb`, `dpkg-query`, `apt`, `apt-get`, `apt-cache`**, with Debian's options and output. | Debian documentation and scripts then apply as written. | The six one-line mains in `bin/`. |
+| Debian files go under the placeholder root **`/debian`** (`root /debian` in `rootfs/etc/dpkg/dpkg.cfg`). | Option (a) of the open layout question, so tests have somewhere to go. | That one line; every path goes through the configured root. |
+| The native package architecture is **`amd64`** (`PKG_NATIVE_ARCH`). | A placeholder until the binary engine chooses. | `native-architecture` in dpkg.cfg, or `-DPKG_NATIVE_ARCH=`. |
+| No repository is enabled by default; `rootfs/debian/etc/apt/sources.list` has commented examples. | Default sources are an owner's choice, and there is no network yet. | Uncomment a line. |
+| A changed conffile with a new package version keeps the user's copy and saves the package's as `.dpkg-dist` (dpkg would ask). | There is no interactive prompt in a script-driven run. | `--force-confnew`. |
+| A maintainer script that cannot run makes the step fail (as dpkg does); `--force-unrunnable-scripts` turns that into "logged and treated as done". | Fails safe; the forced mode is explicit. | dpkg.cfg line `force-unrunnable-scripts`. |
+| `apt install` prompts unless `-y` or the change is exactly what was asked; Recommends are installed (`APT::Install-Recommends`). | apt's defaults. | apt.conf or `--no-install-recommends`. |
 | OS identity strings: `uname` reports `UC.OS`, release `0.1.0`, machine `wasm32`, host name `42lisboa`, user `user`. | Needed something. | `kernel/kernel.h`, `kernel/syscall.c`, `bin/init.c`. |
 
 ## 3. Open: an owner needs to choose
@@ -83,6 +90,12 @@ Notes that go with these:
 | **Copyright holder** | the three authors, or the club | Licence headers |
 | **Brand theme colours** | approve or replace the placeholder blue, purple and aqua | |
 | **The 42 glyphs in public** | The club's own brief says to clear public use of the 42 logo with the campus. The mark (which contains the 42 glyphs) is drawn by fetch and the wallpaper. | Public launch |
+| **Where Debian's files go** | (a) a separate root such as `/debian` or one per distribution, with the binary engine translating paths like a chroot (now, placeholder); (b) merge into `/`, with UC.OS programs moving elsewhere or losing on collision (Debian has merged /usr: its /bin is a link to usr/bin, so Debian's ls would land on UC.OS's /bin/ls); (c) an overlay view per process. All three are a `root` line in dpkg.cfg plus engine work; see the package manager report. | What `dpkg -i` touches by default |
+| **Signature checks for apt** | none (now, with a warning on every update); write OpenPGP verification ourselves (RSA 4096 for Ubuntu and Debian, Ed25519 for Debian's newest key, SHA-256/512, packet parsing, a keyring in the image); trust a mirror served over https only | Using public mirrors safely |
+| **Packages whose scripts cannot run** | fail and leave them half-configured (now); skip and record (`--force-unrunnable-scripts`) by default; run them with UC.OS's shell (`--force-script-chrootless`) | Most real packages until the binary engine runs Debian's shell and tools |
+| **Default package sources** | none (now); Debian stable; Ubuntu LTS; both; a club mirror | `apt update` working out of the box |
+| **Package architecture** | amd64 (placeholder), arm64, riscv64, or several via `--add-architecture` | Which binaries the engine must run; sizes differ (see the report) |
+| **Program names** | `dpkg`/`apt` names (now) or UC.OS-specific names | |
 | **Browser floor** | JSPI needs Chrome/Edge 137+, Firefox 153+, Safari 27+. Accept, or add a fallback (a compile-time stack transform) for older browsers. | |
 
 ## 4. Background: the research that led here

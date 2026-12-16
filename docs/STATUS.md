@@ -21,6 +21,7 @@ in Chromium to a tiling desktop.
 | Doom | runs full-screen and in a window, 35 fps, saves and loads | needs a WAD: none is in the image |
 | Club content | the intro deck as files in `~/unix_club`, `man unix-club`, commented dotfiles | |
 | Licence | GPL-2.0-or-later: `LICENSE`, `README.md`, SPDX tags | |
+| Package manager (branch `feat/package-manager`, uncommitted) | `dpkg`, `dpkg-deb`, `dpkg-query`, `apt`, `apt-get`, `apt-cache` in `libpkg/`: .deb reading, the dpkg database and states, install/upgrade/remove/purge with shared directories, file conflicts, Replaces, conffiles, maintainer scripts and triggers; `apt update` from `file:` (and `http:` through curl or wget, tested only with a fake downloader), SHA-256 checks, a CDCL dependency solver | native: 272 of 272 (`libpkg/tests/run.sh`); in UC.OS: 37 of 37 (`libpkg/tests/os-test.sh`); 48 real resolutions on Debian 13 and Ubuntu 26.04, every plan checked by an independent checker |
 
 Committed: one commit on `main` (the first), pushed by an owner. Everything after it is uncommitted in the working tree: time slicing, `intr`, the process CPU clock, new `sysinfo` meaning, the browser test driver, the `crt0` argument fix, round 2 of the shell and the apps, and the context files.
 
@@ -47,6 +48,10 @@ Committed: one commit on `main` (the first), pushed by an owner. Everything afte
 | Safari is untested | JSPI support there rests on other projects' reports. |
 | Firefox is untested | Only Chromium and Node were run. |
 | Test scripts for vi, htop, fetch are not in the repo | They were written in a scratch directory. |
+| Package manager: no signature checks | `apt update` checks SHA-256 sums from Release down but not the OpenPGP signature on InRelease. It warns on every update. |
+| Package manager: needs libarc | `libarc/arc_standin.c` is temporary; inside UC.OS it cannot decompress, so only uncompressed .deb members and plain `Packages` files work there today. |
+| Package manager: nothing installed can run | Debian programs are Linux machine code; they wait for the binary engine. Most maintainer scripts call Debian programs too (`update-alternatives`, `dpkg-maintscript-helper`, debconf, `deb-systemd-helper`). |
+| Package manager: kernel limits | the kernel refuses file names over 63 bytes and paths over 255. apt's own names for index files pass that for Debian's main suite but not for trixie-updates, security or any Ubuntu suite (67 to 84 bytes), so `apt update` from those fails inside UC.OS. None of the 949 paths of the 18 real Debian packages tested natively was too long; the archive as a whole was not measured. No symlinks, hard links, modes, owners or fsync yet (the tools warn once and continue). `utimensat` ignores the times given and sets "now". |
 | Stray build directories | `build-*` directories in the working tree are git-ignored and can be deleted by an owner. |
 
 ## 3. Not built
@@ -60,6 +65,9 @@ Committed: one commit on `main` (the first), pushed by an owner. Everything afte
 - `/proc` contents, users and permissions, time zones, a clipboard.
 - The minishell port (waiting for the repo from an owner).
 - Running Linux programs: no libc port for recompiling them, no binary emulation.
+- Package manager pieces: OpenPGP signature checks, `dpkg-deb --build`, apt pinning
+  (`preferences`), dpkg's `updates/` journal, diversions and statoverrides, awaited
+  triggers, debconf, an on-disk index cache.
 - A compressed image for hosting (the 7.3 MB initrd gzips to roughly half; not wired in).
 
 ## 4. Waiting for an owner

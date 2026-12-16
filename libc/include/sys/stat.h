@@ -11,4 +11,11 @@ int stat(const char *, struct stat *);
 int lstat(const char *, struct stat *);
 int fstat(int, struct stat *);
 int mkdir(const char *, mode_t);
+/* libc/src/pkg_compat.c; may fail with ENOSYS */
+#define S_ISLNK(m) (((m)&S_IFMT) == S_IFLNK)
+int chmod(const char *, mode_t);
+int fchmod(int, mode_t);
+int utimensat(int, const char *, const struct timespec[2], int);
+int futimens(int, const struct timespec[2]);
+mode_t umask(mode_t);
 #endif
