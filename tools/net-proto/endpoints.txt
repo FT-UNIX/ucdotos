@@ -1,0 +1,65 @@
+# Endpoints probed by survey.sh (curl) and survey-page.mjs (headless Chromium).
+# One per line: group | label | URL. Lines starting with # are ignored.
+# The URLs are real files the three uses need (apt, curl/wget downloads, git clone).
+debian | deb.debian.org Release https | https://deb.debian.org/debian/dists/bookworm/Release
+debian | deb.debian.org Release http | http://deb.debian.org/debian/dists/bookworm/Release
+debian | deb.debian.org pool .deb | https://deb.debian.org/debian/pool/main/h/hello/hello_2.10-3_amd64.deb
+debian | cdn-fastly.deb.debian.org | https://cdn-fastly.deb.debian.org/debian/dists/bookworm/Release
+debian | debian.map.fastlydns.net | https://debian.map.fastlydns.net/debian/dists/bookworm/Release
+debian | security.debian.org | https://security.debian.org/debian-security/dists/bookworm-security/InRelease
+debian | snapshot.debian.org | https://snapshot.debian.org/archive/debian/20240101T000000Z/dists/bookworm/Release
+debian | ftp.debian.org | https://ftp.debian.org/debian/dists/bookworm/Release
+debian | ftp.de.debian.org | https://ftp.de.debian.org/debian/dists/bookworm/Release
+debian | ftp.pt.debian.org | https://ftp.pt.debian.org/debian/dists/bookworm/Release
+debian | ftp.us.debian.org | https://ftp.us.debian.org/debian/dists/bookworm/Release
+debian | mirrors.kernel.org debian | https://mirrors.kernel.org/debian/dists/bookworm/Release
+debian | mirrors.edge.kernel.org debian | https://mirrors.edge.kernel.org/debian/dists/bookworm/Release
+debian | mirror.init7.net debian | https://mirror.init7.net/debian/dists/bookworm/Release
+debian | mirrors.dotsrc.org debian | https://mirrors.dotsrc.org/debian/dists/bookworm/Release
+debian | ftp.halifax.rwth-aachen.de debian | https://ftp.halifax.rwth-aachen.de/debian/dists/bookworm/Release
+ubuntu | archive.ubuntu.com https | https://archive.ubuntu.com/ubuntu/dists/noble/Release
+ubuntu | archive.ubuntu.com http | http://archive.ubuntu.com/ubuntu/dists/noble/Release
+ubuntu | ports.ubuntu.com | https://ports.ubuntu.com/ubuntu-ports/dists/noble/Release
+ubuntu | security.ubuntu.com | https://security.ubuntu.com/ubuntu/dists/noble-security/Release
+ubuntu | pt.archive.ubuntu.com | https://pt.archive.ubuntu.com/ubuntu/dists/noble/Release
+ubuntu | de.archive.ubuntu.com | https://de.archive.ubuntu.com/ubuntu/dists/noble/Release
+ubuntu | mirrors.edge.kernel.org ubuntu | https://mirrors.edge.kernel.org/ubuntu/dists/noble/Release
+ubuntu | mirror.init7.net ubuntu | https://mirror.init7.net/ubuntu/dists/noble/Release
+github | github.com info/refs (clone) | https://github.com/octocat/Hello-World.git/info/refs?service=git-upload-pack
+github | github.com archive tarball | https://github.com/octocat/Hello-World/archive/refs/heads/master.tar.gz
+github | codeload.github.com | https://codeload.github.com/octocat/Hello-World/tar.gz/refs/heads/master
+github | raw.githubusercontent.com | https://raw.githubusercontent.com/octocat/Hello-World/master/README
+github | api.github.com | https://api.github.com/repos/octocat/Hello-World
+github | release asset via github.com | https://github.com/cli/cli/releases/download/v2.40.0/gh_2.40.0_checksums.txt
+github | objects.githubusercontent.com | https://objects.githubusercontent.com/
+gitlab | gitlab.com info/refs | https://gitlab.com/gitlab-org/gitlab-test.git/info/refs?service=git-upload-pack
+gitlab | gitlab.com raw | https://gitlab.com/gitlab-org/gitlab-test/-/raw/master/README.md
+gitlab | gitlab.com api | https://gitlab.com/api/v4/projects/gitlab-org%2Fgitlab-test
+codeberg | codeberg.org info/refs | https://codeberg.org/forgejo/forgejo.git/info/refs?service=git-upload-pack
+codeberg | codeberg.org raw | https://codeberg.org/forgejo/forgejo/raw/branch/forgejo/README.md
+codeberg | codeberg.org api | https://codeberg.org/api/v1/repos/forgejo/forgejo
+pkg | crates.io api | https://crates.io/api/v1/crates/serde
+pkg | static.crates.io | https://static.crates.io/crates/serde/serde-1.0.0.crate
+pkg | index.crates.io | https://index.crates.io/se/rd/serde
+pkg | registry.npmjs.org | https://registry.npmjs.org/left-pad
+pkg | registry.npmjs.org tarball | https://registry.npmjs.org/left-pad/-/left-pad-1.3.0.tgz
+pkg | pypi.org simple | https://pypi.org/simple/requests/
+pkg | pypi.org json | https://pypi.org/pypi/requests/json
+pkg | files.pythonhosted.org | https://files.pythonhosted.org/packages/ac/c3/e2a2b89f2d3e2179abd6d00ebd70bff6273f37fb3e0cc209f48b39d00cbf/requests-2.34.2.tar.gz
+src | ftp.gnu.org | https://ftp.gnu.org/gnu/hello/hello-2.12.tar.gz.sig
+src | ftpmirror.gnu.org | https://ftpmirror.gnu.org/gnu/hello/hello-2.12.tar.gz.sig
+src | cdn.kernel.org | https://cdn.kernel.org/pub/linux/kernel/v6.x/sha256sums.asc
+src | git.kernel.org info/refs | https://git.kernel.org/pub/scm/git/git.git/info/refs?service=git-upload-pack
+src | downloads.sourceforge.net | https://downloads.sourceforge.net/project/zlib/zlib/1.2.11/zlib-1.2.11.tar.gz
+src | cdn.jsdelivr.net (GitHub files) | https://cdn.jsdelivr.net/gh/octocat/Hello-World@master/README
+src | cdn.jsdelivr.net (npm files) | https://cdn.jsdelivr.net/npm/left-pad@1.3.0/index.js
+src | unpkg.com | https://unpkg.com/left-pad@1.3.0/index.js
+dns | cloudflare-dns.com json | https://cloudflare-dns.com/dns-query?name=deb.debian.org&type=A
+dns | dns.google json | https://dns.google/resolve?name=deb.debian.org&type=A
+dns | dns.google wire | https://dns.google/dns-query?dns=AAABAAABAAAAAAAAA2RlYgZkZWJpYW4Db3JnAAABAAE
+dns | cloudflare-dns.com wire | https://cloudflare-dns.com/dns-query?dns=AAABAAABAAAAAAAAA2RlYgZkZWJpYW4Db3JnAAABAAE
+dns | dns.quad9.net wire | https://dns.quad9.net/dns-query?dns=AAABAAABAAAAAAAAA2RlYgZkZWJpYW4Db3JnAAABAAE
+cors-mirror | mirrors.sdu.edu.cn debian | https://mirrors.sdu.edu.cn/debian/dists/bookworm/Release
+cors-mirror | mirrors.sdu.edu.cn debian .deb | https://mirrors.sdu.edu.cn/debian/pool/main/h/hello/hello_2.10-3_amd64.deb
+cors-mirror | mirrors.sdu.edu.cn ubuntu | https://mirrors.sdu.edu.cn/ubuntu/dists/noble/Release
+cors-mirror | mirrors.sdu.edu.cn http | http://mirrors.sdu.edu.cn/debian/dists/bookworm/Release
