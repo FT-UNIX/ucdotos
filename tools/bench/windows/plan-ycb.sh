@@ -1,0 +1,2 @@
+# Standing boot rows for the yield variants that change every program: fixed merge 96abff0 (opt-fx74, twice) against sy (kernel sched_yield preempts at slice end) and h0 (host serves sub-ms waits as one event-loop turn). Chromium: boot first frame, worst frame gap, page Pss.
+ab3 ycb74 fix=opt-fx74:build-o,ctl=opt-fx74:build-o,sy=opt-fxsy:build-o,h0=opt-fxh0:build-o 560 --rounds=16 --max-load=5 --mode=browser --prog= --script=opt-mem/tools/bench/mem/imghold.mjs '--query=scale=1&nostore'

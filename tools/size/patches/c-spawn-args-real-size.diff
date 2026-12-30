@@ -1,0 +1,43 @@
+# c. The argument block of a spawned process at its real size.   Against main 3e5abe7, kernel/syscall.c.
+#
+# What it changes: sys_spawn gathers argv and the environment in a 64 KiB block and hands that
+# block to the process, which keeps it until it is freed. With these two lines the strings
+# are copied into a block of their real length and the 64 KiB block is freed at once (it is
+# working room, reused by the next spawn). If the small block cannot be had, the large one is
+# kept as today. The 64 KiB limit and E2BIG are unchanged.
+#
+# Memory, before and after (16 children `sleep 100000`, no environment: 21 bytes of arguments):
+#   node --import ./tools/size/memhook.mjs tools/size/kobj.mjs --build=BUILD proc 16
+#   kernel heap in use per live process:   65,552 bytes before      32 after
+# Desktop (rest.mjs as in patch a, one run each), kernel heap in use:
+#   after boot (6 processes):       14,738,848 before   14,411,968 after   (326,880 less)
+#   with three terminals (10):      17,230,496 before   16,642,080 after   (588,416 less)
+#   64 KiB blocks left: 1 and 3 (the output buffer of each pty), against 6 and 12.
+#   The kernel's memory size is the same in both (15,859,712 and 17,956,864): the heap grows
+#   1 MiB at a time and the space saved is free inside it.
+#
+# Suites on build-p-c: ktest 109 checks, 0 failed; libctest 290, 0 failed; sh-tests 238, 238
+# passed. The window manager tests were not run on this one.
+#
+# The fork stream (read only, $UC_ROOT/.worktrees/fork): its sys_spawn has the same
+# lines and a dry run of `patch` applies this diff cleanly. It also has a second copy of the
+# same code, args_from_user in kernel/fork.c (used by execve), with the same 64 KiB block:
+# the same two lines would go there before `*out = args; *outlen = len;`. Not built there.
+#
+# Not tested: speed (one more small allocation and a copy of the strings per spawn; no
+# timing was possible); Chromium.
+#
+# Images: `make B=build-all2` (main 3e5abe7 plus the measuring programs bin/kobj.c,
+# bin/sockbench.c, bin/sockfail.c), then `sh tools/size/kvariant.sh build-all2 build-p-X FILE=PATCHED`
+# builds the kernel from a private copy of kernel/ with this change and puts it beside the same image.
+--- a/kernel/syscall.c
++++ b/kernel/syscall.c
+@@ -298,6 +298,8 @@
+     }
+   }
+   memcpy(args, counts, 8);
++  u8 *fit = kmalloc(len); /* the 64 KiB block was working room: the process keeps only what was used */
++  if (fit) { memcpy(fit, args, len); kfree(args); args = fit; }
+   int fdmap[3] = {-1, -1, -1};
+   if (ufdmap && copy_from_user(fdmap, ufdmap, sizeof fdmap)) { kfree(args); return -EFAULT; }
+   int pid = proc_spawn(cur, path, args, len, ufdmap ? fdmap : NULL);

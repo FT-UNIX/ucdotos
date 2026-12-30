@@ -1,0 +1,156 @@
+# b. Socket queues that start at 4 KiB and grow to 512 KiB.   Against main 3e5abe7, kernel/sock.c.
+#
+# What it changes: each direction of a connection starts with a 4 KiB block (SOCK_MIN) instead
+# of 512 KiB (SOCK_BUF, still the most a direction can hold). When a write does not fit, the
+# queue is moved into a block twice as large (as many doublings as the write needs, up to
+# SOCK_BUF). A queue never shrinks: one that carried a full window frame stays at 512 KiB
+# until the connection closes. Short writes at 512 KiB, blocking, EPIPE and EAGAIN are as before.
+#
+# What happens when growth fails (sock_grow cannot get a block):
+#   - Growth is tried before any byte of the write is copied. The new block is allocated
+#     first; only when it exists are the queued bytes copied to its front and the old block
+#     freed. If no block can be had the queue is not touched: its block, head, length and
+#     capacity stay exactly as they were. Bytes the kernel accepted are never lost or moved.
+#   - If the wanted size cannot be had, sock_grow tries half of it, and so on down to twice the
+#     present size. Any larger block is used.
+#   - The writer then sees the queue as it is: if there is room, it gets a short count (what
+#     fitted); if there is none, a non-blocking writer gets EAGAIN and a blocking one waits on
+#     the queue (wq), exactly the path of a full queue today. It is woken when the reader
+#     takes bytes (sock_read) or the peer closes (sock_destroy), and the restarted call tries
+#     to grow again. A writer only waits when the queue holds at least 4 KiB, so there is
+#     always something for the reader to take: no wait without a wake-up.
+#   - poll: a full queue that may still grow is grown inside sock_poll, and POLLOUT is
+#     reported only when there is room afterwards. So "writable" always means the next write
+#     takes at least one byte. (The first prototype reported such a queue writable while the
+#     write returned EAGAIN: a busy loop for a non-blocking writer when memory is short.)
+#   - copy_from_user failing after a growth: as before, the length is not advanced.
+# The kernel has no way to force an allocation failure. For the check, a test-only hook
+# (test-kmalloc-fail-hook.diff, NOT part of this patch) lets the host make every allocation
+# of 8 KiB or more fail, and bin/sockfail.c checks the points above in the style of ktest:
+#   node tools/size/sockfail.mjs --build=build-p-b-test       (patch b + the hook)
+#   sockfail: 23 checks, 0 failed. They cover: growth with a wrapped queue keeps the order;
+#   a 600,000 byte write is cut to 524,288; with allocations refused a 5,000 byte write
+#   into a queue holding 3,000 takes 1,096, the next write gets EAGAIN, poll does not say
+#   writable, the 4,096 accepted bytes come back unchanged; a blocking writer gets 200,000
+#   bytes to a reader in another process through a queue that stays 4 KiB, all in order;
+#   with allocations allowed again the queue grows.
+#   The same test on the first prototype (no poll change) fails 1 check, the poll one.
+#
+# Memory, before and after:
+#   node --import ./tools/size/memhook.mjs tools/size/kobj.mjs --build=BUILD sock 16
+#   kernel heap per connected pair:         1,048,960 bytes before      8,576 after
+#   kernel memory size for 16 pairs:      +16,777,216 before       +1,048,576 after (the heap grows 1 MiB at a time)
+#   the same after 2 MiB in 4 KiB messages (sockio 16 2097152): 8,576 per pair (nothing grew)
+# Desktop (rest.mjs as in patch a, one run each):
+#   kernel memory after boot:         15,859,712 before   14,811,136 after   (heap in use 14,738,848 and 13,436,320)
+#   with three terminals:             17,956,864 before   15,859,712 after   (heap in use 17,230,496 and 14,887,584)
+#   After boot one of the four directions had grown to 512 KiB (the terminal's pixels), with
+#   three terminals three of eight.
+#
+# Suites on build-p-b: ktest 109 checks, 0 failed; libctest 290, 0 failed; sh-tests 238, 238
+# passed; window manager tests 126 PASS, 0 FAIL.
+#
+# Not tested: speed (growth copies the queued bytes once per doubling; no timing was
+# possible); Chromium; a real out-of-memory kernel (only the hook); the fork stream's kernel
+# (a dry run of `patch` on its kernel/sock.c applies cleanly).
+#
+# Images: `make B=build-all2` (main 3e5abe7 plus the measuring programs bin/kobj.c,
+# bin/sockbench.c, bin/sockfail.c), then `sh tools/size/kvariant.sh build-all2 build-p-X FILE=PATCHED`
+# builds the kernel from a private copy of kernel/ with this change and puts it beside the same image.
+--- a/kernel/sock.c
++++ b/kernel/sock.c
+@@ -3,7 +3,8 @@
+  * A connection is two byte queues, one per direction. */
+ #include "kernel.h"
+ 
+-#define SOCK_BUF (512 * 1024)
++#define SOCK_BUF (512 * 1024) /* the most one direction can hold */
++#define SOCK_MIN 4096         /* what a connection starts with; a queue doubles when a writer needs room */
+ #define BACKLOG 16
+ enum { S_NEW, S_BOUND, S_LISTEN, S_CONN };
+ struct sock {
+@@ -11,7 +12,7 @@
+   struct inode *ino;       /* the bound path, for a listener */
+   struct sock *peer;
+   u8 *rx;                  /* bytes waiting for me */
+-  u32 rx_head, rx_len;
++  u32 rx_head, rx_len, cap; /* cap: size of rx now, SOCK_MIN to SOCK_BUF */
+   waitq rq, wq;            /* my readers; writers waiting for room in my rx */
+   struct sock *queue[BACKLOG];
+   int nq;
+@@ -29,27 +30,45 @@
+     return block(-1);
+   }
+   if (len > s->rx_len) len = s->rx_len;
+-  u32 first = SOCK_BUF - s->rx_head < len ? SOCK_BUF - s->rx_head : len;
++  u32 first = s->cap - s->rx_head < len ? s->cap - s->rx_head : len;
+   if (copy_to_user(ubuf, s->rx + s->rx_head, first) || copy_to_user(ubuf + first, s->rx, len - first)) return -EFAULT;
+-  s->rx_head = (s->rx_head + len) % SOCK_BUF;
++  s->rx_head = (s->rx_head + len) % s->cap;
+   s->rx_len -= len;
+   wq_wake(&s->wq);
+   return len;
+ }
++/* Give the queue of s room for `want` bytes in all (at most SOCK_BUF). The bytes already
++ * queued are copied to the front of a new block before the old one is freed, so nothing a
++ * writer was told is accepted can be lost. When memory is short a smaller step is tried;
++ * when no larger block can be had the queue stays exactly as it was, and the writer sees
++ * what it would see with a full queue: a short count, or it waits. */
++static void sock_grow(struct sock *s, u32 want) {
++  u32 cap = s->cap;
++  while (cap < want && cap < SOCK_BUF) cap *= 2;
++  u8 *n = NULL;
++  for (; cap > s->cap; cap /= 2) if ((n = kmalloc(cap))) break;
++  if (!n) return;
++  u32 first = s->cap - s->rx_head < s->rx_len ? s->cap - s->rx_head : s->rx_len;
++  memcpy(n, s->rx + s->rx_head, first);
++  memcpy(n + first, s->rx, s->rx_len - first);
++  kfree(s->rx);
++  s->rx = n; s->cap = cap; s->rx_head = 0;
++}
+ static long sock_write(struct file *f, u32 ubuf, u32 len) {
+   struct sock *s = f->priv;
+   if (s->state != S_CONN) return -EINVAL;
+   struct sock *p = s->peer;
+   if (!p) return -EPIPE;
+-  u32 room = SOCK_BUF - p->rx_len;
++  if (len > p->cap - p->rx_len && p->cap < SOCK_BUF) sock_grow(p, p->rx_len + len);
++  u32 room = p->cap - p->rx_len;
+   if (!room) {
+     if (f->flags & O_NONBLOCK) return -EAGAIN;
+     wq_add(&p->wq);
+     return block(-1);
+   }
+   if (len > room) len = room; /* short write; the libc loops */
+-  u32 tail = (p->rx_head + p->rx_len) % SOCK_BUF;
+-  u32 first = SOCK_BUF - tail < len ? SOCK_BUF - tail : len;
++  u32 tail = (p->rx_head + p->rx_len) % p->cap;
++  u32 first = p->cap - tail < len ? p->cap - tail : len;
+   if (copy_from_user(p->rx + tail, ubuf, first) || copy_from_user(p->rx, ubuf + first, len - first)) return -EFAULT;
+   p->rx_len += len;
+   wq_wake(&p->rq);
+@@ -66,7 +85,11 @@
+   if (s->state != S_CONN) return POLLOUT;
+   if (s->rx_len) m |= POLLIN;
+   if (s->hup) m |= POLLHUP | POLLIN;
+-  if (s->peer && s->peer->rx_len < SOCK_BUF) m |= POLLOUT;
++  if (s->peer) { /* writable means a write of one byte will be taken: grow a full queue now if it can */
++    struct sock *p = s->peer;
++    if (p->rx_len == p->cap && p->cap < SOCK_BUF) sock_grow(p, p->cap + 1);
++    if (p->rx_len < p->cap) m |= POLLOUT;
++  }
+   if (add) {
+     if (!(m & POLLIN)) wq_add(&s->rq);
+     if (!(m & POLLOUT) && s->peer) wq_add(&s->peer->wq);
+@@ -154,8 +177,9 @@
+   if (!l || l->state != S_LISTEN || l->nq >= BACKLOG) return -ECONNREFUSED;
+   struct sock *srv = kzalloc(sizeof *srv);
+   if (!srv) return -ENOMEM;
+-  c->rx = kmalloc(SOCK_BUF);
+-  srv->rx = kmalloc(SOCK_BUF);
++  c->rx = kmalloc(SOCK_MIN);
++  srv->rx = kmalloc(SOCK_MIN);
++  c->cap = srv->cap = SOCK_MIN;
+   if (!c->rx || !srv->rx) { kfree(c->rx); c->rx = NULL; kfree(srv->rx); kfree(srv); return -ENOMEM; }
+   srv->state = c->state = S_CONN;
+   srv->peer = c; c->peer = srv;

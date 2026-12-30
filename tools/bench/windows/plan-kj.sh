@@ -1,0 +1,2 @@
+ab3 kj-node-sysbench o2=opt-kz:build-n,ctl=opt-kz:build-n,kj=opt-kz:build-kj 280 --rounds=16 --max-load=5 --prog=/bin/init "--args=/bin/sysbench --json --only getppid,read,write,pipe,open_close,stat"
+ab3 kj-chromium-sysbench o2=opt-kz:build-n,ctl=opt-kz:build-n,kj=opt-kz:build-kj 300 --rounds=16 --max-load=5 --mode=browser --prog=/bin/sysbench "--args=--json --only getppid,read,write,pipe,open_close,stat"

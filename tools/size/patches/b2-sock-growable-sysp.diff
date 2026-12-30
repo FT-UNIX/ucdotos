@@ -1,0 +1,181 @@
+# b2. Socket queues that start at 4 KiB and grow to 512 KiB, on the system policy layer.
+# Against a SNAPSHOT of $UC_ROOT/.worktrees/sysp (main 3e5abe7 plus that tree's
+# uncommitted work), copied 2026-11-26 19:43:00 into build-sysp-snap/tree of this worktree.
+# kernel/sock.c of the snapshot, sha256:
+#   40b71eb0bd2c262c88f5d0313b74ed082114121fabb82bf55ae4436e7f47f602
+# (the sysp tree's kernel/ still had the same hashes at 20:03:20; it changes often: check first.)
+#
+# What it changes: the same as patch b (b-sock-growable.diff, against main). Each direction of
+# a connection starts with a 4 KiB block (SOCK_MIN) instead of 512 KiB (SOCK_BUF, still the
+# most a direction holds). A send that does not fit moves the queue into a block twice as
+# large, as often as needed. A queue never shrinks. Growth is tried before any byte of the
+# send is copied; when it fails the queue is not touched; poll grows a full queue itself and
+# reports POLLOUT only when there is room.
+#
+# What differs from b, and why:
+#   - The same 44 changed lines, but they land in sock_recv and sock_send, the functions that
+#     take flags in this tree. sock_read and sock_write are wrappers around them and need
+#     nothing. There is no other user of the queue's fields in the snapshot's kernel.
+#   - MSG_PEEK (sock_recv): the copy now wraps at the queue's present size; the return before
+#     the head moves is as it was. A receive never grows or moves a queue.
+#   - MSG_DONTWAIT (sock_send): the growth attempt stands before the "no room" test, so a send
+#     with MSG_DONTWAIT, like one on an O_NONBLOCK socket, first tries to grow a full queue and
+#     gets EAGAIN only if there is still no room. On receive nothing changes.
+#   - MSG_NOSIGNAL and SIGPIPE: untouched; the test for a peer that is gone stands before growth.
+#   - sendmsg (msg_io) calls sock_send once per piece, so a queue may grow between two pieces
+#     of one message. Pieces after the first carry MSG_DONTWAIT: if the queue cannot grow in
+#     the middle, that piece is cut short or refused and msg_io returns the bytes taken so far,
+#     a short count. Nothing already taken is lost. The patch does not grow once for the
+#     whole message; correctness does not need it.
+#   - recvmsg is several sock_recv calls: no growth. MSG_WAITALL is dropped by the kernel
+#     before sock_recv (a short read is allowed): no interaction.
+#   - As in b, the one-line change of patch a is not included.
+#
+# When growth fails: as in b. The new block is allocated before anything is moved; without
+# it the queue's block, head, length and capacity stay as they were. The sender gets a short
+# count, EAGAIN, or waits on the queue and is woken by the reader or by the peer closing. A
+# sender only waits when the queue holds at least 4 KiB.
+#
+# Checks, all run on kernels built from the snapshot (its own Makefile built the image; the
+# kernel variants are the snapshot's kernel/ with this diff, built with tools/size/kvariant.sh;
+# harnesses and test programs were copied into build-sysp-snap/work, where everything ran):
+#   - forced failure, kernel = snapshot + this diff + the test hook (test-kmalloc-fail-hook.diff,
+#     which applies to the snapshot's klib.c unchanged; every allocation of 8 KiB or more fails
+#     while the hook is on):
+#       node tools/size/sockfail.mjs --build=build-b2-test                         sockfail: 23 checks, 0 failed
+#       node tools/size/sockfail.mjs --build=build-b2-test --init=/bin/sockflags   sockflags: 25 checks, 0 failed
+#     sockfail (bin/sockfail.c, read and write only) is the test of patch b, unchanged.
+#     sockflags (tools/size/sysp/sockflags.c) is new and goes through send, recv, sendmsg and
+#     recvmsg on blocking sockets: MSG_PEEK across the wrap and after a move; MSG_DONTWAIT send
+#     that grows; MSG_WAITALL; a three piece sendmsg that grows between pieces; then with
+#     allocations refused: MSG_DONTWAIT send cut to 1,096, EAGAIN on the full queue for send
+#     and for sendmsg, MSG_PEEK and recv of the 4,096 accepted bytes unchanged, a three piece
+#     sendmsg cut to 4,096 at its second piece with the bytes in order.
+#   - the snapshot's own suites, on the unchanged kernel and on this diff alike: ktest 316
+#     checks, 0 failed; ktest users (session entitled to administration) 61, 0 failed;
+#     libctest 327, 0 failed; sh-tests 250, 250 passed.
+#   - window manager tests (8 scripts, one by one): 126 PASS, 0 FAIL on both. In this tree the
+#     manager and libui send through sendto with MSG_NOSIGNAL, so these go through sock_send
+#     with a flag, frames of several MiB included.
+#
+# Memory (node --import ./tools/size/memhook.mjs tools/size/kobj.mjs --build=BUILD sock 16):
+#   kernel heap per connected pair:      1,048,960 bytes before      8,576 after
+#   kernel memory size for 16 pairs:   +16,777,216 before       +1,048,576 after
+#   the same after 2 MiB in 4 KiB messages (sockio 16 2097152): 8,576 per pair.
+#
+# Which flag paths have a check, and which have none:
+#   - in the snapshot's own ktest: MSG_PEEK (5 bytes), MSG_DONTWAIT on an empty receive,
+#     sendmsg and recvmsg of two pieces (5 bytes), MSG_NOSIGNAL and SIGPIPE, an unknown flag,
+#     an address on a connected stream. All of them stay far inside the first 4 KiB, so none
+#     of them reaches growth, a wrap, or a full queue.
+#   - added here in sockflags: the cases listed above.
+#   - no check anywhere: a send without MSG_DONTWAIT that has to WAIT on a full queue through
+#     sendto or sendmsg (sockfail covers waiting through write only); recvmsg with MSG_PEEK and
+#     several pieces; recvmsg on an empty queue (waiting, or MSG_DONTWAIT); MSG_WAITALL when
+#     fewer bytes are queued than asked; SIGPIPE or EPIPE in the middle of a sendmsg; EFAULT
+#     in the middle of a send after a growth; sendto and recvfrom with their address arguments
+#     beyond the one EISCONN check.
+#
+# Not tested: speed; Chromium; a real out-of-memory kernel (only the hook); the sysp tree
+# itself (nothing was built or run there; if its sock.c has changed since the snapshot the
+# diff may need redoing).
+--- a/kernel/sock.c
++++ b/kernel/sock.c
+@@ -3,7 +3,8 @@
+  * A connection is two byte queues, one per direction. */
+ #include "kernel.h"
+ 
+-#define SOCK_BUF (512 * 1024)
++#define SOCK_BUF (512 * 1024) /* the most one direction can hold */
++#define SOCK_MIN 4096         /* what a connection starts with; a queue doubles when a writer needs room */
+ #define BACKLOG 16
+ enum { S_NEW, S_BOUND, S_LISTEN, S_CONN };
+ struct sock {
+@@ -11,7 +12,7 @@
+   struct inode *ino;       /* the bound path, for a listener */
+   struct sock *peer;
+   u8 *rx;                  /* bytes waiting for me */
+-  u32 rx_head, rx_len;
++  u32 rx_head, rx_len, cap; /* cap: size of rx now, SOCK_MIN to SOCK_BUF */
+   waitq rq, wq;            /* my readers; writers waiting for room in my rx */
+   struct sock *queue[BACKLOG];
+   int nq;
+@@ -30,14 +31,31 @@
+     return block(-1);
+   }
+   if (len > s->rx_len) len = s->rx_len;
+-  u32 first = SOCK_BUF - s->rx_head < len ? SOCK_BUF - s->rx_head : len;
++  u32 first = s->cap - s->rx_head < len ? s->cap - s->rx_head : len;
+   if (copy_to_user(ubuf, s->rx + s->rx_head, first) || copy_to_user(ubuf + first, s->rx, len - first)) return -EFAULT;
+   if (flags & MSG_PEEK) return len;
+-  s->rx_head = (s->rx_head + len) % SOCK_BUF;
++  s->rx_head = (s->rx_head + len) % s->cap;
+   s->rx_len -= len;
+   wq_wake(&s->wq);
+   return len;
+ }
++/* Give the queue of s room for `want` bytes in all (at most SOCK_BUF). The bytes already
++ * queued are copied to the front of a new block before the old one is freed, so nothing a
++ * writer was told is accepted can be lost. When memory is short a smaller step is tried;
++ * when no larger block can be had the queue stays exactly as it was, and the writer sees
++ * what it would see with a full queue: a short count, EAGAIN, or it waits. */
++static void sock_grow(struct sock *s, u32 want) {
++  u32 cap = s->cap;
++  while (cap < want && cap < SOCK_BUF) cap *= 2;
++  u8 *n = NULL;
++  for (; cap > s->cap; cap /= 2) if ((n = kmalloc(cap))) break;
++  if (!n) return;
++  u32 first = s->cap - s->rx_head < s->rx_len ? s->cap - s->rx_head : s->rx_len;
++  memcpy(n, s->rx + s->rx_head, first);
++  memcpy(n + first, s->rx, s->rx_len - first);
++  kfree(s->rx);
++  s->rx = n; s->cap = cap; s->rx_head = 0;
++}
+ /* A write to a connection whose peer is gone raises SIGPIPE in the writer, as on Linux,
+  * unless the caller passed MSG_NOSIGNAL; EPIPE either way (the default action of SIGPIPE
+  * ends the writer first). */
+@@ -46,15 +64,16 @@
+   if (s->state != S_CONN) return -EINVAL;
+   struct sock *p = s->peer;
+   if (!p) return (flags & MSG_NOSIGNAL) ? -EPIPE : sig_pipe();
+-  u32 room = SOCK_BUF - p->rx_len;
++  if (len > p->cap - p->rx_len && p->cap < SOCK_BUF) sock_grow(p, p->rx_len + len);
++  u32 room = p->cap - p->rx_len;
+   if (!room) {
+     if ((f->flags & O_NONBLOCK) || (flags & MSG_DONTWAIT)) return -EAGAIN;
+     wq_add(&p->wq);
+     return block(-1);
+   }
+   if (len > room) len = room; /* short write; the libc loops */
+-  u32 tail = (p->rx_head + p->rx_len) % SOCK_BUF;
+-  u32 first = SOCK_BUF - tail < len ? SOCK_BUF - tail : len;
++  u32 tail = (p->rx_head + p->rx_len) % p->cap;
++  u32 first = p->cap - tail < len ? p->cap - tail : len;
+   if (copy_from_user(p->rx + tail, ubuf, first) || copy_from_user(p->rx, ubuf + first, len - first)) return -EFAULT;
+   p->rx_len += len;
+   wq_wake(&p->rq);
+@@ -73,7 +92,11 @@
+   if (s->state != S_CONN) return POLLOUT;
+   if (s->rx_len) m |= POLLIN;
+   if (s->hup) m |= POLLHUP | POLLIN;
+-  if (s->peer && s->peer->rx_len < SOCK_BUF) m |= POLLOUT;
++  if (s->peer) { /* writable means a write of one byte will be taken: grow a full queue now if it can */
++    struct sock *p = s->peer;
++    if (p->rx_len == p->cap && p->cap < SOCK_BUF) sock_grow(p, p->cap + 1);
++    if (p->rx_len < p->cap) m |= POLLOUT;
++  }
+   if (add) {
+     if (!(m & POLLIN)) wq_add(&s->rq);
+     if (!(m & POLLOUT) && s->peer) wq_add(&s->peer->wq);
+@@ -161,8 +184,9 @@
+   if (!l || l->state != S_LISTEN || l->nq >= BACKLOG) return -ECONNREFUSED;
+   struct sock *srv = kzalloc(sizeof *srv);
+   if (!srv) return -ENOMEM;
+-  c->rx = kmalloc(SOCK_BUF);
+-  srv->rx = kmalloc(SOCK_BUF);
++  c->rx = kmalloc(SOCK_MIN);
++  srv->rx = kmalloc(SOCK_MIN);
++  c->cap = srv->cap = SOCK_MIN;
+   if (!c->rx || !srv->rx) { kfree(c->rx); c->rx = NULL; kfree(srv->rx); kfree(srv); return -ENOMEM; }
+   srv->state = c->state = S_CONN;
+   srv->peer = c; c->peer = srv;

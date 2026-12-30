@@ -1,0 +1,21 @@
+# TEST ONLY. Not a proposal for main.   Against main 3e5abe7, kernel/klib.c.
+#
+# The kernel has no way to make an allocation fail. This adds an export, kfail(on), that the
+# host can call: while on, kmalloc refuses every request of 8 KiB or more. It exists only so
+# that tools/size/sockfail.mjs can check what patch b does when a socket queue cannot grow:
+#   sh tools/size/kvariant.sh build-all2 build-p-b-test sock.c=PATCHED_B klib.c=PATCHED_THIS
+#   node tools/size/sockfail.mjs --build=build-p-b-test
+--- a/kernel/klib.c
++++ b/kernel/klib.c
+@@ -39,7 +39,11 @@
+   return b;
+ }
+ void kfree(void *p);
++/* TEST ONLY, not part of any patch: the host switches this on to make large allocations fail. */
++static int kfail_on;
++__attribute__((export_name("kfail"))) void kfail(int on) { kfail_on = on; }
+ void *kmalloc(usize n) {
++  if (kfail_on && n >= 8192) return NULL;
+   if (!n) n = 1;
+   if (n > 0x7fffffff) return NULL; /* also keeps the size arithmetic below from wrapping */
+   u32 need = (n + HDR + 15) & ~15u;

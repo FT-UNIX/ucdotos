@@ -1,0 +1,2 @@
+ab3 st-node-spawn s0=opt-kz:build-s0,ctl=opt-kz:build-s0,st256=opt-kz:build-st256,st64=opt-kz:build-st64 280 --rounds=16 --max-load=5 --prog=/bin/init "--args=/bin/sysbench --json --only spawn_wait,spawn_sh"
+ab3 st-chromium-spawn s0=opt-kz:build-s0,ctl=opt-kz:build-s0,st256=opt-kz:build-st256,st64=opt-kz:build-st64 300 --rounds=16 --max-load=5 --mode=browser --prog=/bin/sysbench "--args=--json --only spawn_wait,spawn_sh"

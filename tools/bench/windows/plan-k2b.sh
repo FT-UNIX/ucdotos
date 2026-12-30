@@ -1,0 +1,1 @@
+ab3 klayers-node-copy main=klayer/build-m0:build,ctl=klayer/build-m0:build,k1=klayer/build-m1:build,k2=klayer/build-m2:build,k3r=klayer/build-m3:build,k3u=klayer/build-m3:build 570 --rounds=16 --max-load=5 --prog=/bin/init "--args=/bin/sysbench --json --only read,write,pipe,clock_gettime" "--args-k3r=--root /bin/sysbench --json --only read,write,pipe,clock_gettime"

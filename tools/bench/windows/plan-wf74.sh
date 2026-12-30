@@ -1,0 +1,2 @@
+# PR #74 merged on main without the fix (opt-pr74/build-o, e27aed1) against the fixed merge 96abff0 (opt-fx74/build-o) in Chromium: web --bench per stage, js-bench, window paint and settle, scroll, web memory and page Pss per page size.
+ab3 webfix74 head=opt-pr74:build-o,ctl=opt-pr74:build-o,fix=opt-fx74:build-o 560 --rounds=8 --max-load=5 --mode=browser --prog= --script=opt-mem/tools/bench/mem/web74.mjs '--query=scale=1&nostore'
