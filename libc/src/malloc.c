@@ -66,3 +66,36 @@ void *realloc(void *p, size_t n) {
   free(p);
   return q;
 }
+
+#ifdef UCOS_MEM_TRACE
+/* Research switch for docs/MEMORY.md (off by default; build with
+ * make B=build-trace WARN='-Wall -Wextra -Wno-unused-parameter -DUCOS_MEM_TRACE').
+ * The host's memory sampler (tools/mem-proto/trace.mjs) calls this export from outside
+ * every 100 ms. It walks the free list; nothing is added to malloc or free.
+ * Returns the address of 8 u32: heap start, heap end, memory size (bytes), free bytes,
+ * free bytes in blocks of 64 KiB or more (what migration would drop), size of the free
+ * block that ends at heap end (the "top"), number of free blocks, largest free block. */
+__attribute__((export_name("__mem_stats"))) unsigned *__mem_stats(void) {
+  static unsigned s[8];
+  unsigned fr = 0, big = 0, top = 0, n = 0, largest = 0;
+  for (struct blk *b = free_list; b; b = b->next_free) {
+    fr += b->size; n++;
+    if (b->size > largest) largest = b->size;
+    if (b->size - HDR >= 65536) big += b->size - HDR;
+    if ((unsigned char *)b + b->size == heap_end) top = b->size;
+  }
+  s[0] = ((unsigned)(size_t)&__heap_base + 15) & ~15u; s[1] = (unsigned)(size_t)heap_end;
+  s[2] = __builtin_wasm_memory_size(0) << 16; s[3] = fr; s[4] = big; s[5] = top; s[6] = n; s[7] = largest;
+  return s;
+}
+#endif
+
+/* For migration (libc/src/migrate.c): the free blocks of at least `min` bytes, as address-sorted
+ * (start, length) pairs of their contents (their 8-byte headers stay live: the free list runs
+ * through them). Returns how many were written (at most cap; the rest are then simply kept). */
+int __malloc_holes(unsigned *out, int cap, unsigned min) {
+  int n = 0;
+  for (struct blk *b = free_list; b && n < cap; b = b->next_free)
+    if (b->size - HDR >= min) { out[2 * n] = (unsigned)(size_t)b + HDR; out[2 * n + 1] = b->size - HDR; n++; }
+  return n;
+}
