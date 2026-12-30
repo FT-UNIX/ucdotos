@@ -29,6 +29,8 @@ with its date, the options that were on the table, and who chose.
 | 15 | 2026-11-26 | **Name: UC.OS** ("UC dot OS", UNIX CLUB dot OS). The earlier working name DuxOS is dropped. | EpochOS and a long list of others |
 | 16 | 2026-11-26 | **Repository**: https://github.com/42-UNIX-CLUB/ucdotos, branch `main`. The owners run git themselves. | |
 | 17 | 2026-11-26 | **Licence: GPL-2.0-or-later.** | GPL-3.0 |
+| 18 | 2026-11-26 | **Networking: our own TCP/IP stack in the kernel** (IP, ICMP, UDP, TCP, ARP, a DHCP client, a virtual network card). | A1 socket level (kernel sockets forwarded to a relay, no TCP/IP in our code); A3 a third-party stack such as lwIP |
+| 19 | 2026-11-26 | **Where packets go: loopback only, for now.** Other transports can be added later as separate backends. | other tabs in the same browser (BroadcastChannel); an Ethernet relay server over WebSocket; browser to browser (WebRTC) |
 
 Notes that go with these:
 
@@ -69,6 +71,14 @@ Notes that go with these:
 | Shell: `~name` becomes `/home/name` without a user database; exit status 2 for expansion errors and special-builtin errors (and a `.` file not found in a script), 127 for `command -v` of an unknown name (as dash); `umask` is kept by the shell and succeeds, passed to the kernel when it has the call (the POSIX-faithful choice, after the owner asked which that was); a stopped foreground job does not stop the rest of the line; no warning when exiting with stopped jobs; `kill` is also a builtin; `exec CMD` inside a subshell runs `CMD` as a child; there is no `/bin/[` (a program cannot be named `[` under `bin/`), only `/bin/test`. | Choices made while closing POSIX gaps (2026-11-26). | `bin/sh/`. |
 | Regular expressions and `fnmatch` live in the C library (`libc/src/regex.c`, `fnmatch.c`), not inside the tools. | They are POSIX C library functions other programs can use. | Move the files. |
 | Linux programs: riscv64 as the first guest architecture; the engine is called `lx`; the guest root is `/debian` if it exists, else `/`; guests see `uname` Linux 6.12.0-lx riscv64; the guest user id is the host's unless `LX_UID` is set; memory protection is recorded, not enforced; `fork` in a guest is emulated until the kernel has a clone call. | Listed with reasons in `docs/LINUX-BINARIES.md` section 1. | The same section says where each one lives. |
+| Network details, inside decisions 18 and 19: `lo` has MTU 65535 like Linux's; TIME_WAIT and the FIN_WAIT2 limit are 60 s; RTO between 200 ms and 60 s; TCP buffers are fixed at 64 KiB; there is no window scaling yet. | Linux's values where Linux has one; the rest kept simple for a first version. | `kernel/tcp.c` (constants at the top), `kernel/netif.c`. |
+| The network tools take their usual UNIX names: `ping`, `nc`, `netstat`, `ifconfig`, `tcpdump`. They are our own programs written for UC.OS, with a subset of the usual options. | The names say what they do; the shell and tools already follow this pattern. | Rename `bin/NAME.c`. |
+| Interfaces and connections are read through private calls (`netstat`, `ifinfo`, `ifctl`, numbers 504 to 506), like `procinfo`, not through `/proc/net` or `ioctl`s. | There is no `/proc`; this mirrors how `ps` and `htop` get the process table. | `abi/abi.h`, `kernel/inet.c`, `kernel/netif.c`. |
+| The router is a user program, `routerd`, as the owners asked; the kernel offers general pieces (`gw0`, transparent listening, `/dev/hostnet`) and does not forward. Addresses follow QEMU's user network: the machine is 10.0.2.15/24; DNS answers on 127.0.0.53 as systemd-resolved does. `init` starts `routerd` at boot (an owner asked for this on 2026-11-26), before the desktop, and does not restart it if it exits. | The owners asked for the router as a user program started at boot; QEMU's and systemd's numbers are familiar. | `bin/routerd.c` (`MY_ADDR`), `bin/init.c`, `rootfs/etc/resolv.conf`. |
+| In a browser, routerd sends port-80 HTTP out as https through `fetch()`, because a page served over https may not fetch plain http. | The only way an ordinary tab can carry it. | `boot/hostnet.mjs`, `http()`. |
+| `nc` does not half-close when its input ends unless given `-N`, as OpenBSD nc. | Some web servers close without answering a half-closed request (checked: example.com behind Cloudflare). | `bin/nc.c`. |
+| `ifconfig` can make `lo` drop packets and add delay (`loss`, `delay`). Off by default. | To test TCP's recovery and to show it. | `IFCTL_LOSS`, `IFCTL_DELAY`. |
+| `/etc/hosts` maps `localhost` to 127.0.0.1 and the host name `42lisboa` to 127.0.1.1, as Debian does. | `getaddrinfo` needs a source of names and there is no DNS. | `rootfs/etc/hosts`. |
 | OS identity strings: `uname` reports `UC.OS`, release `0.1.0`, machine `wasm32`, host name `42lisboa`, user `user`. | Needed something. | `kernel/kernel.h`, `kernel/syscall.c`, `bin/init.c`. |
 | make: the program is called `make`; no `gmake` alias. | The conventional name; makefiles call `$(MAKE)`. | Add `gmake` to the image as a copy, or rename `bin/make/`. |
 | make: `MAKE_VERSION` is `4.4.1` and `.FEATURES` lists what is implemented. | Makefiles test these to pick GNU Make features. | `main.c`. |
@@ -91,7 +101,6 @@ Notes that go with these:
 | **Doom A/D keys** | turn (now) or strafe | |
 | **Hosting** for dux.ensui.dev and the colleagues' subdomains | Any static host works (`make dist`). Each domain could be an independent copy, redirect to one canonical domain, or show a different machine. No special headers are needed today. | Going live |
 | **Persistence** | none (now): every reload starts fresh; keep files per browser origin (IndexedDB or OPFS); export and import | |
-| **Networking** | none (now); HTTP only through `fetch`; outbound TCP through a relay server someone runs | |
 | **Worker half of the hybrid model** | when, and which programs run there | Freeze-proofing against pure CPU loops |
 | **Sound** | a kernel audio device feeding Web Audio | Doom sound |
 | **minishell** | the owner will provide the repo; it must be adapted from `fork`+`execve` to `spawn` | |
