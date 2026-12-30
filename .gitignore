@@ -4,3 +4,7 @@
 
 # Doom game data: not committed until its licence question is decided
 /bin/doom/wads/
+
+# local working notes and worktrees of people and agents (see CLAUDE.md, "Tracking work in flight")
+/.track/
+/.worktrees/
