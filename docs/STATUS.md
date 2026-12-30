@@ -19,6 +19,7 @@ in Chromium to a tiling desktop.
 | Terminal emulator | xterm-compatible; matches a reference emulator cell for cell on real program output | 315 + 68 checks |
 | vi, htop, fetch, sysbench | work in the desktop at one, two and three tiled windows, in both themes, and follow a theme switch live; sysbench and fetch adapt to coarse browser clocks | 360 native checks (those scripts are not in the repo); desktop scripts `bin/htop/shots.mjs`, `bin/vi/shots.mjs`, `bin/fetch/shots.mjs`, `bin/fetch/sysbench-shots.mjs` |
 | Doom | runs full-screen and in a window, 35 fps, saves and loads | needs a WAD: none is in the image |
+| make (`bin/make/`, branch `feat/make`, uncommitted) | GNU Make 4.4 compatible: rules of every kind, implicit rule search with chains, all functions, conditionals, `include` and remaking makefiles, `-j N`, recursive make, MAKEFLAGS. Builds this repository natively (same commands as GNU Make), and zlib, lua, kilo and lz4 with byte-identical results | `node bin/make/tests/run.mjs`: MAKE_DIFF_COUNT against GNU Make 4.4.1; `sh bin/make/tests/os/run.sh`: MAKE_OS_COUNT inside UC.OS |
 | Club content | the intro deck as files in `~/unix_club`, `man unix-club`, commented dotfiles | |
 | Licence | GPL-2.0-or-later: `LICENSE`, `README.md`, SPDX tags | |
 
@@ -47,6 +48,12 @@ Committed: one commit on `main` (the first), pushed by an owner. Everything afte
 | Safari is untested | JSPI support there rests on other projects' reports. |
 | Firefox is untested | Only Chromium and Node were run. |
 | Test scripts for vi, htop, fetch are not in the repo | They were written in a scratch directory. |
+| make: whole-second file times | UC.OS keeps mtimes in seconds and `struct stat` has no nanoseconds, so a prerequisite changed in the same second as its target is not seen as newer. In-OS make tests use `sleep 1`. |
+| make: truncation does not touch the file time | `: > f` on an existing file leaves its mtime unchanged in UC.OS (the kernel sets mtime only on write and create). |
+| make: Ctrl-C | the kernel kills make together with its recipe, so a half-written target is not deleted (GNU Make deletes it; our native build does too). Untested in a real terminal. |
+| make: large directories | 10,000 files in one directory make a no-op build take 6.6 s and `make -t` 30 s in UC.OS, 95% in the kernel's directory list walk; with small directories the same build takes 0.2 s. |
+| make: not GNU-identical | `-p` prints a simpler database; `-d` prints nothing extra; no jobserver (sub-makes given -jN run their own N jobs); no `load` or `guile`; `$(wildcard)` sorts in byte order (GNU Make sorts by locale outside LC_ALL=C). |
+| Shell, for makefiles | no `set -e` or `sh -e` (used by `.POSIX` makefiles), no `trap`, no `command`; there is no `tr`. Survey: `rootfs/usr/share/tests/make/shell-survey.sh`. |
 | Stray build directories | `build-*` directories in the working tree are git-ignored and can be deleted by an owner. |
 
 ## 3. Not built
