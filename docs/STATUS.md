@@ -19,6 +19,7 @@ in Chromium to a tiling desktop.
 | Terminal emulator | xterm-compatible; matches a reference emulator cell for cell on real program output. On `UI_EV_ZOOM` the font size moves 2 px per step (8 to 72 px), sharp, and the grid reflows | 315 + 68 checks; zoom in `bin/wm/tests/zoom.mjs`. `bin/term/tests/os/window.mjs` fails 1 of 4 ("second window is tiled narrower") without this change too: it predates the master/stack layout |
 | vi, htop, fetch, sysbench | work in the desktop at one, two and three tiled windows, in both themes, and follow a theme switch live; sysbench and fetch adapt to coarse browser clocks | 360 native checks (those scripts are not in the repo); desktop scripts `bin/htop/shots.mjs`, `bin/vi/shots.mjs`, `bin/fetch/shots.mjs`, `bin/fetch/sysbench-shots.mjs` |
 | Doom | runs full-screen and in a window, 35 fps, saves and loads | needs a WAD: none is in the image |
+| make (`bin/make/`) | runs makefiles written for GNU Make 4.4: rules of every kind, implicit rule search with chains, all functions, conditionals, `include` and remaking makefiles, `-j N`, recursive make, MAKEFLAGS. Reported by its author on 2026-11-26: run natively on the host, it gives the same `make -n` output as GNU Make for this repository's Makefile and builds zlib 1.3.1, lua 5.4.7, kilo and lz4 1.10.0 byte-identically to GNU Make; inside UC.OS there is no C compiler in that test, so in-OS cases use the tools in the image | `node bin/make/tests/run.mjs`: 367 of 367 (13 files) against GNU Make 4.4.1; `sh bin/make/tests/os/run.sh`: 32 of 32 inside UC.OS. Both run by the author and repeated on `main` with make on 2026-11-26, with the same result; the real-project builds and the timings are the author's only |
 | Club content | the intro deck as files in `~/unix_club`, `man unix-club`, commented dotfiles | |
 | Licence | GPL-2.0-or-later: `LICENSE`, `README.md`, SPDX tags | |
 
@@ -28,7 +29,7 @@ Committed: one commit on `main` (the first), pushed by an owner. Everything afte
 
 | Problem | Detail |
 |---|---|
-| Large directories are slow | A directory is a linked list. Creating a file in a directory of 40,000 entries takes about 1.6 ms (80 us at 2,500); listing it takes 0.76 s. 100,000 entries would take minutes to create. Options are in the kernel hardening report. |
+| Large directories are slow | A directory is a linked list. Creating a file in a directory of 40,000 entries takes about 1.6 ms (80 us at 2,500); listing it takes 0.76 s. 100,000 entries would take minutes to create. Ways out (an owner decision, not made): a tail pointer, a hash per directory, a cursor for `getdents64`. For make: 10,000 files in one directory make a no-op build take 6.6 s and `make -t` 30 s in UC.OS, 95% in the kernel's directory list walk; with small directories the same build takes 0.2 s. |
 | One call can grow kernel memory by up to 2 GiB | `ftruncate` or a write at a large offset makes a file that big for real (no sparse files), and wasm memory never shrinks. Whether to cap file size is an open question for the owners. |
 | A trap inside the kernel looks like a program crash | The host reports it as the calling process dying with signal 11; the kernel's state after it is unknown. Nothing says so loudly. |
 | One kernel trap from kfuzz is not understood | Seed 306 (4 workers, 20,000 calls) once trapped in `copy_from_user` with "function signature mismatch": the calling process's copy functions were not attached (a null table entry). Not reproduced in 3 reruns or 41 further runs with lifecycle checks on the host calls. |
@@ -52,6 +53,12 @@ Committed: one commit on `main` (the first), pushed by an owner. Everything afte
 | Safari is untested | JSPI support there rests on other projects' reports. |
 | Firefox is untested | Only Chromium and Node were run. |
 | Test scripts for vi, htop, fetch are not in the repo | They were written in a scratch directory. |
+| File times are whole seconds | UC.OS keeps mtimes in seconds and `struct stat` has no nanoseconds, so a prerequisite changed in the same second as its target is not seen as newer. In-OS make tests use `sleep 1`. |
+| Truncation does not touch the file time; `utimensat` ignores the times it is given | `: > f` on an existing file leaves its mtime unchanged (the kernel sets mtime only on write and create). `utimensat` always sets "now" (`kernel/syscall.c`), so `touch -d` and `tar` cannot set old times. |
+| make: Ctrl-C | the kernel kills make together with its recipe, so a half-written target is not deleted (GNU Make deletes it; our native build does too). Untested in a real terminal. |
+| Program arguments are capped at 64 KiB | `spawn` copies argv and the environment together into one 64 KiB buffer and fails with `E2BIG` beyond it (`sys_spawn` in `kernel/syscall.c`). Large makefile command lines and long environments can hit it. |
+| make: not GNU-identical | `-p` prints a simpler database; `-d` prints nothing extra; no jobserver (sub-makes given -jN run their own N jobs); no `load` or `guile`; `$(wildcard)` sorts in byte order (GNU Make sorts by locale outside LC_ALL=C). |
+| Shell, for makefiles | 5 of the 63 checks in `rootfs/usr/share/tests/make/shell-survey.sh` fail in our `sh` (2026-11-26): no `set -e` and no `sh -e` / `sh -ec` (used by `.POSIX` makefiles), no `trap`, no `command -v`, and `exec PROGRAM` is refused (there is no exec; `exec` with only redirections works). There is no `tr` program. |
 | Stray build directories | `build-*` directories in the working tree are git-ignored and can be deleted by an owner. |
 
 ## 3. Not built
