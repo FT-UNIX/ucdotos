@@ -59,7 +59,12 @@ Committed: one commit on `main` (the first), pushed by an owner. Everything afte
 - Persistence, networking, sound.
 - `/proc` contents, users and permissions, time zones, a clipboard.
 - The minishell port (waiting for the repo from an owner).
-- Running Linux programs: no libc port for recompiling them, no binary emulation.
+- Running Linux programs: no libc port for recompiling them. Binary translation (RISC-V
+  machine code to WebAssembly) exists as research code on branch `feat/binary-translator`
+  (`libjit/`, `bin/rvjit`, `boot/jit-proto/`, `tools/jit/`), not integrated: it runs small
+  freestanding RV64GC test programs, with measurements and the open questions in
+  `docs/BINARY-TRANSLATION.md`. The core engine (loader, system calls, interpreter) is a
+  separate stream.
 - A compressed image for hosting (the 7.3 MB initrd gzips to roughly half; not wired in).
 
 ## 4. Waiting for an owner
