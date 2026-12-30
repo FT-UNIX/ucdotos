@@ -68,6 +68,10 @@ Notes that go with these:
 | The club's source documents (guidelines, PDF, PowerPoint, `unix-club-logo/`) are **not in git**. | They contain phone numbers and e-mail addresses. | An owner can add redacted versions. |
 | Shell: `~name` becomes `/home/name` without a user database; exit status 2 for expansion errors and special-builtin errors (and a `.` file not found in a script), 127 for `command -v` of an unknown name (as dash); `umask` is kept by the shell and succeeds, passed to the kernel when it has the call (the POSIX-faithful choice, after the owner asked which that was); a stopped foreground job does not stop the rest of the line; no warning when exiting with stopped jobs; `kill` is also a builtin; `exec CMD` inside a subshell runs `CMD` as a child; there is no `/bin/[` (a program cannot be named `[` under `bin/`), only `/bin/test`. | Choices made while closing POSIX gaps (2026-11-26). | `bin/sh/`. |
 | OS identity strings: `uname` reports `UC.OS`, release `0.1.0`, machine `wasm32`, host name `42lisboa`, user `user`. | Needed something. | `kernel/kernel.h`, `kernel/syscall.c`, `bin/init.c`. |
+| make: the program is called `make`; no `gmake` alias. | The conventional name; makefiles call `$(MAKE)`. | Add `gmake` to the image as a copy, or rename `bin/make/`. |
+| make: `MAKE_VERSION` is `4.4.1` and `.FEATURES` lists what is implemented. | Makefiles test these to pick GNU Make features. | `main.c`. |
+| make: built-in rules and variables are GNU Make's C, C++, assembler, lex and yacc subset; `CC = cc`, `AR = ar`, `ARFLAGS = -rv`. | What C projects rely on; `cc` is what the compiler stream provides. | `bin/make/builtin.c`. |
+| make: no jobserver; `-jN` is passed to sub-makes in MAKEFLAGS and each runs up to N jobs. | One CPU thread today, so the total gives no speed-up either way. | Add a pipe-based jobserver in `run.c`/`sys.c`. |
 
 ## 3. Open: an owner needs to choose
 
@@ -90,6 +94,9 @@ Notes that go with these:
 | **Brand theme colours** | approve or replace the placeholder blue, purple and aqua | |
 | **The 42 glyphs in public** | The club's own brief says to clear public use of the 42 logo with the campus. The mark (which contains the 42 glyphs) is drawn by fetch and the wallpaper. | Public launch |
 | **Browser floor** | JSPI needs Chrome/Edge 137+, Firefox 153+, Safari 27+. Accept, or add a fallback (a compile-time stack transform) for older browsers. | |
+| **make: name and alias** | `make` only (now); also `gmake`; another name | |
+| **make: Ctrl-C** | leave as is (make dies with the recipe; the target may be half-written); make calls `setsid()` so the kernel spares it and it can delete the target (relies on the kernel not refusing `setsid` for a group leader, which Linux would refuse); a kernel change so a process can catch Ctrl-C | deleting half-made targets on Ctrl-C in UC.OS |
+| **make: jobserver** | none (now); a pipe-based jobserver like GNU Make's | limiting the total of jobs across recursive makes |
 
 ## 4. Background: the research that led here
 
