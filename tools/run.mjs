@@ -2,6 +2,7 @@
 // Boot the system under Node, with the console on stdin/stdout. Used for tests.
 //   node tools/run.mjs [--build=build] [--init=/bin/ktest] [--debug] [--input='text typed on the console']
 //                      [--audio-capture=FILE]   save what /dev/dsp plays (raw 16-bit stereo, 48 kHz)
+//                      [--net-test=http://127.0.0.1:PORT]   the router's host in test mode (boot/hostnet.mjs)
 import fs from 'node:fs';
 import { boot, checkSupport } from '../boot/host.mjs';
 const root = new URL('..', import.meta.url).pathname;
@@ -18,6 +19,7 @@ const sys = await boot({
   debug: args.includes('--debug'),
   onIdle: () => process.exit(0),
   sound: { capture: opt('audio-capture', null) },
+  net: opt('net-test', null) ? { test: opt('net-test', null) } : {},
 });
 if (sys.rc) process.exit(1);
 const input = opt('input', null);
