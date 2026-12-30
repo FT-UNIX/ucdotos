@@ -5,12 +5,12 @@ update it whenever you finish, break or start something.
 
 ## 1. What works today
 
-One image (`make B=... dist`, 48 programs, about 7.3 MB of which 5.5 MB is fonts) boots
+One image (`make B=... dist`, 49 programs, 7.7 MB of which 5.5 MB is fonts; 3.7 MB as the `initrd.tar.gz` the page loads) boots
 in Chromium to a tiling desktop.
 
 | Area | State | Evidence |
 |---|---|---|
-| Kernel | processes, files, pipes, poll, ptys with line discipline and Ctrl-C, unix sockets, framebuffer, input, time slicing, CPU accounting | `ktest`: 66 of 66 |
+| Kernel | processes, files, pipes, poll, ptys with line discipline and Ctrl-C, unix sockets, framebuffer, input, time slicing, CPU accounting; audited and fuzzed on 2026-11-26 (branch `fix/kernel-hardening`, not merged yet): inodes are freed, many crash, hang and leak bugs fixed | `ktest`: 109 of 109; `kfuzz` (system call fuzzer, `--init=/bin/kfuzz --args="SEED ITERATIONS"`, or `--args=regress` for the kept seeds): 82 campaign runs, 5.6 million calls; one trap inside the kernel seen once and not reproduced (see below) |
 | Host and page | boots in Chromium 158 and under Node 26; real keyboard and mouse verified through the DevTools protocol | `tools/tests/browser-desktop.mjs` |
 | C library | stdio, scanf, math, time, termios, getopt and the rest | `libctest`: 290 of 290 |
 | Shell and 30 tools, `bc` | pipelines, redirections, control flow, functions, substitution, globbing; line editor, history, Tab completion, Ctrl-C (also stops shell loops) and Ctrl-D verified in the desktop | `sh-tests`: 238 of 238; `bin/sh/test/interactive.mjs`: 33 of 33 |
@@ -21,6 +21,7 @@ in Chromium to a tiling desktop.
 | Doom | runs full-screen and in a window, 35 fps, saves and loads | needs a WAD: none is in the image |
 | Club content | the intro deck as files in `~/unix_club`, `man unix-club`, commented dotfiles | |
 | Licence | GPL-2.0-or-later: `LICENSE`, `README.md`, SPDX tags | |
+| fork, exec, signals, migration (branch `feat/fork`, uncommitted) | the clone primitive (`SYS_pclone`), `execve` and the `exec*` family, `posix_spawn`, `fork`/`vfork` in programs built with the stack transform (`tools/wasmfork.c`, `USE_FORK`), `fork_call`, signals with handlers (kill, tgkill, sigaction, sigprocmask, sigpending, sigsuspend, pause, alarm, setitimer, SIGCHLD, SIGPIPE, SIGWINCH, Ctrl-C and Ctrl-\ as signals, stop and continue), moving a process to a fresh memory (`SYS_pmigrate`, `migrate_call`, `migrate`) | `ktest` 137 of 137 (28 new checks), `bin/forktest` 16 of 16, `bin/clonetest` modes; under Node only so far |
 
 Committed: one commit on `main` (the first), pushed by an owner. Everything after it is uncommitted in the working tree: time slicing, `intr`, the process CPU clock, new `sysinfo` meaning, the browser test driver, the `crt0` argument fix, round 2 of the shell and the apps, and the context files.
 
@@ -28,13 +29,20 @@ Committed: one commit on `main` (the first), pushed by an owner. Everything afte
 
 | Problem | Detail |
 |---|---|
+| Large directories are slow | A directory is a linked list. Creating a file in a directory of 40,000 entries takes about 1.6 ms (80 us at 2,500); listing it takes 0.76 s. 100,000 entries would take minutes to create. Options are in the kernel hardening report. |
+| One call can grow kernel memory by up to 2 GiB | `ftruncate` or a write at a large offset makes a file that big for real (no sparse files), and wasm memory never shrinks. Whether to cap file size is an open question for the owners. |
+| A trap inside the kernel looks like a program crash | The host reports it as the calling process dying with signal 11; the kernel's state after it is unknown. Nothing says so loudly. |
+| One kernel trap from kfuzz is not understood | Seed 306 (4 workers, 20,000 calls) once trapped in `copy_from_user` with "function signature mismatch": the calling process's copy functions were not attached (a null table entry). Not reproduced in 3 reruns or 41 further runs with lifecycle checks on the host calls. |
+| ktest's preemption check is sensitive to load | "a spinning process is preempted" failed after 5 fuzz runs out of about 120 (the parent slept 150 to 257 ms instead of about 40), always while several fuzz runs shared the machine; the same seeds passed when rerun. Cause not proven. |
 | A pure CPU loop freezes the tab | Time slicing only works at system calls. Shell loops are covered (the shell calls `intr()` in every loop iteration, and Ctrl-C stops them). A C program that computes without calling the kernel still freezes everything. |
 | Ctrl-C in a non-interactive script is untested | The code path exists (exit status 130); the test runners cannot send Ctrl-C to it. Also untested: Ctrl-C while the `read` builtin waits. |
-| Speed figures in a browser are noisier and higher than under Node | Reading the clock costs about 400 ns in Chrome and it ticks every 0.1 ms. sysbench reports the resolution, shows `n/a` for the cold column there, and times rows on the process CPU clock. Run-to-run spread in Chromium is about 20%. See PERFORMANCE.md. |
+| Speed figures in a browser are noisier and higher than under Node | Reading the clock costs about 120 ns in Chrome (330 ns before the performance pass) and it ticks every 0.1 ms. sysbench reports the resolution, shows `n/a` for the cold column there, and times rows on the process CPU clock. Run-to-run spread in Chromium is about 20%. See PERFORMANCE.md. |
 | Doom has no game data in the image | The launcher entry starts it and it exits with "No IWAD file was found". Waits for an owner decision. |
 | Doom has no sound | No audio device in the kernel. |
-| Process start is slow | About 71 to 85 microseconds warm under Node (120 to 220 in Chromium), over 1 ms cold: every start instantiates a module through the browser. |
-| `clock_gettime` costs 100 to 160 ns under Node and 350 to 450 ns in Chromium | The time comes from JavaScript. |
+| Process start is slow | About 72 to 80 microseconds warm under Node (125 to 190 in Chromium), over 1 ms cold: every start instantiates a module and allocates its memory through the browser (PERFORMANCE.md section 4; the ideas tried there did not help in Chromium). |
+| `clock_gettime` costs about 90 to 100 ns under Node and 190 to 220 ns in Chromium | The time comes from JavaScript (it was 100 to 160 and 350 to 450 ns before the performance pass). |
+| `malloc`/`free` are slow under churn | About 55 times slower than glibc in `ubench` (first-fit list, every `free` walks it). See PERFORMANCE.md section 3. |
+| Performance pass not committed | Changes from the 2026-11-26 performance pass (dispatch, clock import, framebuffer damage, small `memcpy`, gzipped image, `ubench`, `tools/bench/`) are uncommitted on `feat/performance-pass`, waiting for owner review. |
 | The login message wraps in a 60-column terminal | `rootfs/etc/motd` lines are up to 68 columns. |
 | Nothing persists | A reload starts from the image. |
 | Times are UTC | No time zone data. |
@@ -43,7 +51,9 @@ Committed: one commit on `main` (the first), pushed by an owner. Everything afte
 | vi | every character is one column wide; with wrapped lines H, M, L and Ctrl-F/B count buffer lines, not screen rows |
 | fetch measures `getppid` in 40 ms | too short for the engine to finish optimising, so it reads 15 to 40 ns where sysbench reports the warm figure |
 | sysbench in a half-height window | its first lines scroll off; the table and footnote stay visible |
-| Shell, without fork | `&` on a builtin runs in the foreground; a builtin at the end of a pipeline runs in the shell; functions defined inside `$(...)` stay defined |
+| Shell, without fork | `&` on a builtin runs in the foreground; a builtin at the end of a pipeline runs in the shell; functions defined inside `$(...)` stay defined (fork exists now, but the shell does not use it) |
+| fork frame buffer | a fork from deeper than about 400 frames (64 KiB of saved locals) ends the process with a message |
+| Freed memory comes back only after a garbage collection | after `execve`, process exit or a migration, the old wasm memory stays in the browser until its garbage collector runs; with light page activity that took more than 10 s in Chromium and Node (a forced collection releases it at once). Chromium allows only about 123 live wasm memories per page |
 | Safari is untested | JSPI support there rests on other projects' reports. |
 | Firefox is untested | Only Chromium and Node were run. |
 | Test scripts for vi, htop, fetch are not in the repo | They were written in a scratch directory. |
@@ -55,12 +65,12 @@ Committed: one commit on `main` (the first), pushed by an owner. Everything afte
   study with working prototypes (shared memory, messages, yield points, the whole OS in a
   Worker) and measurements is in `docs/WORKER-PROCESSES.md`; nothing is integrated, and the
   choice is waiting for the owners.
-- `fork`, signals, threads, shared memory.
+- `fork` for programs not built with the stack transform; threads, shared memory.
 - Persistence, networking, sound.
 - `/proc` contents, users and permissions, time zones, a clipboard.
 - The minishell port (waiting for the repo from an owner).
 - Running Linux programs: no libc port for recompiling them, no binary emulation.
-- A compressed image for hosting (the 7.3 MB initrd gzips to roughly half; not wired in).
+- Unpacking the compressed image while it downloads (the page unpacks `initrd.tar.gz` after the download; whether to ship the `.gz` at all is open, see PERFORMANCE.md section 6).
 
 ## 4. Waiting for an owner
 

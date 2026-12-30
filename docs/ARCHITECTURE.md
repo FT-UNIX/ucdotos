@@ -17,13 +17,14 @@ program a separate WebAssembly module.
 ```
 +--------------------------------------------------------------------------------+
 | page: boot/index.html + boot/page.mjs                                          |
-|   a <canvas>, key/mouse listeners, a boot log; fetches kernel.wasm, initrd.tar |
+|   a <canvas>, key/mouse listeners, a boot log; fetches kernel.wasm and the     |
+|   image (initrd.tar.gz, unpacked with DecompressionStream, else initrd.tar)    |
 +--------------------------------------------------------------------------------+
 | host: boot/host.mjs  ("firmware")                                              |
 |   instantiates the kernel; instantiates programs when the kernel asks;         |
 |   parks and resumes program stacks (JSPI); clock, random, console log          |
 +--------------------------------------------------------------------------------+
-| kernel.wasm (kernel/*.c, about 37 KB)            one instance, its own memory   |
+| kernel.wasm (kernel/*.c, about 39 KB)            one instance, its own memory   |
 |   processes, fds, ramfs, pipes, ptys, unix sockets, /dev/fb0, /dev/input/event0 |
 +----------------+----------------+----------------+----------------+------------+
 | init (pid 1)   | wm             | bar, launcher  | term           | sh, tools  |
@@ -36,7 +37,8 @@ Design choices behind this (all made by the owners, see DECISIONS.md):
 - one thread, direct wasm-to-wasm system calls, JSPI for blocking ("hybrid": a Worker
   path for CPU-heavy programs is planned and not built);
 - a separate memory per process, bridged by a wasm copy shim;
-- `spawn` instead of `fork`, with fork kept possible for later;
+- `spawn` instead of `fork`, with fork kept possible for later (it now exists for programs
+  built with the stack transform: section 5);
 - Linux-shaped system calls;
 - the window manager is an ordinary program, the kernel only exposes devices.
 
@@ -60,7 +62,10 @@ Design choices behind this (all made by the owners, see DECISIONS.md):
    | `epoch()` | milliseconds since 1970 |
    | `random()` | 32 random bits |
    | `memory()` | bytes of memory the device reports (default 4 GiB) |
-   | `fb_dirty()` | the framebuffer changed; show it on the next animation frame |
+   | `fb_dirty()` | the framebuffer was written since the host last took the damage box (`fb_damage`); show it on the next animation frame. Called once per frame, not per write |
+   | `clone(parent, child)` | make process `child` a copy of `parent` now (section 5, the clone primitive); 0 or -errno |
+   | `exec(pid, ptr, len, cacheable)` | replace pid's program with the wasm at ptr..ptr+len; the old instance is dropped |
+   | `migrate(pid, ranges, n)` | move pid into a fresh memory holding only the listed ranges (section 5); 0 or -errno |
 
 3. Copies the initrd (a ustar archive) and the command line into kernel memory with the
    kernel export `boot_alloc`, calls `fb_resize(w, h)` if there is a screen, then
@@ -69,12 +74,16 @@ Design choices behind this (all made by the owners, see DECISIONS.md):
 Kernel command line: `init=/path/to/program -- arg1 arg2`. Default init is `/bin/init`.
 
 Kernel exports the host uses: `kmain boot_alloc syscall_pid proc_attach proc_state
-proc_crashed proc_account block_timeout console_input input_event fb_resize fb_addr
-fb_width fb_height memory __indirect_function_table`. (`set_current` still exists and is
+proc_crashed proc_account proc_resumed block_timeout console_input input_event fb_resize
+fb_addr fb_damage fb_width fb_height memory __indirect_function_table`. (`set_current` still exists and is
 harmless; the kernel no longer depends on it.)
 
 The object `boot()` returns: `k` (kernel exports), `memory`, `procs`, `frame()`,
-`resize(w, h)`, `input(type, code, value)`, `consoleInput(str)`, `consoleEOF()`.
+`damage()` (the rectangle written since the last call), `resize(w, h)`,
+`input(type, code, value)`, `consoleInput(str)`, `consoleEOF()`.
+
+The host import `now` is `performance.now.bind(performance)`, not an arrow function:
+Chromium calls a bound function from wasm about 2.5 times faster (PERFORMANCE.md).
 
 `checkSupport()` reports what the browser lacks: JSPI (`WebAssembly.Suspending`) and
 multi-memory. Browser floor: Chrome/Edge 137+, Firefox 153+, Safari 27+ (Safari is
@@ -92,7 +101,13 @@ When the kernel calls `host.spawn(pid, ptr, len, cacheable)`:
 4. Instantiate a `SHIM` with the kernel's memory and the program's exported memory, put
    its three functions into the kernel's function table (three slots, recycled), and
    tell the kernel with `proc_attach(pid, slot, slot+1, slot+2)`.
-5. Call `WebAssembly.promising(program._start)()`.
+5. Call `WebAssembly.promising(program._start)()`. A cloned process starts at its export
+   `__fork_child` instead, a migrated one at `__migrate_resume`. An entry point must not
+   return; if it does while the process is still alive, the host reports a crash (signal 11).
+
+`block` returns at once, without waiting, when the kernel's timeout for it is -2: that is how
+the kernel makes a process run its signal handlers (section 5). JSPI still suspends and
+resumes the stack once (a microtask); it cannot return synchronously.
 
 When that promise ends: a thrown `EXIT` symbol is the normal way out (see section 4).
 Anything else is a wasm trap (out-of-bounds access, `unreachable`, stack overflow, bad
@@ -108,9 +123,13 @@ trampoline:   k.sys(pid, nr, a, b, c, d, e, f)        pid is an immutable global
 kernel:       syscall_pid(pid, nr, ...)               kernel/syscall.c: sets `cur`, dispatches
 ```
 
-- No JavaScript runs on this path. Measured cost of the cheapest call (`getppid`): about
-  11 to 13 ns warm under Node and 14 to 18 ns in Chromium, 100 to 400 ns for the first cold
-  calls. See PERFORMANCE.md.
+- No JavaScript runs on this path. Measured cost of the cheapest call (`getppid`): see
+  PERFORMANCE.md section 1 (about 11 to 12 ns warm under Node, 14 to 16 ns in Chromium at
+  moderate machine load, 100 to 400 ns for the first cold calls). About a third is the call, a third the
+  trampoline hop, a third kernel work.
+- `syscall_pid` dispatches the four hottest calls (`getppid`, `getpid`, `read`, `write`)
+  itself and has no stack frame; every other call goes to `syscall_slow`. Keep large
+  locals out of `syscall_pid`: one big buffer in any inlined case gives every call a frame.
 - The pid comes from the trampoline, not from the program, so a program cannot
   impersonate another process, and the kernel never depends on the order in which the
   host resumes stacks. (An earlier design set `cur` from JavaScript on resume; two
@@ -123,12 +142,14 @@ kernel:       syscall_pid(pid, nr, ...)               kernel/syscall.c: sets `cu
   loops: `while ((r = host.syscall(...)) == -512) host.block();`.
 
 Call numbers follow Linux's generic table (`include/uapi/asm-generic/unistd.h`), the
-one every new Linux architecture uses. Implemented today (47 cases):
+one every new Linux architecture uses. Implemented today:
 
 `getcwd dup dup3 fcntl ioctl mkdirat unlinkat renameat utimensat ftruncate chdir openat
 close pipe2 getdents64 lseek read write pread64 pwrite64 ppoll newfstatat fstat exit
 exit_group nanosleep clock_gettime sched_yield kill uname getpid getppid getuid sysinfo
-setpgid getpgid setsid socket bind listen accept connect wait4 getrandom`
+setpgid getpgid setsid socket bind listen accept connect wait4 getrandom`, and for processes
+and signals `execve getitimer setitimer tgkill rt_sigsuspend rt_sigaction rt_sigprocmask
+rt_sigpending`.
 
 Private calls (Linux has no equivalent):
 
@@ -138,6 +159,9 @@ Private calls (Linux has no equivalent):
 | 501 | `getargs(buf, cap)` | the argument and environment blob for `_start` |
 | 502 | `procinfo(index, struct procinfo *)` | one row of the process table; `-ESRCH` past the end |
 | 503 | `intr()` | 1 if Ctrl-C was pressed for this process since the last call, then clears it |
+| 504 | `pclone(flags = 0)` | the clone primitive under fork: section 5 |
+| 505 | `sigtake(struct sigtake *)` | the next signal whose handler the libc must run, or 0: section 5 |
+| 506 | `pmigrate(ranges, n, flags = 0)` | move into a fresh memory holding only live data: section 5 |
 
 Anything else returns `-ENOSYS`.
 
@@ -176,6 +200,27 @@ Consequences every kernel author must respect:
 - **Spurious wake-ups are normal.** The call simply re-checks and blocks again.
 - **A wake-up for a process that is not parked is ignored**, which is correct because it
   will re-check on its next call.
+- **Wait queues are never cleaned.** A pid stays in a queue until the queue is woken, even
+  after that process died and the pid went to a new process. The new process then gets a
+  spurious wake-up, which is harmless (see above).
+- **Every return that ends a call must also end its timeout**: clear `proc->sleep_until`
+  on every path that does not block, not only the normal one, or the next `nanosleep` or
+  `ppoll` of that process inherits a stale deadline.
+- **A call can kill its own caller** (Ctrl-C typed by a process at its own terminal, or a
+  hangup when it closes the last master of a terminal whose foreground group it is in).
+  The caller is then a zombie for the rest of that call: its descriptors are already
+  closed, `fd_alloc`, `dup3` and `spawn` refuse it, and code that continues after such a
+  point must not touch objects the caller's descriptors held (see `ptm_write`).
+- Timeouts longer than 2^31 - 1 ms (about 24.8 days) are handed to the host as that
+  maximum (`block_timeout`), because browser and Node timers fire at once beyond it.
+
+**Signals and blocking.** `block()` first looks for a signal with a handler that the process
+can take now; if there is one, the call does not wait but returns `-ERESTARTSYS` with "do
+not wait" (timeout -2), and the libc runs the handler before it makes the call again. On
+that retry the call fails with `EINTR`, unless every handler that ran had `SA_RESTART`.
+Sleeps (`nanosleep`, `ppoll`, `rt_sigsuspend`) use `block_nr()` and always fail with
+`EINTR`. `block_raw()` is the old behaviour (used for time slicing and stopped processes).
+An `ITIMER_REAL` deadline shortens every wait to itself.
 
 Ending a process: `exit` marks the process a zombie and returns `-ERESTARTSYS`. The
 wrapper calls `host.block()`, the host sees the process is no longer running and throws
@@ -185,7 +230,8 @@ marks it and calls `host.wake`, and the resumed `block()` throws.
 ### Time slicing
 
 Nothing can interrupt running WebAssembly, so the kernel takes the CPU back at system
-call boundaries. Every 256th call it reads the clock (reading it costs about 400 ns in Chrome, so not more often); if the process has run longer than
+call boundaries. Every 256th call (counted by the process's system call counter, `nsys`)
+it reads the clock (about 120 ns in Chrome, 60 ns under Node); if the process has run longer than
 `SLICE_MS` (8 ms, `kernel/kernel.h`) since it last blocked, the call returns `block(0)`
 before doing anything. The host resumes the process after one turn of the event loop,
 using a `MessageChannel` task (not `setTimeout(0)`, which browsers clamp to 4 ms). On
@@ -207,7 +253,11 @@ The host tells the kernel how long a process ran each time it parks
 
 ## 5. Processes (`kernel/proc.c`)
 
-- Table of `NPROC` = 64 slots; pid = slot index; pid 1 is init; pids are reused at once.
+- Table of `NPROC` = 64 slots; pid = slot index; pid 1 is init; pids are reused at once,
+  except that a number still used as the process group id or session id of a live (or
+  zombie) process is skipped, as on Linux, so a new process can never land in a group or
+  session it did not join. If every free slot is such a number, the lowest free slot is
+  used anyway.
 - `struct proc`: state, pid, ppid, pgid, sid, exit code, 64 file descriptors (`NFD`) with
   close-on-exec flags, cwd, the three shim function pointers, the argument blob, wait
   bookkeeping, counters.
@@ -216,15 +266,158 @@ The host tells the kernel how long a process ran each time it parks
   close-on-exec. `fdmap[3]` names the parent descriptors that become the child's 0, 1, 2
   (-1 = inherit as is). Arguments and environment travel as one blob of at most 64 KiB:
   `u32 argc, u32 envc`, then the strings. `libc/crt/crt0.c` fetches it with `getargs`.
-- **exit and wait**: exit closes descriptors, hands children to init, wakes the parent.
-  If nobody can wait for it, the slot is freed at once. `wait4` supports a pid or -1 and
-  `WNOHANG`. Status encoding as on Linux: `(code & 0xff) << 8` for an exit, the signal
-  number for a kill or crash.
-- **No signals.** `kill(pid, sig)` terminates the target (status = sig). Signal 0 only
-  tests. The libc's `signal()` records handlers that are never called.
+- **exit and wait**: exit marks the process a zombie first (so a chain of hangups started
+  by closing its descriptors can never come back to it), hands children to init (or to
+  nobody when init itself is gone; such children are freed when they exit), closes the
+  descriptors and wakes the parent. If nobody can wait for it, the slot is freed at once.
+  `wait4` takes a pid, -1 (any child), 0 (any child in the caller's process group) or
+  -pgid, and `WNOHANG`; other option bits are ignored and `rusage` is not filled.
+  Status encoding as on Linux: `(code & 0xff) << 8` for an exit, the signal number for a
+  kill or crash.
+- **Signals**: see "Signals" below. `kill` takes a pid, 0 (the caller's group), -1
+  (everyone but init and the caller) or -pgid; signal 0 only tests; outside 0..64 is
+  `EINVAL`.
 - **Job control, minimal**: `setpgid`, `getpgid`, `setsid`, and the tty's foreground
-  group (section 8).
+  group (section 8). When the last process of a group is freed, any terminal whose
+  foreground group it was forgets it (foreground group 0).
 - There are no users or permissions. `getuid` returns 1000.
+
+### The clone primitive (`SYS_pclone`, 504; `kernel/fork.c`, host `clone`)
+
+The engine's call stack (frames, locals, operand stack) cannot be read or copied; memory,
+globals and tables can. This call copies everything that can be copied. Contract, for the
+libc and for any program that uses it directly (the Linux binary engine does):
+
+- `long r = __syscall1(SYS_pclone, 0);` flags must be 0, else `-EINVAL`.
+- In the caller: the child's pid; or `-EAGAIN` (process table full), `-ENOEXEC` (the module
+  has no export `__fork_child`), `-ENOMEM` (the host could not make the instance; nothing
+  is left behind). The whole clone happens inside this one call: no other process runs in
+  between, so a parent cannot die halfway.
+- The child is a new instance of the caller's compiled module. Its memory has the same size
+  in pages and the same bytes as the caller's memory at the moment of the call (pages that
+  are zero in the parent are not written, which keeps the copy cheap). Every exported
+  mutable global gets the parent's value; programs are linked with
+  `-Wl,--export=__stack_pointer` (Makefile `ULDFLAGS`) so that the stack pointer is one.
+  Tables are not copied (a program that changes its table at run time would see the
+  initial one). The child gets its own trampoline and copy shim.
+- The host then calls the child's export `__fork_child()` with no arguments, on a fresh
+  call stack, after the parent next blocks or yields. It must not return (section 2).
+- Kernel side: the child has a copy of every descriptor (the same open file descriptions,
+  so one shared offset; close-on-exec flags kept), cwd, process group, session, name,
+  argument blob, signal dispositions and mask. No pending signals, no timer. Its parent is
+  the caller: `wait4` and `SIGCHLD` work as for spawn.
+- How a program uses it: keep all state that must survive in memory; at the point of the
+  fork, write "a fork is in progress" to memory, call `SYS_pclone`, and in `__fork_child`
+  read memory and continue with 0 as the result. A binary engine whose guest CPU state
+  lives in memory and which returns to its dispatch loop for every guest system call needs
+  nothing else: the child re-enters the dispatch loop at the same guest program counter
+  with 0 in the result register. `bin/clonetest.c` is a small program written this way.
+- Cost: PERFORMANCE.md section 12.
+
+### fork, vfork and the stack transform (`tools/wasmfork.c`, `libc/src/fork.c`)
+
+For ordinary C programs the call stack at the fork point has to be rebuilt in the child.
+Decision 7 named a compile-time stack transform. It is a tool written for this project
+(plain C, built with the host compiler), run on the linked program: `make` runs it for a
+program directory that contains a file named `USE_FORK`. What it does:
+
+- It finds the functions that can be on the stack at fork: those that can reach
+  `__fork_point` by direct calls, or by `call_indirect` of a type that such a function
+  (present in the table) has. The search stops at `__fork_catch`, which runs `main`.
+- Each of them keeps its code and gains: a `try_table` around its body that catches the
+  "fork" tag, saves all its locals and the number of the call site it was in into a frame
+  buffer (64 KiB, in `libc/src/fork.c`), and throws again; before each call that can reach
+  fork, the call site number in a local, and operand-stack values that live across the
+  call moved into locals. This is all that runs when fork is not called.
+- A second copy `F$rw` of each such function rewinds: on entry it reloads its locals from
+  its frame; code between control instructions and calls is guarded by "if not
+  rewinding"; an `if` takes the arm that holds the saved call site; at that site it calls
+  the callee's `F$rw`. A second table holds the `F$rw` of every function of the first.
+- `fork()`: `__fork_point` throws; every frame saves itself; `__fork_catch` catches and
+  calls `__fork_unwound`, which calls `SYS_pclone`; then both processes rewind: the parent
+  in its own instance with the child's pid as the result, the child from `__fork_child`
+  with 0. The C stack in memory needs nothing: the unwinding skips the epilogues, the child
+  gets the parent's stack pointer, and every function restores it from its own frame
+  pointer local when it returns.
+- `vfork()` is `fork()`. In a program that was not transformed both fail with `ENOSYS`.
+- `--unwind=check` makes the tool unwind by testing a global after each call instead of
+  throwing (what Asyncify does). Both are measured in PERFORMANCE.md section 12.
+- Limits, each a build error with the function's name: SIMD, atomics, the legacy
+  exception instructions, tail calls, multi-value calls or blocks with parameters, a `v128`
+  or reference value live in a function that can fork, a stripped `name` section. Running
+  out of frame buffer at fork time ends the process with a message (measured: 400 frames
+  of a function with about 30 locals fit, 800 do not).
+- `fork_call(fn, arg)` needs no transform: the child runs `fn(arg)` and exits.
+
+### execve (`SYS_execve`, 221)
+
+Same pid, new program. The path must be a wasm file (`ENOEXEC` otherwise, and the caller
+goes on). After that point the kernel closes close-on-exec descriptors, replaces the
+argument blob and the name, resets handled signals to the default (ignored ones stay
+ignored; the mask and pending signals stay), and calls `host.exec`. The host makes a new
+process object for the pid (reusing the old copy-shim slots) and marks the old one dead;
+the call returns `-ERESTARTSYS` to the old instance, whose `block()` finds it dead and
+throws `EXIT`, so no more of its code runs; its memory goes with the garbage collector. A
+program with C++-style cleanup code (`catch_all`) would run that cleanup while unwinding;
+our C code has none. The libc's `execvp` runs a file that is not a program with `/bin/sh`.
+
+### Signals (`kernel/signal.c`, `libc/src/signal.c`, `libc/src/syswait.c`)
+
+Per process: pending and blocked masks, and a disposition (`struct k_sigaction`) per
+signal. Nothing can interrupt running wasm, so:
+
+- Default actions happen in the kernel when the signal is sent (unless it is blocked):
+  terminate, ignore (`SIGCHLD SIGCONT SIGURG SIGWINCH`), stop (`SIGSTOP SIGTSTP SIGTTIN
+  SIGTTOU`: the process parks at its next system call), continue. A stop or continue is
+  reported to the parent (`SIGCHLD`, `wait4` with `WUNTRACED`/`WCONTINUED`).
+- A signal with a handler is made pending and the target is "kicked": its system call
+  counter is moved so that its next call takes the existing every-256th-call slow check,
+  which sees the kick. The hot path of `syscall_pid` is unchanged. The kicked call returns
+  `-ERESTARTSYS` with "do not wait"; the libc's slow path (`__syscall_wait`) asks for the
+  signal with `SYS_sigtake`, calls the handler on the program's own stack, restores the
+  mask and makes the call again. A handler therefore runs at the target's next system
+  call; a loop with no system call never sees one, exactly as with time slicing.
+  `SYS_sigtake` itself is never intercepted.
+- A signal that arrives while the target is parked in a blocking call wakes it; that call
+  then fails with `EINTR` after the handler, or restarts if every handler had
+  `SA_RESTART` (sleeps never restart).
+- Sources: `kill`, `tgkill`; the terminal (Ctrl-C `SIGINT`, Ctrl-\\ `SIGQUIT`, Ctrl-Z
+  `SIGTSTP` only if a program set `VSUSP`, which is off by default; `SIGWINCH` to the
+  foreground job when `TIOCSWINSZ` changes the size; `SIGHUP` on hangup); a child's exit
+  (`SIGCHLD`; a parent that ignores it or sets `SA_NOCLDWAIT` gets no zombies); a write to
+  a pipe nobody reads (`SIGPIPE`, then `EPIPE`; a socket gives only `EPIPE`, unlike Linux,
+  because the window manager writes to client sockets and does not ignore `SIGPIPE`); `ITIMER_REAL` (`SIGALRM`).
+- A session leader whose action for `SIGINT`, `SIGQUIT` or `SIGHUP` is the default is not
+  killed by its terminal: it gets the `intr()` flag as before (the shell relies on it).
+  Ctrl-Z never stops a session leader with the default action.
+- `bin/sh` ignores `SIGPIPE` (its builtins write in the shell's own process); the programs
+  it starts inherit that, because spawn passes ignored signals on, which keeps the
+  behaviour they had before signals existed.
+- Traps (bad memory access and the like) still kill with signal 11: no handler can run,
+  the wasm stack is gone.
+- Not built: queued real-time signals (each signal is one bit), `sigaltstack`, `SIGTTIN`
+  and `SIGTTOU` for background terminal access, core dumps.
+
+### Moving a process to a fresh memory (`SYS_pmigrate`, 506)
+
+A wasm memory never shrinks. This call lets a process give freed memory back:
+
+- `__syscall3(SYS_pmigrate, ranges, n, 0)`: `ranges` points to `n` pairs (u32 start, u32
+  length) in the caller's memory, 4-byte aligned: its live data. On failure it returns
+  `-errno` and nothing has changed (`-ENOEXEC`: no export `__migrate_resume`; `-EFAULT`: a
+  range outside memory; `-ENOMEM`). On success it never returns: the process (same pid,
+  nothing in the kernel changes, no `SIGCHLD`) continues in a new instance whose memory has
+  the same size and holds the ranges at the same addresses, and elsewhere what a new
+  instance holds (the module's data segments, else zeros); exported mutable globals are
+  carried over; the host calls `__migrate_resume()` on a fresh call stack. The old
+  instance is dropped as for `execve`.
+- Peak memory during the move is the old memory plus the live part. The old memory is
+  given back to the system only when the JavaScript garbage collector runs
+  (PERFORMANCE.md section 12).
+- The libc: `__migrate_ranges()` lists everything from the stack pointer to the end of
+  memory except the contents of free `malloc` blocks of 64 KiB or more; `migrate_call(fn)`
+  moves and then runs `fn()` on a fresh stack; `migrate()` (stack-transformed programs
+  only) moves and returns 0 where it was called, with the call stack rebuilt.
 
 ## 6. Memory
 
@@ -251,14 +444,40 @@ The host tells the kernel how long a process ran each time it parks
 
 - One in-memory tree of `struct inode` (name up to 63 bytes, children as a linked list).
   Paths up to 255 bytes. No symlinks, no hard links, no permissions, no mount points.
+  Creating a name longer than 63 bytes is `ENAMETOOLONG`. An empty path names nothing
+  (`ENOENT`), as on Linux; a relative path with a directory descriptor that is not a
+  directory is `ENOTDIR`.
+- **Inode lifetime.** An inode has a name (`nlink`) and references (`refs`: open files,
+  working directories, a bound socket). Unlinking takes the name away; the inode and its
+  data are freed when both are gone. An unlinked file stays readable through open
+  descriptors. An unlinked directory becomes its own parent: `..` inside it stays put,
+  nothing can be created in it (`ENOENT`), `getcwd` there is `ENOENT`, and removing or
+  renaming it again is `ENOENT`.
+- Directories are linked lists: looking up, creating and listing cost time linear in
+  the number of entries, so filling one directory with n entries costs n^2. Measured on
+  2026-11-26 under Node: creating one file in a directory of 2,500 entries takes about
+  80 us, in one of 40,000 about 1.6 ms; listing 40,000 entries with 1 KiB `getdents64`
+  buffers takes 0.76 s (each call walks the list from the start).
 - At boot the kernel walks the initrd (ustar) and creates inodes whose data pointers
   point into the archive. A file is copied to the heap the first time it is written.
+  The loader stops at the first entry whose size runs past the end of the archive, and
+  ignores `.` and `..` path components.
+- File sizes and offsets are 32-bit. `lseek` refuses results above 2^31 - 1 (`EINVAL`),
+  and the heap refuses any single block above 2 GiB, so a write or `ftruncate` that
+  would need more fails with `ENOSPC`. Up to that, a file takes as much kernel memory as
+  its size (sparse regions are real zeros), and kernel memory never shrinks.
 - **Nothing persists.** A reload starts from the same image.
 - `struct file` has reference counts, flags, an offset and a `struct fops`
   (`read write poll close ioctl`). Regular files, directories (`getdents64`), devices,
   pipes, sockets and ptys all go through it. `poll(file, add_waiter)` returns the ready
   mask and optionally registers the caller on the right wait queue.
+- `getdents64` with a buffer too small for the next entry is `EINVAL`, as on Linux.
+  `renameat` honours both directory descriptors; renaming onto a name `.` or `..` is
+  `EINVAL`. `pread64`/`pwrite64` check the access mode like `read`/`write`.
+  `ftruncate` needs a descriptor open for writing and a non-negative size (`EINVAL`).
+  A write of 0 bytes never extends a file.
 - Pipes: 64 KiB ring buffer, blocking both ways, short writes, `-EPIPE` with no reader.
+  A read of 0 bytes (on a pipe, socket, pty or the console) returns 0 at once.
 
 | Path | What |
 |---|---|
@@ -282,6 +501,10 @@ erase, `VKILL`, `VEOF`), `ECHO`, `ISIG`, raw mode with `VMIN`/`VTIME` (a timed r
 when `VMIN` = 0). Ioctls: `TCGETS TCSETS TCSETSW TCSETSF TIOCGWINSZ TIOCSWINSZ
 TIOCGPGRP TIOCSPGRP TIOCGPTN TCFLSH`.
 
+`TIOCSPGRP` needs a positive id of a group that exists (zombies count): `EINVAL` or
+`ESRCH` otherwise. It does not check that the group is in the caller's session, as
+Linux does.
+
 Ctrl-C (and Ctrl-\\): every process in the tty's foreground group is killed, except a
 session leader, which instead gets a pending flag it reads with `intr()`. That is how a
 shell survives Ctrl-C and can stop its own loops. A pty starts with foreground group 0,
@@ -297,17 +520,22 @@ There is no `SIGWINCH`: programs re-read the size when they redraw.
 
 `AF_UNIX`, `SOCK_STREAM` only: `socket bind listen accept connect`, then `read`,
 `write`, `ppoll`. 512 KiB buffer per direction, backlog 16, short writes, `-EPIPE` when
-the peer is gone, `-ECONNREFUSED` with no listener. No datagrams, no `socketpair`, no
+the peer is gone, `-ECONNREFUSED` with no listener (and when the backlog is full). A bound
+socket keeps its inode alive: unlinking the path while the socket is open is safe. No datagrams, no `socketpair`, no
 `accept4` (set close-on-exec with `fcntl` after `accept`), no networking of any kind.
 
 ## 10. Screen and input (`kernel/fb.c`, `boot/page.mjs`, `boot/keys.mjs`)
 
 **Framebuffer.** `/dev/fb0` is `width * height * 4` bytes in kernel memory, bytes in
 order R, G, B, A (what a canvas `ImageData` wants). `ioctl(fd, 0x4600, ...)` is Linux's
-`FBIOGET_VSCREENINFO`. Write with `lseek` + `write` or `pwrite64`; every write calls
-`host.fb_dirty()`, and the page copies the whole buffer to the canvas on the next
-animation frame. The page sizes the framebuffer to the window times the device pixel
-ratio (capped at 2; `?scale=1` forces 1).
+`FBIOGET_VSCREENINFO`. Write with `lseek` + `write` or `pwrite64`. The kernel keeps the
+bounding box of every write since the last frame (rows from the offset, columns too when a
+write stays within one row) and calls `host.fb_dirty()` on the first write after the host
+took the box. On the next animation frame the page takes the box with `fb_damage()` and
+copies only that rectangle to the canvas; a resize marks the whole new buffer. The page
+sizes the framebuffer to the window times the device pixel ratio (capped at 2; `?scale=1`
+forces 1). `lseek` works on `/dev/fb0` (`SEEK_END` counts from 0, because the device node
+has no size).
 
 **Input.** `/dev/input/event0` delivers Linux evdev records
 `{ s64 sec; s64 usec; u16 type; u16 code; s32 value; }` (24 bytes):
@@ -416,14 +644,23 @@ fcntl inttypes libgen limits locale math poll signal stdio stdlib string strings
 time unistd` and `sys/{ioctl,select,stat,syscall,sysinfo,time,types,utsname,wait}.h`.
 `stddef.h`, `stdint.h`, `stdarg.h`, `stdbool.h` come from clang.
 
-- `lib/` is shared with the kernel: `string.c`, `fmt.c` (`vsnprintf` with exact `%e`/`%g`),
-  `mem.s` (`memcpy`/`memmove`/`memset` as single bulk-memory instructions).
+- `lib/` is shared with the kernel: `string.c`, `fmt.c` (`vsnprintf` with exact `%e`/`%g`).
+  `memcpy`/`memmove`/`memset`: the kernel uses `mem.s` (single bulk-memory instructions);
+  the libc uses `umem.s` (the same above 16 bytes, plain loads and stores up to 16, because
+  V8 turns a variable-length `memory.copy` into a call out of the generated code; the
+  kernel's copies are larger, and there the bigger functions measured slower).
 - stdio with buffering, the `scanf` family, `getline`, `popen`/`system` (they spawn
   `/bin/sh -c`), a full `math.h` written here (within 1 to 3 ulp of glibc), `qsort`,
   `strtod`, `getopt`, termios wrappers, `select` on top of `ppoll`.
 - `spawn()` and `spawnp()` in `unistd.h` are the process-creation API.
-- **Missing on purpose:** `setjmp`/`longjmp` (impossible in plain C on wasm), `fork`,
-  `exec*`, threads. **Missing:** `long double` arithmetic and `%Lf`, `getopt_long`,
+- Processes: `spawn`, `spawnp`, `posix_spawn` (open, close, dup2 actions; process group,
+  mask and default-signal attributes), the `exec*` family, `fork`/`vfork` (stack-transformed
+  programs only), `fork_call`, `migrate_call`, `migrate`, `waitpid`/`wait` with
+  `WNOHANG`/`WUNTRACED`/`WCONTINUED`, signals with handlers, `alarm`, `setitimer`, `pause`,
+  `sigsuspend`.
+- **Missing on purpose:** `setjmp`/`longjmp` (not in the libc; clang can lower them to
+  wasm exceptions with `-mllvm -wasm-enable-sjlj` plus three small runtime functions and a
+  tag, which was verified to work here but is not built), threads. **Missing:** `long double` arithmetic and `%Lf`, `getopt_long`,
   `erf`/`gamma`, wide characters, locales other than "C", time zones (all times are UTC).
 - `libc/crt/crt0.c` is built twice (`crt0_2.o`, `crt0_3.o`) because `main` may take two
   or three parameters and wasm checks signatures.
@@ -454,6 +691,8 @@ time unistd` and `sys/{ioctl,select,stat,syscall,sysinfo,time,types,utsname,wait
 | descriptors per process | 64 | `NFD` |
 | descriptors per `ppoll` | 64 | |
 | path / file name | 255 / 63 bytes | `PATH_MAX`, `struct inode` |
+| file size, file offset | just under 2 GiB, 2^31 - 1 | `kmalloc`, `sys_lseek` |
+| one `getrandom` call | 33,554,431 bytes (Linux's figure) | `sys_getrandom` |
 | argv + environment | 64 KiB | `sys_spawn` |
 | ptys | 16 | `NPTY` |
 | pipe buffer / socket buffer | 64 KiB / 512 KiB per direction | |
@@ -461,6 +700,6 @@ time unistd` and `sys/{ioctl,select,stat,syscall,sysinfo,time,types,utsname,wait
 | time slice | 8 ms | `SLICE_MS` |
 
 Not built: the Worker half of the hybrid process model (true preemption, multi-core),
-`fork`, signals, threads, shared memory, persistence, networking, sound, `/proc`
+`fork` for programs not built with the stack transform, threads, shared memory, persistence, networking, sound, `/proc`
 contents, users and permissions, time zones, a clipboard, dynamic linking, running
 Linux binaries (see DECISIONS.md for the three "rungs").

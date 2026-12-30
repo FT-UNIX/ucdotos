@@ -84,6 +84,14 @@ Notes that go with these:
 | **Brand theme colours** | approve or replace the placeholder blue, purple and aqua | |
 | **The 42 glyphs in public** | The club's own brief says to clear public use of the 42 logo with the campus. The mark (which contains the 42 glyphs) is drawn by fetch and the wallpaper. | Public launch |
 | **Browser floor** | JSPI needs Chrome/Edge 137+, Firefox 153+, Safari 27+. Accept, or add a fallback (a compile-time stack transform) for older browsers. | |
+| **fork: which unwinding the stack transform uses** (branch `feat/fork`) | `throw` (default now: a `try_table` around each function that can fork; nothing extra runs per call) or `check` (a global tested after every call that can fork, like Asyncify). Costs measured in PERFORMANCE.md section 12. | |
+| **fork: which programs are built with the transform** | none by default (now: only `bin/forktest`, via a `USE_FORK` file); the shell; any program that asks; every program. Code size grows by about 60% (shell, only what can reach a fork) to 160 to 280% (everything instrumented) | the shell from the 42 project, make |
+| **fork: vfork without the transform** | none (now: `vfork` = `fork`, transform needed); a real vfork built on setjmp/longjmp through wasm exceptions (`-mllvm -wasm-enable-sjlj`, verified to work with clang here) plus kernel support to run the parent's instance as the child until exec; `posix_spawn` only | programs that use vfork + exec and cannot be transformed |
+| **Names and numbers chosen for fork, signals, migration** | `SYS_pclone` 504, `SYS_sigtake` 505, `SYS_pmigrate` 506; exports `__fork_child`, `__migrate_resume`; `USE_FORK`; `fork_call()`, `migrate_call()`, `migrate()` | |
+| **SIGPIPE** | (sockets: only EPIPE for now, so the window manager survives a dead client; Linux sends SIGPIPE there too, which would need the wm to ignore it.) Pipes: Linux semantics with `bin/sh` ignoring it (now; programs started by the shell inherit the ignore, as before signals existed); Linux semantics and the shell resets it for its children (needs spawn to accept signal settings, or posix_spawn in the shell); no SIGPIPE at all (only EPIPE) | |
+| **Ctrl-Z** | off unless a program sets `VSUSP` (now; the shell has no job control and would wait forever for a stopped child); on by default once the shell handles stopped jobs | |
+| **Memory reclaim by migration** (branch `feat/fork`) | never; on request only (`migrate_call`, `migrate`); a libc policy (thresholds below) | the policy thresholds: free heap above X MiB and above Y% of memory, process idle |
+| **Kernel memory reclaim** | move the kernel (needs every trampoline to reach it through a re-pointable table slot); keep file data in separate memories that can be dropped whole (file system stream); neither | |
 
 ## 4. Background: the research that led here
 
