@@ -2,13 +2,14 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Build doom and a test image that contains one IWAD and (optionally) default
 # arguments, without touching the shared rootfs/: the extra files go only into
-# build-doom/root/, and build-doom/initrd.tar is re-created from it.
+# build-doom/root/, and build-doom/initrd.tar is re-created from it (DOOM_BUILD=dir to use
+# another build directory).
 #   bin/doom/tests/mkimage.sh doom1.wad|freedoom1.wad|none [doom arguments...]
 # With WM=1 in the environment, the window manager is built too and its config
 # (in build-doom/root only) starts doom: boot that image with --init=/bin/wm.
 set -e
 cd "$(dirname "$0")/../../.."
-B=build-doom
+B=${DOOM_BUILD:-build-doom}
 WAD=$1; shift
 PROGS=doom
 [ "$WM" = 1 ] && PROGS="doom wm"

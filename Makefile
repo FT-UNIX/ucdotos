@@ -87,7 +87,12 @@ $(B)/initrd.tar: $(addprefix $(B)/bin/,$(PROGS)) $(shell find rootfs -type f 2>/
 test: all
 	@sh tools/test.sh $(B)
 
-.PHONY: all test
+# Run every suite in the repository (native, in the OS, in a real browser if Chromium is found),
+# one line each: ok, FAIL or SKIPPED with the reason. Fails if any suite fails. Takes minutes.
+test-all: dist
+	@sh tools/test-all.sh $(B)
+
+.PHONY: all test test-all
 
 # A directory ready to be served by any static web server.
 dist: all

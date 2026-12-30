@@ -2,7 +2,7 @@
 // In-OS test of term as pid 1 (--fb mode): typing, line editing, Ctrl-C, a flood
 // with keys typed during it, scrollback, resizes, and exit.
 //   node tools/shot.mjs --build=build-term --init=/bin/term --size=1280x720 --script=bin/term/tests/os/basic.mjs
-import { check, summary, screen, waitFor, waitPrompt } from './lib.mjs';
+import { check, summary, screen, waitFor, waitPrompt, waitScreen } from './lib.mjs';
 
 const has = (s, re) => s.rows.some((r) => re.test(r));
 
@@ -17,7 +17,7 @@ export default async (t) => {
 
   // typing and echo
   await t.type('echo hello world\n');
-  s = await waitPrompt(t);
+  s = await waitPrompt(t, 5000, (s) => s.rows.includes('hello world'));
   check('typed command is echoed', has(s, /\$ echo hello world$/), s.text);
   check('command output', s.rows.includes('hello world'), s.text);
 
@@ -25,7 +25,7 @@ export default async (t) => {
   await t.type('echo abcx');
   await t.tap('Backspace');
   await t.type('d\n');
-  s = await waitPrompt(t);
+  s = await waitPrompt(t, 5000, (s) => s.rows.includes('abcd'));
   check('backspace edits the line', s.rows.includes('abcd'), s.text);
 
   // arrows reach the line editor: Left twice, insert, then Enter
@@ -33,21 +33,20 @@ export default async (t) => {
   await t.tap('ArrowLeft'); await t.tap('ArrowLeft');
   await t.type('3');
   await t.tap('Enter');
-  s = await waitPrompt(t);
+  s = await waitPrompt(t, 5000, (s) => s.rows.includes('12345'));
   check('cursor keys move within the line', s.rows.includes('12345'), s.text);
   t.shot('basic_editing');
 
   // Ctrl-C kills the running child (the kernel line discipline does it)
   await t.type('term --demo sleep\n');
-  await waitFor(t, () => false, 600);
-  s = await screen(t);
+  s = await waitScreen(t, (s) => has(s, /^sleeping$/));
   check('child is running', has(s, /^sleeping$/), s.text);
   await t.tap('KeyC', { ctrl: true });
-  s = await waitPrompt(t);
+  s = await waitPrompt(t, 5000, (s) => has(s, /\^C/));
   const last = s.rows.filter((r) => r.trim());
   check('Ctrl-C returns to the prompt', /\$$/.test(last[last.length - 1]) && has(s, /\^C/), s.text);
   await t.type('echo after-ctrl-c\n');
-  s = await waitPrompt(t);
+  s = await waitPrompt(t, 5000, (s) => s.rows.includes('after-ctrl-c'));
   check('shell still works after Ctrl-C', s.rows.includes('after-ctrl-c'), s.text);
   t.shot('basic_ctrl_c');
 
@@ -60,7 +59,7 @@ export default async (t) => {
   await waitFor(t, () => t.log.slice(logBefore).includes('[demo-flood]'), 10000);
   check('flood finished', t.log.slice(logBefore).includes('[demo-flood]'));
   t.shot('basic_flood_end');
-  s = await waitPrompt(t, 8000);
+  s = await waitPrompt(t, 8000, (s) => s.rows.includes('typed-during-flood'));
   check('keys typed during the flood reach the shell', s.rows.includes('typed-during-flood'), s.text);
   const m = t.log.slice(logBefore).match(/\[demo-flood\] (\d+) lines, (\d+) bytes in (\d+) ms/);
   if (m) console.log(`INFO flood: ${m[1]} lines, ${(m[2] / 1e6).toFixed(2)} MB in ${m[3]} ms`);
@@ -68,7 +67,7 @@ export default async (t) => {
 
   // scrollback: Shift+PageUp shows older lines, a key returns to the bottom
   await t.type('seq 1 300\n');
-  s = await waitPrompt(t);
+  s = await waitPrompt(t, 5000, (s) => s.rows.includes('300'));
   check('seq output at the bottom', s.rows.includes('300'), s.text);
   await t.tap('PageUp', { shift: true });
   await t.sleep(100);
@@ -92,13 +91,14 @@ export default async (t) => {
 
   // resize to 1920x1080 and 800x600
   for (const [w, h] of [[1920, 1080], [800, 600]]) {
+    const cols0 = (await screen(t)).cols;
     t.resize(w, h);
-    await t.sleep(300);
+    await waitScreen(t, (s) => s.cols > 0 && s.cols !== cols0); // term has taken the new size
     const before = t.log.length;
     await t.type('term --demo size\n');
     await waitFor(t, () => t.log.slice(before).includes('[demo-size]'), 5000);
     const mm = t.log.slice(before).match(/\[demo-size\] (\d+) rows, (\d+) cols/);
-    s = await waitPrompt(t);
+    s = await waitPrompt(t, 5000, (s) => has(s, /rows, .* cols/));
     check(`resize ${w}x${h}: pty size follows`, mm && +mm[1] === s.nrows && +mm[2] === s.cols, mm ? mm[0] : 'no report');
     console.log(`INFO ${w}x${h}: ${s.cols}x${s.nrows} cells`);
     check(`resize ${w}x${h}: bottom lines kept`, has(s, /rows, .* cols/), s.text);
@@ -108,7 +108,7 @@ export default async (t) => {
   }
 
   // exit closes the terminal: pid 1 exits and the run ends
-  const fails = summary('basic');
+  summary('basic');
   let exited = false;
   const orig = console.error;
   console.error = (...a) => { if (String(a[0]).includes('every process has exited')) exited = true; orig(...a); };
@@ -116,6 +116,5 @@ export default async (t) => {
   await waitFor(t, () => exited, 3000);
   check('exit in the shell ends term (pid 1)', exited);
   console.error = orig;
-  summary('basic (with exit)');
-  process.exitCode = fails ? 1 : 0;
+  process.exitCode = summary('basic (with exit)') ? 1 : 0; // counts the exit check too
 };

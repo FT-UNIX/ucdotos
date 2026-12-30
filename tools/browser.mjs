@@ -13,8 +13,15 @@
 //   t.sleep(ms)  t.shot(name)  t.key(code, down)  t.tap(code, {shift,ctrl,alt,meta})  t.type('text\n')
 //   t.move(x, y)  t.click(x, y, button=0)  t.wheel(dy)  t.resize(w, h)
 //   t.eval('js expression')      evaluate in the page, returns the value
+//   await t.pixel(x, y)          -> [r, g, b, a] of the page at x, y, from a fresh screenshot
+//   t.until(pred, ms=10000, step=50)  poll pred() (may be async; an exception counts as false)
+//                                until it is true or ms pass; returns its last value
+// A script that sets process.exitCode (for example when a check failed) makes this runner exit
+// with that status. The page keeps F12 for the browser, so the terminal's Ctrl+Alt+Shift+F12
+// text dump that tools/shot.mjs scripts use cannot be triggered here.
 //   t.log                        everything the page printed to its console so far
 import fs from 'node:fs';
+import zlib from 'node:zlib';
 import os from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
@@ -84,6 +91,32 @@ await send('Emulation.setDeviceMetricsOverride', { width: W, height: H, deviceSc
 await send('Page.navigate', { url });
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+// Decode an 8-bit, non-interlaced RGB or RGBA PNG (what Page.captureScreenshot returns).
+function decodePng(buf) {
+  let p = 8, w = 0, h = 0, ct = 0;
+  const idat = [];
+  while (p < buf.length) {
+    const len = buf.readUInt32BE(p), type = buf.toString('latin1', p + 4, p + 8), d = buf.subarray(p + 8, p + 8 + len);
+    if (type === 'IHDR') { w = d.readUInt32BE(0); h = d.readUInt32BE(4); ct = d[9]; if (d[8] !== 8 || d[12]) throw new Error('unsupported PNG'); }
+    else if (type === 'IDAT') idat.push(d);
+    p += 12 + len;
+  }
+  const bpp = ct === 6 ? 4 : ct === 2 ? 3 : 0;
+  if (!bpp) throw new Error('unsupported PNG colour type ' + ct);
+  const raw = zlib.inflateSync(Buffer.concat(idat)), stride = w * bpp, out = Buffer.alloc(w * h * 4);
+  let prev = Buffer.alloc(stride);
+  for (let y = 0; y < h; y++) {
+    const f = raw[y * (stride + 1)], line = Buffer.from(raw.subarray(y * (stride + 1) + 1, (y + 1) * (stride + 1)));
+    for (let i = 0; i < stride; i++) {
+      const a = i >= bpp ? line[i - bpp] : 0, b = prev[i], c = i >= bpp ? prev[i - bpp] : 0;
+      const pa = Math.abs(b - c), pb = Math.abs(a - c), pc = Math.abs(a + b - 2 * c);
+      line[i] = (line[i] + [0, a, b, (a + b) >> 1, pa <= pb && pa <= pc ? a : pb <= pc ? b : c][f]) & 255;
+    }
+    for (let x = 0; x < w; x++) for (let k = 0; k < 4; k++) out[(y * w + x) * 4 + k] = k < bpp ? line[x * bpp + k] : 255;
+    prev = line;
+  }
+  return { w, h, px: out };
+}
 const modBits = (m = {}) => (m.alt ? 1 : 0) | (m.ctrl ? 2 : 0) | (m.meta ? 4 : 0) | (m.shift ? 8 : 0);
 const named = { Enter: '\r', Tab: '\t', Space: ' ' };
 let mouseX = 0, mouseY = 0;
@@ -94,6 +127,21 @@ const t = {
     const r = await send('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true });
     if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description || r.exceptionDetails.text);
     return r.result.value;
+  },
+  async pixel(x, y) {
+    const { data } = await send('Page.captureScreenshot', { format: 'png' });
+    const img = decodePng(Buffer.from(data, 'base64'));
+    const i = (y * img.w + x) * 4;
+    return [img.px[i], img.px[i + 1], img.px[i + 2], img.px[i + 3]];
+  },
+  async until(pred, ms = 10000, step = 50) {
+    const end = Date.now() + ms;
+    for (;;) {
+      let v = false;
+      try { v = await pred(); } catch (e) { if (Date.now() >= end) throw e; } // the page may still be loading
+      if (v || Date.now() >= end) return v;
+      await sleep(step);
+    }
   },
   async shot(name = 'browser') {
     const { data } = await send('Page.captureScreenshot', { format: 'png' });
@@ -147,4 +195,4 @@ try {
 if (args.includes('--log')) process.stdout.write(logText);
 chrome.kill();
 server.close();
-process.exit(code);
+process.exit(code || process.exitCode || 0); // a script sets process.exitCode when a check failed

@@ -7,11 +7,12 @@ several people or agents are in it at once.
 
 | Tool | Used for | Version known to work |
 |---|---|---|
-| clang, wasm-ld, llvm-ar, llvm-objdump | everything | LLVM 23.1 |
+| clang, wasm-ld, llvm-ar, llvm-objdump | everything | LLVM 23.1; 20 also builds. 18 and 19 do not: their default wasm32 CPU lacks bulk memory, so `lib/mem.s` does not assemble |
 | make, tar | the build | GNU |
-| Node.js | the test runners | 26 (needs JSPI: 24+) |
+| Node.js | the test runners | 26 (needs JSPI: 24+; 22 has no `WebAssembly.Suspending`) |
 | Chromium | `tools/browser.mjs` only | 158 |
-| host `cc`, Python 3 with PIL | native unit tests of some components | |
+| host `cc`, Python 3 | native test suites (`make test-all`) | GCC 16, Python 3.14 |
+| optional: vim, FreeType headers, Python's PIL, pyte | parts of the native suites, see section 4 | Vim 9.2 |
 
 No Emscripten, no wasi-sdk, no npm packages.
 
@@ -74,13 +75,16 @@ node tools/shot.mjs --build=B --script=tools/tests/desktop.mjs [--size=1280x720]
 ```
 
 A script's default export is `async (t) => {}` with `t.sleep t.shot t.key t.tap t.type
-t.move t.click t.wheel t.resize t.pixel t.log t.sys` (documented at the top of the file).
+t.move t.click t.wheel t.resize t.pixel t.until t.log t.sys` (documented at the top of the
+file). The runner exits with the status the script puts in `process.exitCode`.
 `t.log` is everything printed to the console; the terminal's Ctrl+Alt+Shift+F12 hook
 prints its visible text there, which is how scripts assert on what a terminal shows.
 
 **`browser.mjs`: real Chromium.** Serves `B/dist` itself, launches headless Chromium and
 drives it through the DevTools protocol with real key and mouse events. Same script API
-plus `t.eval('js')`. Run `make B=... dist` first.
+plus `t.eval('js')`; `t.pixel` is async here (it takes a screenshot). The page keeps F12 for
+the browser, so the terminal's text dump cannot be triggered from this runner. Run
+`make B=... dist` first.
 
 ```sh
 node tools/browser.mjs --build=B --script=tools/tests/browser-desktop.mjs
@@ -95,32 +99,87 @@ parameters: `?scale=1` (one framebuffer pixel per CSS pixel), `?cmdline=init=/bi
 
 ## 4. Tests
 
-Run the system suites before you say something works: `make B=build-NAME test` runs the
-first three and fails if any check fails. Counts as of 2026-11-26.
+Two levels, both fail (non-zero exit) if any check fails:
 
-| Suite | Command | Passes at |
+```sh
+make B=build-NAME test       # kernel, C library, shell and tools: seconds. Run it before you say something works.
+make B=build-NAME test-all   # every suite in the repository: about 8 minutes. Run it before a pull request.
+```
+
+`test-all` (`tools/test-all.sh`) prints one line per suite: `ok` with its count, `FAIL` with
+the log to read, or `SKIPPED` with the reason. Each suite's full output is in
+`B/test-logs/NAME.log`, screenshots in `B/shots/`, native scratch files in `B/native/`.
+`ONLY="vi htop" sh tools/test-all.sh B` runs some of them. Counts as of 2026-11-26:
+
+| Suite (`test-all` name) | Run it alone (from the repository root) | Passes at |
 |---|---|---|
-| kernel | `node tools/run.mjs --build=B --init=/bin/ktest` | `ktest: 66 checks, 0 failed` |
-| C library | `node tools/run.mjs --build=B --init=/bin/libctest` | `libctest: 290 checks, 0 failed` (284 if `/bin/sh` is not in the image) |
-| shell and tools | `node tools/run.mjs --build=B --init=/bin/sh --input='sh /usr/share/tests/sh-tests.sh\nexit\n'` | `sh-tests: 238 checks, 238 passed, 0 failed` |
-| desktop | `node tools/shot.mjs --build=B --script=tools/tests/desktop.mjs` | six screenshots; look at them |
-| browser | `node tools/browser.mjs --build=B --script=tools/tests/browser-desktop.mjs` | four screenshots; look at them |
+| kernel (`kernel`) | `node tools/run.mjs --build=B --init=/bin/ktest` | `ktest: 66 checks, 0 failed` |
+| C library (`libc`) | `node tools/run.mjs --build=B --init=/bin/libctest` | `libctest: 290 checks, 0 failed` (284 if `/bin/sh` is not in the image) |
+| shell and tools (`shell`) | `node tools/run.mjs --build=B --init=/bin/sh --input='sh /usr/share/tests/sh-tests.sh\nexit\n'` | `sh-tests: 238 checks, 238 passed, 0 failed` |
+| shell line editor (`lineedit`) | `cc -Wall -o /tmp/le_test bin/sh/test/le_test.c bin/sh/lineedit.c && /tmp/le_test` | `le_test: 42 checks, 0 failed` |
+| terminal, native (`term-native`) | `sh bin/term/tests/run_tests.sh` | `test_vt: 315 checks, 0 failed`, 8 MB parser fuzz and renderer fuzz without faults |
+| font rasterizer (`ttftest`) | `sh tools/ttftest.sh B` | `ttftest: 17 checks, 17 passed, 0 failed` (13 without FreeType) |
+| vi (`vi`) | `python3 bin/vi/tests/test_vi.py --build=B` | `vi: 136 checks, 136 passed, 0 failed` |
+| htop (`htop`) | `python3 bin/htop/tests/test_htop.py --build=B` | `htop: 101 checks, 101 passed, 0 failed` |
+| fetch (`fetch`) | `python3 bin/fetch/tests/test_fetch.py --build=B` | `fetch: 111 checks, 111 passed, 0 failed` |
+| sysbench (`sysbench`) | `python3 bin/fetch/tests/test_sysbench.py --build=B` | `sysbench: 16 checks, 16 passed, 0 failed` |
+| desktop (`desktop`) | `node tools/shot.mjs --build=B --quiet --script=tools/tests/desktop.mjs` | `desktop: 16 checks, 16 passed, 0 failed`, six screenshots |
+| interactive shell (`sh-interactive`) | `node tools/shot.mjs --build=B --quiet --script=bin/sh/test/interactive.mjs` | `interactive: 33 checks, 33 passed, 0 failed` |
+| Ctrl-C in the first terminal (`sh-welcome`) | `node tools/shot.mjs --build=B --quiet --script=bin/sh/test/welcome.mjs` | `welcome: 2 checks, 2 passed, 0 failed` |
+| terminal in the OS (`term-basic`, `term-apps`, `term-theme`) | `node tools/shot.mjs --build=B --init=/bin/term --size=1280x720 --script=bin/term/tests/os/NAME.mjs` | 23, 38 and 3 passed, 0 failed |
+| terminal in a window (`term-window`) | `node tools/shot.mjs --build=B --init=/bin/wm --size=1280x720 --script=bin/term/tests/os/window.mjs` | `window: 4 passed, 0 failed` |
+| real browser (`browser`) | `node tools/browser.mjs --build=B --script=tools/tests/browser-desktop.mjs` | `browser-desktop: 5 checks, 5 passed, 0 failed`, four screenshots |
+| window manager (`wm`, skipped) | `sh bin/wm/tests/run.sh B` | 84 checks once pull request 2 lands; on main it fails because of the welcome terminal |
+| Doom (`doom-play`, `doom-timedemo`) | `bin/doom/tests/mkimage.sh WAD ARGS`, then `shot.mjs` (see the script headers) | runs only if a WAD is in `bin/doom/wads/` (not in git) |
 
-Component suites:
+What the optional parts need, and what happens without them:
 
-| Component | Where | How | Last reported |
-|---|---|---|---|
-| terminal parser | `bin/term/tests/test_vt.c`, `fuzz_vt.c` | native, `bin/term/tests/run_tests.sh` | 315 checks; 30 MB fuzz clean |
-| terminal vs reference | `bin/term/tests/conformance.py` | native, needs `pyte` in a venv | 0 cell differences |
-| terminal in the OS | `bin/term/tests/os/*.mjs` | `shot.mjs` | 68 checks |
-| window manager | `bin/wm/tests/*.mjs` | `sh bin/wm/tests/run.sh build-NAME` | 84 checks |
-| shell line editor | `bin/sh/test/le_test.c` | native: `cc bin/sh/test/le_test.c bin/sh/lineedit.c` | 42 checks |
-| interactive shell in the desktop | `bin/sh/test/interactive.mjs`, `welcome.mjs` | `shot.mjs` | 33 + 2 checks |
-| font rasterizer | `tools/ttftest.c` (+ `ttftest_ft.c` against FreeType) | native; build line in its header | all fonts, 6,000 mutated fonts clean |
-| Doom | `bin/doom/tests/*.mjs`, `mkimage.sh` | `shot.mjs`; needs a WAD (not in git) | play, demo, window tests pass |
-| vi, htop, fetch | native builds driven through a pty from Python | scripts were kept in a scratch directory and are NOT in the repo | vi 129, htop 72, fetch 64 |
+| Needs | For | Without it |
+|---|---|---|
+| host `cc` | every native suite | that suite is SKIPPED |
+| Python 3 | vi, htop, fetch, sysbench, the FreeType comparison | SKIPPED |
+| `vim` | the 92 vi scenarios whose expected result is what Vim saves | those scenarios are skipped, the suite says how many |
+| FreeType headers (`pkg-config freetype2`) | 4 rasterizer checks against FreeType | skipped with a message |
+| Python's PIL | PNG pictures (native suites, terminal scenes and render benchmark) | no pictures; checks unchanged |
+| `pyte` (`pip install pyte`), plus `vim`, `top`, `man`, `less` | terminal conformance against a reference emulator (`bin/term/tests/conformance.py`) | skipped with a message |
+| Chromium | `browser` | SKIPPED; set `CHROMIUM=/path` if it is not on PATH |
+| a Doom WAD | `doom-*` | SKIPPED |
 
-Gap to know about: the vi/htop/fetch test scripts are not in the repository.
+The native suites build the program with the host `cc` (everything OS-specific in vi, htop,
+fetch and sysbench is behind `#ifdef __wasm__`), run it in a real pseudo-terminal with scripted
+keys, and check the saved file and the screen through a small terminal interpreter
+(`tools/vt.py`). They give the program a private `$HOME` under `B/native/`, so your own
+`~/.config/ucos/theme` does not change the results. The native htop reads `/proc`, so it shows
+the host's processes. The vi scenarios run the same keys in `vim -u NONE` and compare the bytes
+each one saves.
+
+Screenshot scripts with no checks, for a human to look at: `bin/vi/shots.mjs`,
+`bin/htop/shots.mjs`, `bin/fetch/shots.mjs`, `bin/fetch/sysbench-shots.mjs`, `bin/term/tests/os/smoke.mjs`.
+
+### Writing a test that does not depend on timing
+
+The machine running the tests may be loaded (other builds, a CI runner). A fixed sleep followed
+by one check passes on a quiet machine and fails on a busy one. Instead, poll for the state you
+expect up to a generous deadline:
+
+- in `shot.mjs` scripts: `await t.until(() => condition, ms)`, or `waitScreen(t, (s) => ...)`
+  from `tools/tests/lib.mjs` to wait for text in the focused terminal;
+- in the native Python suites: `p.until(lambda p: ..., timeout)`, `p.ready()` (the program has
+  entered the alternate screen) and `p.settle()` (output has stopped) from `tools/vt.py`.
+
+A script tells `shot.mjs` and `browser.mjs` that it failed by setting `process.exitCode = 1`
+(`summary()` in `tools/tests/lib.mjs` does it).
+
+Known timing limits (measured 2026-11-26):
+
+- The kernel check "a spinning process is preempted (parent sleeps 40 ms, wakes on time)"
+  allows at most 150 ms. On a loaded machine it measured 151 to 234 ms and failed (2 of 3 loaded
+  runs here, 3 of 3 `test-all` runs in a 4-CPU Ubuntu container). Whether to loosen the bound is
+  open; see the report that came with these suites.
+- Under Node (`shot.mjs`), while a process in the OS spins without blocking, the runner's own
+  timers are starved: one terminal text dump took about 16 s. Scripts therefore use fixed waits
+  while a busy loop runs. In Chromium a window opened 166 ms after Alt+Enter in the same
+  situation, so this is a limit of the Node runner, not something a user sees.
 
 ### Writing a kernel test
 

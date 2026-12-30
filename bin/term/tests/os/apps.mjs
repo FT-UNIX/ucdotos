@@ -2,14 +2,15 @@
 // In-OS test with real programs: key encodings (term --demo keys), vi, htop,
 // fetch --animate and the truecolor animation demo, with frame timings.
 //   node tools/shot.mjs --build=build-term --init=/bin/term --size=1280x720 --script=bin/term/tests/os/apps.mjs
-import { check, summary, screen, waitFor, waitPrompt } from './lib.mjs';
+import { check, summary, screen, waitFor, waitPrompt, waitScreen } from './lib.mjs';
+const demoReady = (s) => (s.rows.filter((r) => r.trim()).pop() || '').startsWith('press keys, q quits');
 
 export default async (t) => {
   await waitPrompt(t, 8000);
 
   // key encodings, as the application receives them in raw mode
   await t.type('term --demo keys\n');
-  await t.sleep(500);
+  await waitScreen(t, demoReady); // raw mode is on: keys go to the demo, not the shell
   const cases = [
     ['ArrowUp', {}, '\\x1b[A'], ['ArrowLeft', { ctrl: true }, '\\x1b[1;5D'], ['ArrowRight', { shift: true }, '\\x1b[1;2C'],
     ['Home', {}, '\\x1b[H'], ['End', {}, '\\x1b[F'], ['Insert', {}, '\\x1b[2~'], ['Delete', {}, '\\x1b[3~'],
@@ -40,7 +41,7 @@ export default async (t) => {
 
   // DECCKM: after ESC[?1h the arrows send ESC O A
   await t.type('printf "\\033[?1h"; term --demo keys\n');
-  await t.sleep(500);
+  await waitScreen(t, demoReady);
   before = t.log.length;
   await t.tap('ArrowUp');
   await waitFor(t, () => t.log.slice(before).includes('[demo-keys]'), 1500);
@@ -54,8 +55,7 @@ export default async (t) => {
   await t.type('echo before-vi\n');
   await waitPrompt(t);
   await t.type('vi /etc/motd\n');
-  await t.sleep(1500);
-  let s = await screen(t);
+  let s = await waitScreen(t, (s) => s.alt === 1 && /WebAssembly/.test(s.text));
   check('vi uses the alternate screen', s.alt === 1, `alt ${s.alt}`);
   check('vi shows the file', /WebAssembly/.test(s.text), s.text.slice(0, 300));
   t.shot('apps_vi');
@@ -69,8 +69,7 @@ export default async (t) => {
 
   // htop for a few refreshes
   await t.type('htop\n');
-  await t.sleep(2500);
-  s = await screen(t);
+  s = await waitScreen(t, (s) => s.alt === 1 && /term/.test(s.text) && /Command/.test(s.text));
   check('htop draws', s.alt === 1 && /term/.test(s.text), s.text.slice(0, 400));
   t.shot('apps_htop');
   await t.type('q');

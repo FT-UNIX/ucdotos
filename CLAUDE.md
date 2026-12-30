@@ -70,31 +70,38 @@ Full detail: `docs/ARCHITECTURE.md`.
 
 ## Build, run, test
 
-Needs clang + wasm-ld + llvm-ar (LLVM with the wasm32 target), make, tar, Node 24+.
-Chromium is needed only for `tools/browser.mjs`.
+Needs clang + wasm-ld + llvm-ar (LLVM 20 or newer, with the wasm32 target), make, tar, Node 24+.
+The native test suites also need a host `cc` and Python 3; Chromium is needed only for
+`tools/browser.mjs`. Optional extras (vim, FreeType headers, PIL, pyte) are in `docs/DEVELOPMENT.md`.
 
 ```sh
 make B=build-NAME                 # kernel, libc, every program, initrd. ALWAYS pass your own B=
 make B=build-NAME PROGS="sh ls"   # only these programs go in the image (others may be mid-edit)
 make B=build-NAME dist            # build-NAME/dist: static folder for any web server
-make B=build-NAME test            # kernel, C library and shell suites; fails if any check fails
+make B=build-NAME test            # kernel, C library and shell suites (seconds); fails if any check fails
+make B=build-NAME test-all        # every suite (about 8 minutes): one line each, ok / FAIL / SKIPPED
 
 node tools/run.mjs  --build=build-NAME --init=/bin/ktest            # console only, for tests
-node tools/shot.mjs --build=build-NAME --script=tools/tests/desktop.mjs   # headless, PNG screenshots
+node tools/shot.mjs --build=build-NAME --script=tools/tests/desktop.mjs   # headless, checks + PNG screenshots
 node tools/browser.mjs --build=build-NAME --script=tools/tests/browser-desktop.mjs  # real Chromium
 ```
 
-The four suites that must stay green (counts as of 2026-11-26):
+The suites that must stay green (counts as of 2026-11-26):
 
 | Suite | Command (add `--build=...`) | Result |
 |---|---|---|
 | Kernel | `node tools/run.mjs --init=/bin/ktest` | 66 checks, 0 failed |
 | C library | `node tools/run.mjs --init=/bin/libctest` | 290 checks, 0 failed |
 | Shell and tools | `node tools/run.mjs --init=/bin/sh --input='sh /usr/share/tests/sh-tests.sh\nexit\n'` | 238 passed |
-| Desktop | `node tools/shot.mjs --script=tools/tests/desktop.mjs` | look at the 6 screenshots |
+| Desktop | `node tools/shot.mjs --script=tools/tests/desktop.mjs` | 16 checks, 0 failed (and 6 screenshots) |
+| Everything else | `make B=build-NAME test-all` | 17 suites ok; wm and Doom skipped (see below) |
 
-Component suites (terminal, window manager, editor, htop, fetch, Doom) are listed in
-`docs/DEVELOPMENT.md`.
+`test-all` covers the terminal (native and in the OS), the line editor, the font rasterizer,
+vi, htop, fetch and sysbench (native, driven through a pty from Python), the interactive shell
+in the desktop, and the real browser if Chromium is installed. The window manager suite is
+skipped until pull request 2 lands; Doom's need a WAD, which is not in git. Every suite, its
+own command and its count: `docs/DEVELOPMENT.md` section 4. Write tests that poll for the
+state they expect instead of sleeping a fixed time (same section).
 
 ## Where things are
 
@@ -109,7 +116,7 @@ Component suites (terminal, window manager, editor, htop, fetch, Doom) are liste
 | `libui/` | `ui.c` window protocol client, `theme.c`, `uiproto.h` wire format | 600 |
 | `bin/` | programs: single files `bin/NAME.c` or directories `bin/NAME/` | 16,700 + Doom |
 | `rootfs/` | files copied into the image: dotfiles, themes, fonts, man pages, club pages | |
-| `tools/` | `run.mjs`, `shot.mjs`, `browser.mjs`, `tests/`, `ttftest.c` | 960 |
+| `tools/` | runners `run.mjs`, `shot.mjs`, `browser.mjs`; `test.sh`, `test-all.sh`; `tests/`, `vt.py`, `ttftest.c` | 1,850 |
 | `docs/` | the detailed context files listed below | |
 
 ## Traps that have already cost time (details in `docs/DEVELOPMENT.md`)

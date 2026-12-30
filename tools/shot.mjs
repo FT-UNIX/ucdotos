@@ -19,6 +19,10 @@
 //   t.pixel(x, y)               -> [r, g, b, a] from the framebuffer
 //   t.log                       everything the console printed so far (string)
 //   t.sys                       the booted system (see boot/host.mjs)
+//   t.until(pred, ms=10000, step=50)  poll pred() (may be async) until it is true or ms pass; returns its last value
+//
+// A script that sets process.exitCode (for example to 1 when a check failed) makes this
+// runner exit with that status. A script that throws makes it exit with status 1.
 import fs from 'node:fs';
 import zlib from 'node:zlib';
 import { boot, checkSupport } from '../boot/host.mjs';
@@ -116,6 +120,14 @@ const t = {
   },
   wheel(dy) { sys.input(K.EV_REL, K.REL_WHEEL, dy); syn(); },
   resize(w, h) { sys.resize(w, h); },
+  async until(pred, ms = 10000, step = 50) {
+    const end = Date.now() + ms;
+    for (;;) {
+      const v = await pred();
+      if (v || Date.now() >= end) return v;
+      await sleep(step);
+    }
+  },
 };
 
 const script = opt('script', null);
@@ -126,4 +138,4 @@ if (script) {
   await sleep(Number(opt('wait', 1500)));
   t.shot('screen');
 }
-process.exit(0);
+process.exit(process.exitCode ?? 0);

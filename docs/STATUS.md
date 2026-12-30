@@ -1,6 +1,6 @@
 # Status
 
-Last updated: 2026-11-26, about 02:00 (Lisbon time). This file goes stale fastest:
+Last updated: 2026-11-26, about 05:00 (Lisbon time). This file goes stale fastest:
 update it whenever you finish, break or start something.
 
 ## 1. What works today
@@ -10,14 +10,15 @@ in Chromium to a tiling desktop.
 
 | Area | State | Evidence |
 |---|---|---|
+| Tests | `make test` (3 system suites) and `make test-all` (every suite, one line each); a GitHub Actions workflow is proposed in `.github/workflows/test.yml`, not adopted | 17 suites ok, 2 skipped (wm, Doom) on 2026-11-26 |
 | Kernel | processes, files, pipes, poll, ptys with line discipline and Ctrl-C, unix sockets, framebuffer, input, time slicing, CPU accounting | `ktest`: 66 of 66 |
-| Host and page | boots in Chromium 158 and under Node 26; real keyboard and mouse verified through the DevTools protocol | `tools/tests/browser-desktop.mjs` |
+| Host and page | boots in Chromium 158 and under Node 26; real keyboard and mouse verified through the DevTools protocol | `tools/tests/browser-desktop.mjs`: 5 of 5 (pixels and console log; the page keeps F12, so no terminal text there) |
 | C library | stdio, scanf, math, time, termios, getopt and the rest | `libctest`: 290 of 290 |
 | Shell and 30 tools, `bc` | pipelines, redirections, control flow, functions, substitution, globbing; line editor, history, Tab completion, Ctrl-C (also stops shell loops) and Ctrl-D verified in the desktop | `sh-tests`: 238 of 238; `bin/sh/test/interactive.mjs`: 33 of 33 |
-| Font rasterizer, drawing | bitmaps match FreeType's size and position; fuzzed | `tools/ttftest.c` |
-| Window manager, bar, launcher | tiling, workspaces, fullscreen, floating, themes, bad clients survive | 84 of 84 |
-| Terminal emulator | xterm-compatible; matches a reference emulator cell for cell on real program output | 315 + 68 checks |
-| vi, htop, fetch, sysbench | work in the desktop at one, two and three tiled windows, in both themes, and follow a theme switch live; sysbench and fetch adapt to coarse browser clocks | 360 native checks (those scripts are not in the repo); desktop scripts `bin/htop/shots.mjs`, `bin/vi/shots.mjs`, `bin/fetch/shots.mjs`, `bin/fetch/sysbench-shots.mjs` |
+| Font rasterizer, drawing | glyph advances and ink boxes match FreeType's (unhinted) within 1 px, most exactly; fuzzed | `sh tools/ttftest.sh`: 17 of 17 |
+| Window manager, bar, launcher | tiling, workspaces, fullscreen, floating, themes, bad clients survive | 84 of 84 before the welcome terminal; its suite fails on main until pull request 2 (see section 2) |
+| Terminal emulator | xterm-compatible; matches a reference emulator cell for cell on real program output | 315 native checks + 68 in the OS (`test-all`) |
+| vi, htop, fetch, sysbench | work in the desktop at one, two and three tiled windows, in both themes, and follow a theme switch live; sysbench and fetch adapt to coarse browser clocks | native suites in `bin/*/tests/`: vi 136, htop 101, fetch 111, sysbench 16 (`test-all`); screenshot scripts `bin/htop/shots.mjs`, `bin/vi/shots.mjs`, `bin/fetch/shots.mjs`, `bin/fetch/sysbench-shots.mjs` |
 | Doom | runs full-screen and in a window, 35 fps, saves and loads | needs a WAD: none is in the image |
 | Club content | the intro deck as files in `~/unix_club`, `man unix-club`, commented dotfiles | |
 | Licence | GPL-2.0-or-later: `LICENSE`, `README.md`, SPDX tags | |
@@ -46,7 +47,8 @@ Committed: one commit on `main` (the first), pushed by an owner. Everything afte
 | Shell, without fork | `&` on a builtin runs in the foreground; a builtin at the end of a pipeline runs in the shell; functions defined inside `$(...)` stay defined |
 | Safari is untested | JSPI support there rests on other projects' reports. |
 | Firefox is untested | Only Chromium and Node were run. |
-| Test scripts for vi, htop, fetch are not in the repo | They were written in a scratch directory. |
+| One kernel check is timing-dependent | `ktest` "a spinning process is preempted" requires the parent to wake within 150 ms of a 40 ms sleep; on a loaded machine it took 151 to 234 ms and failed. `make test` and `make test-all` can fail on a busy machine or CI runner because of it. Waits for an owner decision (see DEVELOPMENT.md section 4). |
+| Window manager suite fails on main | The default config opens a welcome terminal at boot; `bin/wm/tests/lib.mjs` expects an empty desktop. Pull request 2 fixes the test library. `make test-all` skips the suite until then (`UCOS_TEST_WM=1` runs it). |
 | Stray build directories | `build-*` directories in the working tree are git-ignored and can be deleted by an owner. |
 
 ## 3. Not built

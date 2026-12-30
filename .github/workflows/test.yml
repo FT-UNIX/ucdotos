@@ -1,0 +1,75 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# PROPOSAL, not adopted: whether UC.OS uses continuous integration, and whether this check is
+# required before merging, is the owners' decision. See the pull request that adds this file.
+#
+# Builds the image and runs the test suites on every pull request and every push to main.
+# The same commands work on a laptop: make B=build-NAME test, then make B=build-NAME test-all.
+name: test
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency: # a new push to the same pull request cancels the run that is still going
+  group: test-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      # Node 24 is the first release whose V8 has WebAssembly JSPI (WebAssembly.Suspending)
+      # without a flag; Node 22 does not. The kernel's host needs it.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      # clang 18 (Ubuntu 24.04's default) and clang 19 stop at lib/mem.s with "instruction
+      # requires: bulk-memory": their default wasm32 CPU does not enable bulk memory. Ubuntu's
+      # clang-20 builds the whole image. llvm-20 gives llvm-ar, lld-20 gives wasm-ld.
+      # gcc is the host cc for the native suites (the runner image has it; listed to be explicit).
+      # python3-pil, vim and libfreetype-dev are optional parts of the suites (pictures, the
+      # comparison of vi with Vim, the comparison of the rasterizer with FreeType).
+      - name: Install the toolchain and the test tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang-20 lld-20 llvm-20 make gcc python3 python3-pil vim libfreetype-dev pkg-config
+          echo /usr/lib/llvm-20/bin >> "$GITHUB_PATH"
+
+      - name: Versions
+        run: |
+          clang --version | head -1
+          wasm-ld --version
+          node --version
+          python3 --version
+
+      - name: Build
+        run: make B=build-ci -j"$(nproc)" dist
+
+      - name: Kernel, C library and shell suites
+        run: make B=build-ci test
+
+      # Every other suite. Doom is skipped (no game data in git). The real-browser suite runs
+      # if the runner image has a Chromium or Chrome on PATH.
+      - name: Every suite
+        run: make B=build-ci test-all
+
+      - name: Upload screenshots and logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: screenshots-and-logs
+          path: |
+            build-ci/shots/
+            build-ci/test-logs/
+            build-ci/native/*/*.png
+            build-ci/term-native/shots/
+          if-no-files-found: ignore
+          retention-days: 14

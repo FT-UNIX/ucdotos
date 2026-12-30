@@ -32,16 +32,23 @@ export async function waitFor(t, pred, ms = 5000) {
   while (Date.now() - t0 < ms) { if (pred()) return true; await t.sleep(25); }
   return false;
 }
-// the prompt of /bin/sh or the demo shell is on the last non-empty row
-export async function waitPrompt(t, ms = 5000) {
+// the prompt of /bin/sh or the demo shell is on the last non-empty row, and pred(screen) holds
+// (pred defaults to true; pass one to wait for a command's output, not just any prompt)
+export async function waitPrompt(t, ms = 5000, pred = () => true) {
   let s;
-  const ok = await waitFor(t, () => true, 1);
   const t0 = Date.now();
   while (Date.now() - t0 < ms) {
     s = await screen(t);
     const last = s.rows.filter((r) => r.trim()).pop() || '';
-    if (/\$$/.test(last.trim())) return s;
+    if (/\$$/.test(last.trim()) && pred(s)) return s;
     await t.sleep(100);
   }
+  return s;
+}
+// ask for the screen until pred(screen) holds or ms pass; returns the last screen
+export async function waitScreen(t, pred, ms = 10000) {
+  const t0 = Date.now();
+  let s = await screen(t);
+  while (!pred(s) && Date.now() - t0 < ms) { await t.sleep(100); s = await screen(t); }
   return s;
 }

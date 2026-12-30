@@ -39,6 +39,7 @@ export default async (t) => {
   t.shot(prefix + 'saved');
   const ok = /selftest: save slot 0: .*doomsav0\.dsg, \d+ bytes/.test(t.log);
   console.error('[test] save file ' + (ok ? 'FOUND' : 'MISSING'));
+  if (!ok) process.exitCode = 1; // tools/shot.mjs exits with this status
   // cheat (typed characters reach the cheat code even for W/A/S/D keys)
   await t.type('iddqd'); await t.sleep(400);
   t.shot(prefix + 'cheat');
@@ -52,4 +53,5 @@ export default async (t) => {
   await t.tap('Escape'); await t.sleep(5500);
   t.shot(prefix + 'menu-idle');
   await t.tap('Escape'); await t.sleep(200);
+  console.error(`[test] doom play: 1 checks, ${ok ? 1 : 0} passed, ${ok ? 0 : 1} failed`);
 };
