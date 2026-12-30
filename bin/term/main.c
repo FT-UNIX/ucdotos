@@ -82,14 +82,17 @@ static int font_px(void) {
   int px = base_px() + T.zoom * ZOOM_STEP;
   return px < ZOOM_MIN_PX ? ZOOM_MIN_PX : px > ZOOM_MAX_PX ? ZOOM_MAX_PX : px;
 }
+static const ttf_font *load_fallback(void) { return load_font(2, FALLBACK_FONT) == 0 ? &T.font[2] : NULL; }
 
 static void setup_fonts(void) {
   if (load_font(0, T.th.font) && load_font(0, "/usr/share/fonts/FiraCode-Regular.ttf")) die("cannot load a font");
   int bold = load_font(1, T.th.font_bold) == 0;
-  /* a Nerd Font supplies powerline and icon glyphs that Fira Code lacks */
-  int fb = !strstr(T.fpath[0], "Nerd") && load_font(2, FALLBACK_FONT) == 0;
+  /* A Nerd Font supplies powerline and icon glyphs that Fira Code lacks. It is 2.5 MB, so it
+   * is read only when the first such glyph shows up (see load_fallback). */
+  int want_fb = !strstr(T.fpath[0], "Nerd"), fb = want_fb && T.fdata[2];
   int px = font_px();
   if (render_init(&T.r, &T.font[0], bold ? &T.font[1] : NULL, fb ? &T.font[2] : NULL, (float)px)) die("out of memory");
+  if (want_fb && !fb) T.r.load_fallback = load_fallback;
   render_colors(&T.r, T.th.fg, T.th.bg, T.th.accent, T.th.color);
   T.pad = 8; /* padding around the grid */
 }
@@ -534,17 +537,18 @@ static void stats_tick(double now) {
 }
 
 static void usage(void) {
-  fprintf(stderr, "usage: term [--fb] [-T title] [--font-size N] [--hold] [--stats] [-e command args...]\n");
+  fprintf(stderr, "usage: term [--fb] [--fullscreen] [-T title] [--font-size N] [--hold] [--stats] [-e command args...]\n");
   exit(2);
 }
 
 int main(int argc, char **argv) {
   if (argc > 1 && !strcmp(argv[1], "--demo")) return demo_main(argc - 1, argv + 1);
-  int fb = 0, pid1 = getpid() == 1;
+  int fb = 0, full = 0, pid1 = getpid() == 1;
   const char *title = "term";
   char **cmd = NULL;
   for (int i = 1; i < argc; i++) {
     if (!strcmp(argv[i], "--fb")) fb = 1;
+    else if (!strcmp(argv[i], "--fullscreen")) full = 1; /* ask the window manager for the whole screen */
     else if (!strcmp(argv[i], "--hold")) T.hold = 1;
     else if (!strcmp(argv[i], "--stats")) T.stats = 1;
     else if (!strcmp(argv[i], "-T") && i + 1 < argc) { title = argv[++i]; T.title_fixed = 1; }
@@ -559,7 +563,7 @@ int main(int argc, char **argv) {
   }
   ui_theme_load(&T.th, NULL);
   setup_fonts();
-  if (!fb) T.be = be_ui_open(title, 80 * T.r.cw + 2 * T.pad, 25 * T.r.ch + 2 * T.pad);
+  if (!fb) T.be = be_ui_open(title, 80 * T.r.cw + 2 * T.pad, 25 * T.r.ch + 2 * T.pad, full);
   if (!T.be) T.be = be_fb_open();
   if (!T.be) die("no window manager and no framebuffer");
   T.be->set_title(T.be, title);
