@@ -66,12 +66,16 @@ Notes that go with these:
 | Source files carry SPDX tags and **no copyright holder line**. | Whose name goes there is the owners' call. | Add a line to the headers and README. |
 | `.gitignore` excludes build output and `bin/doom/wads/`. | Game data licence is undecided. | Edit `.gitignore`. |
 | The club's source documents (guidelines, PDF, PowerPoint, `unix-club-logo/`) are **not in git**. | They contain phone numbers and e-mail addresses. | An owner can add redacted versions. |
+| Regular expressions and `fnmatch` live in the C library (`libc/src/regex.c`, `fnmatch.c`), not inside the tools. | They are POSIX C library functions other programs can use. | Move the files. |
 | OS identity strings: `uname` reports `UC.OS`, release `0.1.0`, machine `wasm32`, host name `42lisboa`, user `user`. | Needed something. | `kernel/kernel.h`, `kernel/syscall.c`, `bin/init.c`. |
 
 ## 3. Open: an owner needs to choose
 
 | Topic | Options | Blocks |
 |---|---|---|
+| **Core tools in the image** | 28 separate programs, 759 KB together: keep all in the default image (now); one multi-call program under many names once the kernel has links (saves about 12 KB per tool); leave rarely used tools out of the default image | Image size |
+| **`/etc/passwd` and `/etc/group`** | none (now: `whoami` fails, `id` prints numbers); add files naming uid 1000 `user`; make `whoami` fall back to `$USER`; wait for Debian's base-passwd from the package manager | |
+| **Where the core tools' test data lives** | in the image under `/usr/share/tests` (now, about 298 KB); in a separate test image | Image size |
 | **Compressed image** | `make dist` writes `initrd.tar.gz` and the page prefers it (built, in the tree): ship it as built; drop it and let the web server compress; plain tar only. It saves 4 MB of download (3.2 s at 10 Mbit/s) and costs 135 to 175 ms of unpacking (PERFORMANCE.md section 6) | Hosting |
 | **`-Oz` instead of `-O2`** | Kernel 21% and programs 26% smaller, image 2.6% smaller; speed the same within noise except `fib` (faster) and 16-byte `memset` (slower); not measured in Chromium (PERFORMANCE.md section 7) | |
 | **Time-slice check cost** | The check costs about 2.5 ns per `getppid` in Chromium, not explained: keep it (now); skip it for trivial calls (a program looping only on those would never yield); a clock in shared memory written by a Worker (needs cross-origin isolation headers) | |
