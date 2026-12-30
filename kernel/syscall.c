@@ -5,47 +5,11 @@ long proc_wait(int pid, u32 ustatus, int options);
 int reg_truncate(struct inode *i, u32 size);
 struct file *dev_open(struct inode *i, int flags);
 
-static struct inode *at_base(int dirfd, const char *path, long *err) {
-  if (dirfd == AT_FDCWD || path[0] == '/') return cur->cwd;
-  struct file *d = fd_get(dirfd);
-  if (!d || !d->ino) { *err = -EBADF; return NULL; }
-  return d->ino;
-}
-static long sys_openat(int dirfd, u32 upath, int flags, int mode) {
-  char path[PATH_MAX];
-  long err = str_from_user(path, upath, sizeof path);
-  if (err < 0) return err;
-  struct inode *base = at_base(dirfd, path, &err);
-  if (!base) return err;
-  struct inode *i = vfs_lookup(base, path);
-  if (!i) {
-    if (!(flags & O_CREAT)) return -ENOENT;
-    int e;
-    i = vfs_create(base, path, S_IFREG | (mode & 0777), &e);
-    if (!i) return e;
-  } else if ((flags & (O_CREAT | O_EXCL)) == (O_CREAT | O_EXCL)) return -EEXIST;
-  u32 type = i->mode & S_IFMT;
-  if ((flags & O_DIRECTORY) && type != S_IFDIR) return -ENOTDIR;
-  if (type == S_IFDIR && (flags & O_ACCMODE) != O_RDONLY) return -EISDIR;
-  struct file *f;
-  if (type == S_IFCHR) {
-    f = dev_open(i, flags);
-    if (!f) return -ENOENT;
-  } else if (type == S_IFDIR) f = file_new(&dir_fops, i, flags, NULL);
-  else if (type == S_IFREG) {
-    if ((flags & O_TRUNC) && (flags & O_ACCMODE) != O_RDONLY) reg_truncate(i, 0);
-    f = file_new(&reg_fops, i, flags, NULL);
-  } else return -EACCES;
-  if (!f) return -ENOMEM;
-  int fd = fd_alloc(cur, f, 0);
-  if (fd < 0) { file_put(f); return fd; }
-  cur->cloexec[fd] = !!(flags & O_CLOEXEC);
-  return fd;
-}
 static long sys_close(int fd) {
   struct file *f = fd_get(fd);
   if (!f) return -EBADF;
   cur->fd[fd] = NULL;
+  if (f->ino && f->ino->locks) fs_close_fd(f); /* file system: drop record locks */
   file_put(f);
   return 0;
 }
@@ -64,76 +28,30 @@ static long sys_write(int fd, u32 ubuf, u32 len) {
 static long sys_lseek(int fd, long off, int whence) {
   struct file *f = fd_get(fd);
   if (!f) return -EBADF;
-  if (!f->ino || (f->ino->mode & S_IFMT) == S_IFCHR) return -ESPIPE;
-  long base = whence == SEEK_SET ? 0 : whence == SEEK_CUR ? (long)f->off : whence == SEEK_END ? (long)f->ino->size : -1;
-  if (base < 0 || base + off < 0) return -EINVAL;
-  return f->off = base + off;
-}
-static void fill_stat(struct stat *st, struct inode *i) {
-  memset(st, 0, sizeof *st);
-  if (!i) { st->st_mode = S_IFIFO | 0600; return; }
-  st->st_ino = i->ino; st->st_mode = i->mode; st->st_nlink = i->nlink; st->st_size = i->size;
-  st->st_uid = st->st_gid = 1000; st->st_rdev = i->dev; st->st_blksize = 4096;
-  st->st_blocks = (i->size + 511) / 512;
-  st->st_atime = st->st_mtime = st->st_ctime = i->mtime;
-}
-static long sys_fstat(int fd, u32 ust) {
-  struct file *f = fd_get(fd);
-  if (!f) return -EBADF;
-  struct stat st;
-  fill_stat(&st, f->ino);
-  return copy_to_user(ust, &st, sizeof st);
-}
-static long sys_newfstatat(int dirfd, u32 upath, u32 ust) {
-  char path[PATH_MAX];
-  long err = str_from_user(path, upath, sizeof path);
-  if (err < 0) return err;
-  struct inode *base = at_base(dirfd, path, &err);
-  if (!base) return err;
-  struct inode *i = vfs_lookup(base, path);
-  if (!i) return -ENOENT;
-  struct stat st;
-  fill_stat(&st, i);
-  return copy_to_user(ust, &st, sizeof st);
-}
-static long sys_getdents64(int fd, u32 ubuf, u32 len) {
-  struct file *f = fd_get(fd);
-  if (!f || !f->ino) return -EBADF;
-  if ((f->ino->mode & S_IFMT) != S_IFDIR) return -ENOTDIR;
-  u32 done = 0, idx = 0;
-  union { struct dirent64 d; u8 raw[sizeof(struct dirent64) + 72]; } e;
-  for (struct inode *c = NULL;; idx++) {
-    const char *name; struct inode *ino;
-    if (idx == 0) name = ".", ino = f->ino;
-    else if (idx == 1) name = "..", ino = f->ino->parent;
-    else { c = (idx == 2) ? f->ino->child : c->next; if (!c) break; name = c->name; ino = c; }
-    if (idx < f->off) continue;
-    u32 nl = strlen(name), rec = (sizeof(struct dirent64) + nl + 1 + 7) & ~7u;
-    if (done + rec > len) break;
-    memset(&e, 0, sizeof e);
-    e.d.d_ino = ino->ino; e.d.d_off = idx + 1; e.d.d_reclen = rec;
-    u32 t = ino->mode & S_IFMT;
-    e.d.d_type = t == S_IFDIR ? DT_DIR : t == S_IFCHR ? DT_CHR : t == S_IFSOCK ? DT_SOCK : DT_REG;
-    memcpy(e.d.d_name, name, nl);
-    if (copy_to_user(ubuf + done, &e, rec)) return -EFAULT;
-    done += rec;
-    f->off = idx + 1;
-  }
-  return done;
+  if (!f->ino || ((f->ino->mode & S_IFMT) == S_IFCHR && f->ino->dev != DEV_FB)) return -ESPIPE;
+  s64 base = whence == SEEK_SET ? 0 : whence == SEEK_CUR ? (s64)f->off : whence == SEEK_END ? (s64)f->ino->size : -1;
+  /* the result must fit the 32-bit return value without looking like an error */
+  if (base < 0 || base + off < 0 || base + off > 0x7fffffff) return -EINVAL;
+  return f->off = (u32)(base + off);
 }
 static long sys_dup3(int old, int new, int flags) {
   struct file *f = fd_get(old);
   if (!f || new < 0 || new >= NFD) return -EBADF;
-  if (old == new) return -EINVAL;
-  if (cur->fd[new]) file_put(cur->fd[new]);
+  if (old == new || (flags & ~O_CLOEXEC)) return -EINVAL;
+  if (cur->state != P_RUN) return -EBADF; /* see fd_alloc */
+  /* Install first, close after: closing the old file can hang up a terminal, which can
+   * kill this very process and close its descriptors, f included. */
+  struct file *old_f = cur->fd[new];
   f->refs++;
   cur->fd[new] = f;
   cur->cloexec[new] = !!(flags & O_CLOEXEC);
+  if (old_f) file_put(old_f);
   return new;
 }
 static long sys_dup(int old, int from) {
   struct file *f = fd_get(old);
   if (!f) return -EBADF;
+  if (from < 0 || from >= NFD) return -EINVAL;
   int fd = fd_alloc(cur, f, from);
   if (fd >= 0) f->refs++;
   return fd;
@@ -147,6 +65,10 @@ static long sys_fcntl(int fd, int cmd, long arg) {
   case 2: cur->cloexec[fd] = arg & 1; return 0;    /* F_SETFD */
   case 3: return f->flags;                         /* F_GETFL */
   case 4: f->flags = (f->flags & ~(O_NONBLOCK | O_APPEND)) | (arg & (O_NONBLOCK | O_APPEND)); return 0;
+  /* file system: record locks and close-on-exec duplicates (kernel/fs_sys.c) */
+  case F_GETLK: case F_SETLK: case F_SETLKW: case F_GETLK64: case F_SETLK64: case F_SETLKW64:
+  case F_OFD_GETLK: case F_OFD_SETLK: case F_OFD_SETLKW: return fs_fcntl_lock(f, cmd, arg);
+  case F_DUPFD_CLOEXEC: { long r = sys_dup(fd, arg); if (r >= 0) cur->cloexec[r] = 1; return r; }
   }
   return -EINVAL;
 }
@@ -167,50 +89,12 @@ static long sys_pipe2(u32 ufds, int flags) {
   cur->cloexec[fds[0]] = cur->cloexec[fds[1]] = !!(flags & O_CLOEXEC);
   return 0;
 }
-static long sys_chdir(u32 upath) {
-  char path[PATH_MAX];
-  long err = str_from_user(path, upath, sizeof path);
-  if (err < 0) return err;
-  struct inode *i = vfs_lookup(cur->cwd, path);
-  if (!i) return -ENOENT;
-  if ((i->mode & S_IFMT) != S_IFDIR) return -ENOTDIR;
-  cur->cwd = i;
-  return 0;
-}
-static long sys_getcwd(u32 ubuf, u32 cap) {
-  char path[PATH_MAX];
-  int n = vfs_path(cur->cwd, path, sizeof path);
-  if (n < 0) return n;
-  if ((u32)n > cap) return -ERANGE;
-  return copy_to_user(ubuf, path, n) ? -EFAULT : n;
-}
-static long sys_mkdirat(int dirfd, u32 upath, int mode) {
-  char path[PATH_MAX];
-  long err = str_from_user(path, upath, sizeof path);
-  if (err < 0) return err;
-  struct inode *base = at_base(dirfd, path, &err);
-  if (!base) return err;
-  int e = 0;
-  return vfs_create(base, path, S_IFDIR | (mode & 0777), &e) ? 0 : e;
-}
-static long sys_unlinkat(int dirfd, u32 upath, int flags) {
-  char path[PATH_MAX];
-  long err = str_from_user(path, upath, sizeof path);
-  if (err < 0) return err;
-  struct inode *base = at_base(dirfd, path, &err);
-  if (!base) return err;
-  return vfs_unlink(base, path, !!(flags & AT_REMOVEDIR));
-}
-static long sys_ftruncate(int fd, long size) {
-  struct file *f = fd_get(fd);
-  if (!f || !f->ino || (f->ino->mode & S_IFMT) != S_IFREG) return -EBADF;
-  return reg_truncate(f->ino, size);
-}
 static long sys_nanosleep(u32 ureq) {
   double now = host_now();
   if (cur->sleep_until == 0) {
     struct timespec ts;
     if (copy_from_user(&ts, ureq, sizeof ts)) return -EFAULT;
+    if (ts.tv_sec < 0 || ts.tv_nsec < 0 || ts.tv_nsec >= 1000000000) return -EINVAL;
     cur->sleep_until = now + (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1e6;
   }
   if (now >= cur->sleep_until) { cur->sleep_until = 0; return 0; }
@@ -241,6 +125,7 @@ static long sys_ppoll(u32 ufds, u32 nfds, u32 utimeout) {
   if (utimeout) {
     struct timespec ts;
     if (copy_from_user(&ts, utimeout, sizeof ts)) return -EFAULT;
+    if (ts.tv_sec < 0 || ts.tv_nsec < 0 || ts.tv_nsec >= 1000000000) return -EINVAL;
     timeout = (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1e6;
   }
   int expired = cur->sleep_until != 0 && now >= cur->sleep_until;
@@ -310,15 +195,6 @@ static long sys_procinfo(int idx, u32 uinfo) {
   }
   return -ESRCH;
 }
-int vfs_rename(struct inode *cwd, const char *from, const char *to);
-static long sys_renameat(int fd1, u32 ufrom, int fd2, u32 uto) {
-  char from[PATH_MAX], to[PATH_MAX];
-  long err = str_from_user(from, ufrom, sizeof from);
-  if (err < 0) return err;
-  if ((err = str_from_user(to, uto, sizeof to)) < 0) return err;
-  (void)fd1; (void)fd2; /* only AT_FDCWD-relative and absolute paths for now */
-  return vfs_rename(cur->cwd, from, to);
-}
 static double boot_ms;
 static long sys_sysinfo(u32 uinfo) {
   struct sysinfo si;
@@ -336,14 +212,15 @@ static long sys_sysinfo(u32 uinfo) {
   /* total = what the device reports, capped at what one wasm32 memory can address;
    * used (total - free) = everything the kernel and all processes have claimed from the browser */
   double dev = host_memory();
-  u32 claimed = (kpages + upages) << 16;
+  u64 claimed = (u64)(kpages + upages) << 16;
   si.totalram = dev >= 4294901760.0 ? 4294901760u : (u32)dev;
-  if (si.totalram < claimed) si.totalram = claimed;
-  si.freeram = si.totalram - claimed;
+  if (si.totalram < claimed) si.totalram = claimed > 4294901760u ? 4294901760u : (u32)claimed;
+  si.freeram = si.totalram - (claimed < si.totalram ? (u32)claimed : si.totalram);
   si.bufferram = kmem_used();
   return copy_to_user(uinfo, &si, sizeof si);
 }
 static long sys_kill(int pid, int sig) {
+  if (sig < 0 || sig > 64) return -EINVAL;
   if (pid <= 0 || pid >= NPROC || procs[pid].state != P_RUN) return -ESRCH;
   if (sig == 0) return 0;
   proc_exit(&procs[pid], 256 + sig);
@@ -354,6 +231,7 @@ static long sys_prw(int wr, int fd, u32 ubuf, u32 len, u32 pos) {
   struct file *f = fd_get(fd);
   if (!f) return -EBADF;
   if (!f->ino) return -ESPIPE;
+  if ((f->flags & O_ACCMODE) == (wr ? O_RDONLY : O_WRONLY)) return -EBADF;
   if (wr ? !f->ops->write : !f->ops->read) return -EINVAL;
   u32 saved = f->off;
   int app = f->flags & O_APPEND;
@@ -368,61 +246,36 @@ static long sys_setpgid(int pid, int pgid) {
   if (pid == 0) pid = cur->pid;
   if (pid <= 0 || pid >= NPROC || procs[pid].state != P_RUN) return -ESRCH;
   if (pid != cur->pid && procs[pid].ppid != cur->pid) return -EPERM;
+  if (pgid < 0) return -EINVAL;
   procs[pid].pgid = pgid ? pgid : pid;
   return 0;
 }
 static long sys_getrandom(u32 ubuf, u32 len) {
-  for (u32 i = 0; i < len; i += 4) {
-    u32 r = host_random();
-    if (copy_to_user(ubuf + i, &r, len - i < 4 ? len - i : 4)) return -EFAULT;
+  if (len > 33554431) len = 33554431; /* Linux's limit per call; the count comes back short */
+  if (len && !user_ok(ubuf, len)) return -EFAULT;
+  u32 tmp[64];
+  for (u32 i = 0; i < len; i += sizeof tmp) {
+    u32 n = len - i < sizeof tmp ? len - i : sizeof tmp;
+    for (u32 j = 0; j < (n + 3) / 4; j++) tmp[j] = host_random();
+    copy_to_user(ubuf + i, tmp, n);
   }
   return len;
 }
 
-/* Entry point. Every process calls this through its own tiny wasm trampoline, which
- * supplies the caller's pid (the program cannot forge it). The kernel therefore knows
- * who is calling without depending on the order in which the host resumes stacks. */
-EXPORT(syscall_pid) long syscall_pid(int pid, long nr, long a, long b, long c, long d, long e, long f) {
-  (void)e; (void)f;
-  cur = &procs[pid];
-  cur->nsys++;
-  cur->sleeping = 0;
-  /* Time slicing. Nothing can interrupt running WebAssembly, so the kernel takes the CPU
-   * back at system call boundaries: every 256th call it looks at the clock, and a process
-   * that has run for more than SLICE_MS is parked for one turn of the event loop before
-   * this call is carried out. Input, the screen and other processes get to run. The call
-   * itself has not started yet, so the process simply retries it when it resumes. */
-  if (__builtin_expect((++cur->slice_calls & 255) == 0, 0)) {
-    double now = host_now();
-    if (cur->slice_start == 0) cur->slice_start = now;
-    else if (now - cur->slice_start > SLICE_MS) {
-      cur->nsys--;
-      long r = block(0);
-      cur->sleeping = 0; /* preempted, not sleeping */
-      return r;
-    }
-  }
+/* Every call except the four hottest. Kept out of syscall_pid so that the hot path has no
+ * stack frame: several of these cases need large buffers on the kernel stack. */
+static __attribute__((noinline)) long syscall_slow(long nr, long a, long b, long c, long d, long e) {
   switch (nr) {
-  case SYS_getppid: return cur->ppid;
-  case SYS_getpid: return cur->pid;
-  case SYS_read: return sys_read(a, b, c);
-  case SYS_write: return sys_write(a, b, c);
-  case SYS_openat: return sys_openat(a, b, c, d);
+  /* file system: the most frequent ones skip the second dispatch in fs_syscall (kernel/fs_sys.c) */
+  case SYS_openat: return fs_openat(a, b, c, d);
+  case SYS_newfstatat: return fs_newfstatat(a, b, c, d);
+  case SYS_fstat: return fs_fstat(a, b);
   case SYS_close: return sys_close(a);
   case SYS_lseek: return sys_lseek(a, b, c);
-  case SYS_fstat: return sys_fstat(a, b);
-  case SYS_newfstatat: return sys_newfstatat(a, b, c);
-  case SYS_getdents64: return sys_getdents64(a, b, c);
   case SYS_dup: return sys_dup(a, 0);
   case SYS_dup3: return sys_dup3(a, b, c);
   case SYS_fcntl: return sys_fcntl(a, b, c);
   case SYS_pipe2: return sys_pipe2(a, b);
-  case SYS_chdir: return sys_chdir(a);
-  case SYS_getcwd: return sys_getcwd(a, b);
-  case SYS_mkdirat: return sys_mkdirat(a, b, c);
-  case SYS_unlinkat: return sys_unlinkat(a, b, c);
-  case SYS_ftruncate: return sys_ftruncate(a, b);
-  case SYS_renameat: return sys_renameat(a, b, c, d);
   case SYS_sysinfo: return sys_sysinfo(a);
   case SYS_ioctl: { struct file *fl = fd_get(a); return !fl ? -EBADF : fl->ops->ioctl ? fl->ops->ioctl(fl, b, c) : -ENOTTY; }
   case SYS_ppoll: return sys_ppoll(a, b, c);
@@ -430,21 +283,11 @@ EXPORT(syscall_pid) long syscall_pid(int pid, long nr, long a, long b, long c, l
   case SYS_clock_gettime: return sys_clock_gettime(a, b);
   case SYS_sched_yield: return 0;
   case SYS_uname: return sys_uname(a);
-  case SYS_getuid: return 1000;
   case SYS_getrandom: return sys_getrandom(a, b);
   case SYS_wait4: return proc_wait(a, b, c);
   case SYS_kill: return sys_kill(a, b);
   case SYS_exit: case SYS_exit_group: proc_exit(cur, a & 0xff); return -ERESTARTSYS;
   case SYS_intr: { int was = cur->intr; cur->intr = 0; return was; }
-  case SYS_utimensat: { /* only "set the times to now" is supported */
-    char path[PATH_MAX];
-    long err = str_from_user(path, b, sizeof path);
-    if (err < 0) return err;
-    struct inode *i = vfs_lookup(cur->cwd, path);
-    if (!i) return -ENOENT;
-    i->mtime = (s64)(host_epoch() / 1000);
-    return 0;
-  }
   case SYS_pread64: return sys_prw(0, a, b, c, d);
   case SYS_pwrite64: return sys_prw(1, a, b, c, d);
   case SYS_setpgid: return sys_setpgid(a, b);
@@ -459,5 +302,42 @@ EXPORT(syscall_pid) long syscall_pid(int pid, long nr, long a, long b, long c, l
   case SYS_getargs: return sys_getargs(a, b);
   case SYS_procinfo: return sys_procinfo(a, b);
   }
-  return -ENOSYS;
+  return fs_syscall(nr, a, b, c, d, e); /* file system calls: kernel/fs_sys.c */
+}
+
+/* Time slicing. Nothing can interrupt running WebAssembly, so the kernel takes the CPU back
+ * at system call boundaries: every 256th call it looks at the clock, and a process that has
+ * run for more than SLICE_MS is parked for one turn of the event loop before the call is
+ * carried out. Input, the screen and other processes get to run. The call itself has not
+ * started yet, so the process simply retries it when it resumes. Both helpers are out of
+ * line so that the clock read and its floating point stay off the hot path. */
+static __attribute__((noinline)) int slice_over(void) {
+  double now = host_now();
+  if (cur->slice_start == 0) { cur->slice_start = now; return 0; }
+  return now - cur->slice_start > SLICE_MS;
+}
+static __attribute__((noinline)) long preempt(void) {
+  cur->nsys--; /* the call will be made again */
+  long r = block(0);
+  cur->sleeping = 0; /* preempted, not sleeping */
+  return r;
+}
+
+/* Entry point. Every process calls this through its own tiny wasm trampoline, which
+ * supplies the caller's pid (the program cannot forge it). The kernel therefore knows
+ * who is calling without depending on the order in which the host resumes stacks.
+ * The system call counter doubles as the time slice counter. */
+EXPORT(syscall_pid) long syscall_pid(int pid, long nr, long a, long b, long c, long d, long e, long f) {
+  (void)f;
+  struct proc *p = &procs[pid]; /* a local, so the cases below need not reload cur */
+  cur = p;
+  p->sleeping = 0;
+  if (__builtin_expect((++p->nsys & 255) == 0, 0) && slice_over()) return preempt();
+  switch (nr) {
+  case SYS_getppid: return p->ppid;
+  case SYS_getpid: return p->pid;
+  case SYS_read: return sys_read(a, b, c);
+  case SYS_write: return sys_write(a, b, c);
+  }
+  return syscall_slow(nr, a, b, c, d, e);
 }
