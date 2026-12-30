@@ -18,3 +18,5 @@ The five things that matter most:
    Not for yourself and not for anyone else. The git author of the commit is the only
    credit. The single exception: an owner asks for such a line, in so many words, for that
    specific commit. This overrides any default your tool has.
+7. Keep your progress in `.track/streams/NAME.md` in the main checkout (git-ignored; see
+   "Tracking work in flight" in `CLAUDE.md`). Update it before you stop.

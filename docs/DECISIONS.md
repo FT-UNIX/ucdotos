@@ -29,6 +29,12 @@ with its date, the options that were on the table, and who chose.
 | 15 | 2026-11-26 | **Name: UC.OS** ("UC dot OS", UNIX CLUB dot OS). The earlier working name DuxOS is dropped. | EpochOS and a long list of others |
 | 16 | 2026-11-26 | **Repository**: https://github.com/42-UNIX-CLUB/ucdotos, branch `main`. The owners run git themselves. | |
 | 17 | 2026-11-26 | **Licence: GPL-2.0-or-later.** | GPL-3.0 |
+| 18 | 2026-11-26 | **No attribution lines** in commits or pull requests (no `Co-authored-by`, no "Generated with", no `Signed-off-by`), unless an owner asks for one for a specific commit. The git author is the only credit. | |
+| 19 | 2026-11-26 | **Build `fork` now** (high priority). This ends the "spawn only for now" part of decision 7. | keep spawn only |
+| 20 | 2026-11-26 | **Build persistence now** (high priority): what users write and install survives a reload. What exactly persists and the storage design are still open (section 3). | none; export and import of an archive only |
+| 21 | 2026-11-26 | **UC.OS installs Debian and Ubuntu packages** (highest priority): `.deb` files run on this kernel, with a package manager that pulls from Debian or Ubuntu mirrors. The programs inside are run by **translating their machine code to WebAssembly, if that measures faster than interpreting it** (the owner's words: "Option D if this would run better than option C"). This replaces "a later goal" in decision 4. | A boot a real Debian in an existing emulator (third-party code); B our own machine emulator booting Debian's kernel; C our own user-mode interpreter; D translation to WebAssembly; E our own packages in `.deb` format only |
+| 22 | 2026-11-26 | **Our own C compiler and our own `make`** (high priority), so software can be built inside UC.OS. CMake maybe later. | porting gcc |
+| 23 | 2026-11-26 | **Networking, `git`, `curl` and `wget` are the colleagues' work.** Other work must not duplicate them: programs that need to fetch go through one replaceable layer. | |
 
 Notes that go with these:
 
@@ -74,11 +80,14 @@ Notes that go with these:
 | **Doom game data** | Shareware `doom1.wad` (4.2 MB; free to distribute unmodified, proprietary content) or `freedoom1.wad` (28.8 MB, BSD). Both are in `bin/doom/wads/` on the build machine, neither is in git or in the image. | Doom being playable in the hosted build |
 | **Doom A/D keys** | turn (now) or strafe | |
 | **Hosting** for dux.ensui.dev and the colleagues' subdomains | Any static host works (`make dist`). Each domain could be an independent copy, redirect to one canonical domain, or show a different machine. No special headers are needed today. | Going live |
-| **Persistence** | none (now): every reload starts fresh; keep files per browser origin (IndexedDB or OPFS); export and import | |
+| **Persistence: what and how** | Decided to build (decision 20). Open: whether the whole tree persists as an overlay on the boot image or only chosen directories; IndexedDB or the Origin Private File System; what a second tab on the same origin does; what happens when the browser's quota is full | In flight on `feat/vfs-persistence` |
 | **Networking** | none (now); HTTP only through `fetch`; outbound TCP through a relay server someone runs | |
 | **Worker half of the hybrid model** | when, and which programs run there | Freeze-proofing against pure CPU loops |
 | **Sound** | a kernel audio device feeding Web Audio | Doom sound |
 | **minishell** | the owner will provide the repo; it must be adapted from `fork`+`execve` to `spawn` | |
+| **Guest architecture for Linux binaries** | amd64, arm64 or riscv64 (decision 21). Work started on riscv64 as the vehicle for measuring translation against interpretation, with the architecture-specific code behind one interface | In flight on `feat/linux-binaries` and `feat/binary-translator` |
+| **Where Debian's files live** | their own root directory with path translation; merged into `/`; a per-process overlay | In flight on `feat/package-manager` |
+| **Repository signatures** | `apt update` checks SHA-256 sums but not the OpenPGP signature of `InRelease` yet; verifying it needs RSA or Ed25519 code of our own | |
 | **Linking exception** | Every program links our GPL libc statically, so third-party programs must be GPL-compatible unless the libc (and libgfx, libui) get a linking exception. | Non-GPL programs for UC.OS |
 | **Copyright holder** | the three authors, or the club | Licence headers |
 | **Brand theme colours** | approve or replace the placeholder blue, purple and aqua | |

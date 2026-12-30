@@ -133,6 +133,25 @@ Component suites (terminal, window manager, editor, htop, fetch, Doom) are liste
   it. A ten-second deliberate break once poisoned another agent's build. Use a private copy.
 - Build directories are per person or per agent (`B=build-NAME`). They are git-ignored.
 
+## Tracking work in flight
+
+Each person keeps a git-ignored directory `.track/` at the root of their main checkout
+(never committed; `.worktrees/` is ignored too). It says what is in flight today, so that
+a session or agent that starts later can pick up without being told again:
+
+- `.track/README.md`: the rules and the template. Read it before your first entry.
+- `.track/BOARD.md`: one row per stream of work: state, owner, next step, what it waits on.
+- `.track/streams/NAME.md`: one file per stream, written only by whoever does that stream:
+  where it stands (kept true at the top) and a dated log of what changed.
+- `.track/QUESTIONS.md`: decisions waiting for an owner, gathered from all streams.
+- `.track/GIT.md`: queue of commit and pull request requests and what was done with each.
+
+If the directory does not exist yet, create it from this description. When you work in a
+worktree, the files are still in the main checkout: use that absolute path. Update your
+stream file when something changes that someone else would want to know, and always
+before you stop. What is true of the system for good goes to `docs/` through a pull
+request; `.track/` is for what is in motion.
+
 ## The detailed files
 
 | File | Read it when |
