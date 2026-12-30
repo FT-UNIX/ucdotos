@@ -11,6 +11,13 @@
          font: 14px/1.5 ui-monospace, "JetBrains Mono", "Fira Code", Menlo, Consolas, monospace; white-space: pre-wrap; overflow: auto; }
   #log.hidden { display: none; }
   #log b { color: #fe8019; }
+  #busy { position: fixed; inset: 0; display: flex; flex-direction: column; justify-content: center; padding: 0 16px 0 max(16px, 12vw);
+          color: #ebdbb2; background: #282828; font: 15px/1.6 ui-monospace, "JetBrains Mono", "Fira Code", Menlo, Consolas, monospace; }
+  #busy p { margin: 0 0 14px; max-width: 60ch; }
+  #busy b { color: #fe8019; font-weight: normal; }
+  #busy .dim { color: #928374; }
+  #busy button { font: inherit; color: #282828; background: #fabd2f; border: 0; border-radius: 3px; padding: 4px 14px; cursor: pointer; }
+  #busy button:focus-visible { outline: 2px solid #fe8019; outline-offset: 2px; }
 </style>
 </head>
 <body>
