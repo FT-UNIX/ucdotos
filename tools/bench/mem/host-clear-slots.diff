@@ -1,0 +1,4 @@
+220c220
+<       if (P.slot !== undefined) freeSlots.push(P.slot);
+---
+>       if (P.slot !== undefined) { table.set(P.slot, null); table.set(P.slot + 1, null); table.set(P.slot + 2, null); freeSlots.push(P.slot); }

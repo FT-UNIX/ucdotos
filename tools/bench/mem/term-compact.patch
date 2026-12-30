@@ -1,0 +1,69 @@
+diff --git a/bin/term/CFLAGS b/bin/term/CFLAGS
+index e27dcd9..19a3cf9 100644
+--- a/bin/term/CFLAGS
++++ b/bin/term/CFLAGS
+@@ -1 +1 @@
+--Wl,--whole-archive $(B)/libui.a -Wl,--no-whole-archive
++-Wl,--whole-archive $(B)/libui.a -Wl,--no-whole-archive -DTERM_COMPACT
+diff --git a/bin/term/main.c b/bin/term/main.c
+index 12160aa..46d6884 100644
+--- a/bin/term/main.c
++++ b/bin/term/main.c
+@@ -595,6 +595,7 @@ static void usage(void) {
+   exit(2);
+ }
+ 
++static void term_loop(void);
+ int main(int argc, char **argv) {
+   if (argc > 1 && !strcmp(argv[1], "--demo")) return demo_main(argc - 1, argv + 1);
+   int fb = 0, full = 0, pid1 = getpid() == 1;
+@@ -629,11 +630,39 @@ int main(int argc, char **argv) {
+   if (!cmd) cmd = stat("/bin/sh", &st) == 0 ? shell : demo_shell;
+   start_child(cmd);
+ 
+-  static char buf[65536];
+-  double next_frame = 0;
+-  int need = 1;
+   T.st_t0 = now_ms();
++  term_loop();
++  return 0;
++}
++#ifdef TERM_COMPACT
++/* Idle compaction (prototype): when the free heap blocks of 64 KiB or more add up to 4 MiB
++ * and half of memory, move to a fresh memory holding only live data (SYS_pmigrate) and carry
++ * on in term_loop, whose state is all in globals. */
++int __malloc_holes(unsigned *out, int cap, unsigned min);
++static unsigned holes[2 * 256];
++static unsigned long low_free; /* the least free space seen since the last move */
++static int compact_due(void) {
++  int n = __malloc_holes(holes, 256, 65536);
++  unsigned long freeb = 0;
++  for (int i = 0; i < n; i++) freeb += holes[2 * i + 1];
++  if (freeb < low_free) low_free = freeb;
++  /* free blocks stay free after a move (they are just never written): only space freed
++   * since then is worth another move */
++  if (freeb < low_free + (4ul << 20)) return 0;
++  unsigned long size = __builtin_wasm_memory_size(0) * 65536ul;
++  if ((freeb - low_free) * 2 < size) return 0;
++  low_free = freeb;
++  return 1;
++}
++#endif
++static double next_frame = 0;
++static int need = 1;
++static void term_loop(void) {
++  static char buf[65536];
+   for (;;) {
++#ifdef TERM_COMPACT
++    if (!need && !pq_busy() && compact_due()) { if (T.stats) fprintf(stderr, "term: compacting\n"); migrate_call(term_loop); }
++#endif
+     double now = now_ms();
+     int timeout = -1;
+     if (need) timeout = now >= next_frame ? 0 : (int)(next_frame - now) + 1;
+@@ -680,5 +709,5 @@ int main(int argc, char **argv) {
+     stats_tick(now);
+   }
+   T.be->close(T.be);
+-  return WIFEXITED(T.exit_status) ? WEXITSTATUS(T.exit_status) : 1;
++  exit(WIFEXITED(T.exit_status) ? WEXITSTATUS(T.exit_status) : 1);
+ }

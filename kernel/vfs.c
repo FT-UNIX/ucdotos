@@ -763,9 +763,17 @@ static long reg_read(struct file *f, u32 ubuf, u32 len) {
 }
 static int reg_reserve(struct inode *i, u32 need) {
   if (i->owned && need <= i->cap) return 0;
+#ifdef KHEAP_EXACT
+  { int kextend(void *, usize); u32 c = (need + 65535) & ~65535u;
+    if (c >= need && i->owned && i->data && kextend(i->data, c)) { i->cap = c; return 0; } }
+#endif
   u64 cap = i->cap < 256 ? 256 : i->cap;
   while (cap < need) cap *= 2;
   if (cap > 0x7fffffff) cap = need; /* kmalloc refuses more than 2 GiB anyway */
+#ifdef KHEAP_INPLACE
+  { int kextend(void *, usize);
+    if (i->owned && i->data && kextend(i->data, cap)) { i->cap = cap; return 0; } }
+#endif
   u8 *d = kmalloc(cap);
   if (!d) return -ENOSPC;
   if (i->size) memcpy(d, i->data, i->size);

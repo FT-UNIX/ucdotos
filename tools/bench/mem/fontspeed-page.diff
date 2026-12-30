@@ -1,0 +1,4 @@
+263c263
+<     const browserKey = browserPaste || e.code === 'F5' || e.code === 'F11' || e.code === 'F12' || (e.ctrlKey && e.shiftKey && (e.code === 'KeyI' || e.code === 'KeyJ'));
+---
+>     const browserKey = browserPaste || e.code === 'F5' || (e.code === 'F11' && !(e.ctrlKey && e.altKey && e.shiftKey)) || e.code === 'F12' || (e.ctrlKey && e.shiftKey && (e.code === 'KeyI' || e.code === 'KeyJ'));

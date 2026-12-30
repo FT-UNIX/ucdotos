@@ -1,0 +1,10 @@
+--- build-m/dist/page.mjs	2026-12-01 03:19:54.223423229 +0000
++++ build-arena2/dist/page.mjs	2026-12-01 04:10:51.111790075 +0000
+@@ -169,6 +169,7 @@
+       else if (document.pointerLockElement === canvas) document.exitPointerLock();
+     },
+     kernel, initrd,
++    arena: params.has('arena') ? { kb: Number(params.get('arena')) || 256, chunkKb: 256, capKb: 65536, max: 8, direct: true, compact: true, keep: 0, cminKb: 4096, growKb: params.has('agrow') ? Number(params.get('agrow')) : 2048, spareMs: Number(params.get('aspare')) || 0, range: params.get('azero') === 'range' } : null, // ARENA prototype switch (measurement copy)
+     // ucos.admin (may this session become root?) is not for the address bar: it comes from
+     // the server that serves the page, as <meta name="ucos-admin" content="1">, or from the
+     // platform on this origin saying that an administrator is signed in. Default: no.

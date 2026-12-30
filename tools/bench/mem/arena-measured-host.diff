@@ -1,0 +1,167 @@
+--- build-m/dist/host.mjs	2026-12-01 03:19:54.223423229 +0000
++++ build-arena2/dist/host.mjs	2026-12-01 04:10:51.087777346 +0000
+@@ -100,6 +100,28 @@
+   0x0a, ZCOPY_BODY.length + 2, 0x01, ZCOPY_BODY.length, ...ZCOPY_BODY,
+ ]);
+ 
++// ARENA prototype (measurement only). One per arena: it imports the kernel's memory "k" (0)
++// and the arena's memory "a" (1) and exports
++//   r(kdst, asrc, len)  copy arena -> kernel      w(adst, ksrc, len)  copy kernel -> arena
++//   z(adst, len)        zero a range of the arena g(pages) -> old size or -1: grow the arena
++// No range checks: only the kernel calls it, with offsets from its own chunk allocator.
++// Copies between an arena and a process use SHIM itself, with the arena in the place of "k".
++const AMOD_FN = [
++  [0x20, 0x00, 0x20, 0x01, 0x20, 0x02, 0xfc, 0x0a, 0x00, 0x01],     // r: memory.copy k <- a
++  [0x20, 0x00, 0x20, 0x01, 0x20, 0x02, 0xfc, 0x0a, 0x01, 0x00],     // w: memory.copy a <- k
++  [0x20, 0x00, 0x41, 0x00, 0x20, 0x01, 0xfc, 0x0b, 0x01],           // z: memory.fill a
++  [0x20, 0x00, 0x40, 0x01],                                         // g: memory.grow a
++].map((b) => [b.length + 2, 0x00, ...b, 0x0b]);
++const AMOD = new Uint8Array([
++  0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
++  0x01, 0x11, 0x03, 0x60, 0x03, 0x7f, 0x7f, 0x7f, 0x00, 0x60, 0x02, 0x7f, 0x7f, 0x00, 0x60, 0x01, 0x7f, 0x01, 0x7f, // types
++  0x02, 0x13, 0x02, 0x01, 0x6b, 0x03, 0x6d, 0x65, 0x6d, 0x02, 0x00, 0x00,             // import k.mem
++  0x01, 0x61, 0x03, 0x6d, 0x65, 0x6d, 0x02, 0x00, 0x00,                               // import a.mem
++  0x03, 0x05, 0x04, 0x00, 0x00, 0x01, 0x02,                                           // functions
++  0x07, 0x11, 0x04, 0x01, 0x72, 0x00, 0x00, 0x01, 0x77, 0x00, 0x01, 0x01, 0x7a, 0x00, 0x02, 0x01, 0x67, 0x00, 0x03, // exports r w z g
++  0x0a, AMOD_FN.reduce((n, f) => n + f.length, 1), 0x04, ...AMOD_FN.flat(),
++]);
++
+ export function checkSupport() {
+   const missing = [];
+   if (typeof WebAssembly !== 'object') missing.push('WebAssembly');
+@@ -115,8 +137,77 @@
+ // remote(url): how remote files are fetched (kernel/remote.c); a Promise of a fetch Response.
+ // The page passes fetch relative to its own folder; the Node tools read the build directory.
+ // onClipboard(text): the clipboard (clipd) has text for the computer's clipboard.
+-export async function boot({ kernel, initrd, cmdline = '', screen = null, log = () => {}, onIdle = () => {}, onFrame = () => {}, onPointerLock = () => {}, onClipboard = () => {}, debug = false, extend = null, store = null, storeFlags = 0, sound = {}, net = {}, remote = (url) => fetch(url) }) {
++export async function boot({ kernel, initrd, cmdline = '', screen = null, log = () => {}, onIdle = () => {}, onFrame = () => {}, onPointerLock = () => {}, onClipboard = () => {}, debug = false, extend = null, store = null, storeFlags = 0, sound = {}, net = {}, remote = (url) => fetch(url), arena = null }) {
+   const dec = new TextDecoder();
++  // ARENA prototype: switched on by the environment (Node tools) or by boot({ arena: { kb, ... } }).
++  // UCOS_ARENA=1 (threshold 256 KiB) or =KIB; UCOS_ARENA_CHUNK=KIB (256); UCOS_ARENA_CAP=KIB per
++  // UCOS_ARENA_ZERO=range: zero only what needs it; UCOS_ARENA_GROW=KIB an arena grows at a time (2048; 0:
++  // doubling); UCOS_ARENA_SPARE_MS=ms an empty arena is kept before it is dropped (0).
++  // arena (65536); UCOS_ARENA_MAX=arenas (8); UCOS_ARENA_DIRECT=0: copies to and from a process
++  // go through a kernel buffer; UCOS_ARENA_COMPACT=0: no compaction; UCOS_ARENA_KEEP=N empty
++  // arenas kept; UCOS_ARENA_CMIN=KIB an arena must waste before it is compacted (4096).
++  const env = (globalThis.process && globalThis.process.env) || {};
++  const ar = arena || (env.UCOS_ARENA && +env.UCOS_ARENA ? {
++    kb: +env.UCOS_ARENA > 1 ? +env.UCOS_ARENA : 256, chunkKb: +env.UCOS_ARENA_CHUNK || 256, capKb: +env.UCOS_ARENA_CAP || 65536,
++    max: +env.UCOS_ARENA_MAX || 8, direct: env.UCOS_ARENA_DIRECT !== '0', compact: env.UCOS_ARENA_COMPACT !== '0',
++    keep: +env.UCOS_ARENA_KEEP || 0, cminKb: env.UCOS_ARENA_CMIN !== undefined ? +env.UCOS_ARENA_CMIN : 4096,
++    range: env.UCOS_ARENA_ZERO === 'range', growKb: env.UCOS_ARENA_GROW !== undefined ? +env.UCOS_ARENA_GROW : 2048, spareMs: +env.UCOS_ARENA_SPARE_MS || 0 } : null);
++  if (ar && ar.kb) cmdline = `ucos.arena=${ar.kb},${ar.chunkKb || 256},${ar.capKb || 65536},${ar.max || 8},${(ar.direct === false ? 0 : 1) | (ar.compact === false ? 0 : 2) | (ar.range ? 4 : 0)},${ar.keep || 0},${ar.cminKb === undefined ? 4096 : ar.cminKb},${ar.growKb === undefined ? 2048 : ar.growKb},${ar.spareMs || 0} ` + cmdline;
++  const arenas = [];              // index -> { mem, slot, pairs: Map of process -> table slot }
++  const arenaSlots = [], pairSlots = [];
++  const arenaStat = { made: 0, dropped: 0, pairs: 0, tracked: 0, finalized: 0, peak: 0 };
++  // Counting memories that are still alive (measurement): every arena, and every process when asked.
++  const trackAll = !!env.UCOS_MEMTRACK;
++  const memRegistry = typeof FinalizationRegistry === 'function' ? new FinalizationRegistry(() => { arenaStat.finalized++; }) : null;
++  const track = (m) => { if (memRegistry) { memRegistry.register(m, 0); arenaStat.tracked++; arenaStat.peak = Math.max(arenaStat.peak, 1 + arenaStat.tracked - arenaStat.finalized); } };
++  function arenaNew(idx, maxPages) {
++    try {
++      const m = new WebAssembly.Memory({ initial: 0, maximum: maxPages });
++      const x = new WebAssembly.Instance(arenaModule, { k: { mem: k.memory }, a: { mem: m } }).exports;
++      const slot = arenaSlots.length ? arenaSlots.pop() : table.grow(4);
++      table.set(slot, x.r); table.set(slot + 1, x.w); table.set(slot + 2, x.z); table.set(slot + 3, x.g);
++      arenas[idx] = { mem: m, slot, pairs: new Map() };
++      arenaStat.made++;
++      track(m);
++      return slot;
++    } catch (e) {
++      if (debug) log(`[host] arena ${idx}: ${e && e.message}\n`);
++      return -12;
++    }
++  }
++  // Every reference goes: the table entries, the shims that import the memory, the object itself.
++  function arenaDrop(idx) {
++    const A = arenas[idx];
++    if (!A) return;
++    for (let j = 0; j < 4; j++) table.set(A.slot + j, null);
++    arenaSlots.push(A.slot);
++    for (const s of A.pairs.values()) { table.set(s, null); table.set(s + 1, null); pairSlots.push(s); }
++    arenas[idx] = null;
++    arenaStat.dropped++;
++  }
++  // A direct shim for one process and one arena, made the first time that process touches it.
++  function arenaPair(idx, pid) {
++    const A = arenas[idx], P = procs.get(pid);
++    if (!A || !P || !P.inst) return -3;
++    try {
++      const x = new WebAssembly.Instance(shimModule, { k: { mem: A.mem }, p: { mem: P.inst.exports.memory } }).exports;
++      const slot = pairSlots.length ? pairSlots.pop() : table.grow(2);
++      table.set(slot, x.i); table.set(slot + 1, x.o);
++      A.pairs.set(P, slot);
++      arenaStat.pairs++;
++      return slot;
++    } catch { return -12; }
++  }
++  // A process instance is gone (exit, exec, migrate): its direct shims hold its memory and the arenas'.
++  function arenaUnpair(P) {
++    for (const A of arenas) {
++      if (!A) continue;
++      const s = A.pairs.get(P);
++      if (s === undefined) continue;
++      table.set(s, null); table.set(s + 1, null); pairSlots.push(s);
++      A.pairs.delete(P);
++    }
++  }
+   let clipParts = null, clipLast = null; // pieces of the text on its way out, and the last whole one
+   // What the device reports, for sysinfo. Browsers that do not say get a 4 GiB default.
+   const deviceMemory = ((globalThis.navigator && globalThis.navigator.deviceMemory) || 4) * 2 ** 30;
+@@ -151,6 +242,7 @@
+   const shimModule = await WebAssembly.compile(SHIM);
+   const trampModule = await WebAssembly.compile(TRAMPOLINE);
+   const zcopyModule = await WebAssembly.compile(ZCOPY);
++  const arenaModule = await WebAssembly.compile(AMOD);
+   const procs = new Map();        // pid -> { pid, dead, wake, timer, slot }
+   const modules = new Map();      // cache of compiled programs
+   const freeSlots = [];
+@@ -171,6 +263,7 @@
+     epoch: () => Date.now(),
+     random() { crypto.getRandomValues(rnd); return rnd[0]; },
+     memory: () => deviceMemory,
++    arena_new: arenaNew, arena_drop: arenaDrop, arena_pair: arenaPair,
+     fb_dirty() { onFrame(); },
+     // /dev/dsp: samples go to the browser's audio thread, or a stand-in (boot/audio.mjs)
+     ...audio(() => k, { log, ...sound }),
+@@ -217,6 +310,7 @@
+       if (!P) return;
+       procs.delete(pid);
+       stop(P);
++      arenaUnpair(P);
+       if (P.slot !== undefined) freeSlots.push(P.slot);
+       if (procs.size === 0) queueMicrotask(() => { if (procs.size === 0) onIdle(); });
+     },
+@@ -231,7 +325,7 @@
+     exec(pid, ptr, len, cacheable) {
+       const old = procs.get(pid);
+       const P = { pid, dead: false, wake: null, timer: 0, slot: undefined };
+-      if (old) { P.slot = old.slot; old.slot = undefined; stop(old); }
++      if (old) { P.slot = old.slot; old.slot = undefined; stop(old); arenaUnpair(old); }
+       procs.set(pid, P);
+       load(P, ptr, len, cacheable);
+     },
+@@ -292,6 +386,7 @@
+     }
+     PP.slot = undefined;
+     stop(PP);
++    arenaUnpair(PP);
+     procs.set(pid, P);
+     queueMicrotask(() => run(P, '__migrate_resume'));
+     return 0;
+@@ -359,6 +454,7 @@
+     table.set(slot + 1, shim.exports.o);
+     table.set(slot + 2, shim.exports.s);
+     k.proc_attach(P.pid, slot, slot + 1, slot + 2);
++    if (trackAll) track(P.inst.exports.memory);
+   }
+   async function start(P, mod) {
+     if (P.dead) return;
+@@ -465,6 +561,7 @@
+   if (store) store.started();
+   return {
+     k, rc, procs,
++    arena: { list: arenas, stat: arenaStat, config: ar },
+     memory: k.memory,
+     // Screen: the kernel owns the pixels; the host only shows them.
+     frame() { return { addr: k.fb_addr(), width: k.fb_width(), height: k.fb_height() }; },
