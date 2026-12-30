@@ -19,6 +19,7 @@ in Chromium to a tiling desktop.
 | Terminal emulator | xterm-compatible; matches a reference emulator cell for cell on real program output | 315 + 68 checks |
 | vi, htop, fetch, sysbench | work in the desktop at one, two and three tiled windows, in both themes, and follow a theme switch live; sysbench and fetch adapt to coarse browser clocks | 360 native checks (those scripts are not in the repo); desktop scripts `bin/htop/shots.mjs`, `bin/vi/shots.mjs`, `bin/fetch/shots.mjs`, `bin/fetch/sysbench-shots.mjs` |
 | Doom | runs full-screen and in a window, 35 fps, saves and loads | needs a WAD: none is in the image |
+| C compiler and linker (`cc`, `ld`) | compile and link C inside UC.OS (`cc hello.c -o hello`); same object format and ABI as clang, so clang's libc.a links as is. Built by cc and run in the OS: libctest 290/290 (also with the libc itself compiled by cc), ktest 66/66, sh-tests 238/238 with sh, bc, man and 30 tools built by cc. Every program in bin/ compiles and links with cc, Doom included; the graphical ones and Doom are not yet run from cc builds. Self-hosting under Node: stage 2 and stage 3 binaries identical | `bin/cc/tests/run.sh`: 33 + 3 + 12; work in progress on `feat/c-compiler` |
 | Club content | the intro deck as files in `~/unix_club`, `man unix-club`, commented dotfiles | |
 | Licence | GPL-2.0-or-later: `LICENSE`, `README.md`, SPDX tags | |
 
