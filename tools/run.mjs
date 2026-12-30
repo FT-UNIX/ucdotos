@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Boot the system under Node, with the console on stdin/stdout. Used for tests.
 //   node tools/run.mjs [--build=build] [--init=/bin/ktest] [--debug] [--input='text typed on the console']
+//                      [--remote-rate=BYTES_PER_SECOND] [--remote-off]   (remote files: tools/remote-node.mjs)
 import fs from 'node:fs';
 import { boot, checkSupport } from '../boot/host.mjs';
+import { nodeRemote } from './remote-node.mjs';
 const root = new URL('..', import.meta.url).pathname;
 const args = process.argv.slice(2);
 const opt = (n, d) => { const a = args.find((x) => x.startsWith(`--${n}=`)); return a ? a.slice(n.length + 3) : d; };
@@ -15,6 +17,7 @@ const sys = await boot({
   screen: { width: 640, height: 400 },
   log: (s) => process.stdout.write(s),
   debug: args.includes('--debug'),
+  remote: nodeRemote(root + opt('build', 'build'), (s) => process.stdout.write(s), { rate: Number(opt('remote-rate', 0)), off: args.includes('--remote-off') }), // remote files: read from the build directory
   onIdle: () => process.exit(0),
 });
 if (sys.rc) process.exit(1);
